@@ -10,6 +10,7 @@ const debounce_mod = @import("debounce.zig");
 const download = @import("download.zig");
 const json = @import("json.zig");
 const multipart = @import("multipart.zig");
+const names = @import("names.zig");
 const upload = @import("upload.zig");
 
 const log = std.log.scoped(.zup);
@@ -161,7 +162,7 @@ pub fn App(comptime Db: type) type {
 
         fn handleDownload(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, headers: Headers, name: []const u8) !bool {
             const plan = download.resolve(arena, self.io, self.db, self.root, name) catch |err| {
-                if (!isDbUnavailable(err)) return err;
+                if (!isDbUnavailable(err)) return respondServerError(req, err);
                 log.err("download failed, database unavailable: {s}", .{@errorName(err)});
                 try req.respond("Service Unavailable\n", .{ .status = .service_unavailable, .keep_alive = false });
                 return false;
@@ -180,35 +181,56 @@ pub fn App(comptime Db: type) type {
                 self.db.incrementViews(found.upload_id) catch |err| log.warn("view counter failed: {s}", .{@errorName(err)});
             }
 
-            const prepared = try download.prepare(arena, self.cfg, found);
+            const prepared = download.prepare(arena, self.cfg, found) catch |err| return respondServerError(req, err);
             const common = [_]http.Header{
                 .{ .name = "content-disposition", .value = prepared.content_disposition },
                 .{ .name = "x-content-type-options", .value = "nosniff" },
             };
             switch (prepared.body) {
                 .x_accel => |p| {
-                    const hs = common ++ [_]http.Header{.{ .name = "x-accel-redirect", .value = p }};
-                    try req.respond("", .{ .extra_headers = &hs });
+                    var buf: [4]http.Header = undefined;
+                    try req.respond("", .{ .extra_headers = proxyHeaders(&buf, &common, "x-accel-redirect", p, found.name) });
                 },
                 .x_sendfile => |p| {
-                    const hs = common ++ [_]http.Header{.{ .name = "x-sendfile", .value = p }};
-                    try req.respond("", .{ .extra_headers = &hs });
+                    var buf: [4]http.Header = undefined;
+                    try req.respond("", .{ .extra_headers = proxyHeaders(&buf, &common, "x-sendfile", p, found.name) });
                 },
-                .direct => |content_type| try self.sendDirect(req, found.rel_path, content_type, &common, headers.range),
+                .direct => |content_type| return self.sendDirect(req, found.rel_path, content_type, &common, headers.range),
             }
             return true;
         }
 
-        fn sendDirect(self: *Self, req: *http.Server.Request, rel_path: []const u8, content_type: []const u8, common: []const http.Header, range_header: ?[]const u8) !void {
-            var f = try self.root.openFile(self.io, rel_path, .{});
+        /// Headers for the proxy-served modes. Content-Type is sent only when
+        /// the file must be forced to text/plain; otherwise the proxy decides.
+        fn proxyHeaders(buf: *[4]http.Header, common: []const http.Header, accel_name: []const u8, accel_value: []const u8, name: []const u8) []const http.Header {
+            var n: usize = 0;
+            for (common) |h| {
+                buf[n] = h;
+                n += 1;
+            }
+            buf[n] = .{ .name = accel_name, .value = accel_value };
+            n += 1;
+            if (forcedPlainType(name)) |ct| {
+                buf[n] = .{ .name = "content-type", .value = ct };
+                n += 1;
+            }
+            return buf[0..n];
+        }
+
+        /// Returns whether the connection may be reused. Failures before the
+        /// response headers are committed become a 500; later ones propagate
+        /// (the connection is closed).
+        fn sendDirect(self: *Self, req: *http.Server.Request, rel_path: []const u8, content_type: []const u8, common: []const http.Header, range_header: ?[]const u8) !bool {
+            var f = self.root.openFile(self.io, rel_path, .{}) catch |err| return respondServerError(req, err);
             defer f.close(self.io);
-            const size = try f.length(self.io);
+            const size = f.length(self.io) catch |err| return respondServerError(req, err);
 
             const range = download.parseRange(range_header, size) catch {
                 var cr: [48]u8 = undefined;
-                const hs = [_]http.Header{.{ .name = "content-range", .value = try std.fmt.bufPrint(&cr, "bytes */{d}", .{size}) }};
+                const cr_value = std.fmt.bufPrint(&cr, "bytes */{d}", .{size}) catch |err| return respondServerError(req, err);
+                const hs = [_]http.Header{.{ .name = "content-range", .value = cr_value }};
                 try req.respond("", .{ .status = .range_not_satisfiable, .extra_headers = &hs });
-                return;
+                return true;
             };
 
             var fbuf: [16 * 1024]u8 = undefined;
@@ -222,8 +244,8 @@ pub fn App(comptime Db: type) type {
                 status = .partial_content;
                 start = r.start;
                 len = r.end_inclusive - r.start + 1;
-                cr_header = .{ .name = "content-range", .value = try std.fmt.bufPrint(&cr_buf, "bytes {d}-{d}/{d}", .{ r.start, r.end_inclusive, size }) };
-                try fr.seekTo(start);
+                cr_header = .{ .name = "content-range", .value = std.fmt.bufPrint(&cr_buf, "bytes {d}-{d}/{d}", .{ r.start, r.end_inclusive, size }) catch |err| return respondServerError(req, err) };
+                fr.seekTo(start) catch |err| return respondServerError(req, err);
             }
 
             var hs: [6]http.Header = undefined;
@@ -251,7 +273,7 @@ pub fn App(comptime Db: type) type {
                 // matches content-length, so "write" the body without reading it.
                 try bw.writer.splatByteAll(0, len);
                 try bw.end();
-                return;
+                return true;
             }
             var chunk: [16 * 1024]u8 = undefined;
             var remaining = len;
@@ -265,8 +287,35 @@ pub fn App(comptime Db: type) type {
                 remaining -= got;
             }
             try bw.end();
+            return true;
         }
     };
+}
+
+/// Generic 500 for faults hit before any response header was sent. Only the
+/// error name is logged (never the key, query or host). The connection is closed.
+fn respondServerError(req: *http.Server.Request, err: anyerror) !bool {
+    log.err("download failed: {s}", .{@errorName(err)});
+    try req.respond("Internal Server Error\n", .{ .status = .internal_server_error, .keep_alive = false });
+    return false;
+}
+
+/// Markup, SVG and JavaScript must never be served as active content. For
+/// those (anything direct mode forces to text/plain) returns the Content-Type
+/// to send in the proxy modes; null leaves the decision to the proxy.
+fn forcedPlainType(name: []const u8) ?[]const u8 {
+    const ct = download.contentTypeFor(names.extensionOf(name));
+    return if (std.mem.startsWith(u8, ct, "text/plain")) ct else null;
+}
+
+test "forcedPlainType forces text/plain only for texty extensions" {
+    try std.testing.expectEqualStrings("text/plain; charset=utf-8", forcedPlainType("abc.html").?);
+    try std.testing.expectEqualStrings("text/plain; charset=utf-8", forcedPlainType("abc.svg").?);
+    try std.testing.expectEqualStrings("text/plain; charset=utf-8", forcedPlainType("abc.js").?);
+    try std.testing.expectEqualStrings("text/plain; charset=utf-8", forcedPlainType("abc.HTML").?);
+    try std.testing.expectEqualStrings("text/plain; charset=utf-8", forcedPlainType("abc.SvG").?);
+    try std.testing.expect(forcedPlainType("abc.png") == null);
+    try std.testing.expect(forcedPlainType("abc") == null);
 }
 
 /// Errors that mean "the client sent a broken body" (as opposed to a server fault).
