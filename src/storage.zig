@@ -157,6 +157,24 @@ test "sweepTemp removes only stale files" {
     try std.testing.expect(!exists(io, tmp.dir, "tmp/a"));
 }
 
+test "sweepTemp removes a backdated file and keeps a fresh one in the same sweep" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, tmp_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tmp/old", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tmp/fresh", .data = "y" });
+
+    // Backdate tmp/old's modify time by 2 hours.
+    const now_s = Io.Timestamp.now(io, .real).toSeconds();
+    const old_ts = Io.Timestamp.fromNanoseconds(@as(i96, now_s - 2 * 3600) * std.time.ns_per_s);
+    try tmp.dir.setTimestamps(io, "tmp/old", .{ .modify_timestamp = .{ .new = old_ts } });
+
+    try std.testing.expectEqual(@as(usize, 1), try sweepTemp(io, tmp.dir, 3600));
+    try std.testing.expect(!exists(io, tmp.dir, "tmp/old"));
+    try std.testing.expect(exists(io, tmp.dir, "tmp/fresh"));
+}
+
 test "sweepTemp without a tmp directory is a no-op" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
