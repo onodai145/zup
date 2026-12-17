@@ -37,7 +37,8 @@
 
 - **Zig 0.17.1**(2026-11-02 リリースの最新安定版。1.0 前なので、版ごとに標準ライブラリ API が壊れる前提で、`build.zig.zon` の `minimum_zig_version` で版を固定する)
 - DB は **MySQL**(稼働中の版は、計画書の最初の検証タスクで確認する。第12節)
-- DB クライアントは **libmariadb(MariaDB Connector/C)を `@cImport` で呼ぶ**
+- DB クライアントは **libmariadb(MariaDB Connector/C)を、`build.zig` の translate-c(`src/db/c.h`)経由で呼ぶ**(0.17.1 に `@cImport` はない)
+- Zig 0.17.1 の標準ライブラリは、乱数、時刻、ファイル、ネットワーク、同期を **`std.Io` のインスタンス(`main` が受け取る `init.io`)経由**で提供する。`std.crypto.random`、`std.Thread.Mutex`、`@cImport`、配列の繰り返し演算子 `**` は存在しない。
 - nginx の背後で動かす。TLS、サイズ制限、低速攻撃への対策は nginx が担う。
 - 日時は **UTC**(現行の `config/app.php` の `timezone` が `UTC`)。書式は `Y-m-d H:i:s`
 - 設定は現行と**同名の環境変数**で受け取る(第5節)。
@@ -50,28 +51,34 @@ client ──TLS──> nginx ──127.0.0.1 / UNIX socket──> zup (単一�
                   └── internal /uploads (x-accel) <──────┴── storage/app/uploads
 ```
 
-- ワーカーは**スレッドプール(ブロッキング IO)**。`libmariadb` が同期 API のため、非同期にしない。各ワーカーが MySQL 接続を持つ小さな接続プールを使う。
+- 並行処理は `std.Io`(`init.io` の既定は `std.Io.Threaded`)の **`Io.Group.concurrent` で、接続ごとに1タスク(スレッド)**。`libmariadb` が同期 API のため、ブロッキング IO のまま使う。MySQL 接続は小さなプール(既定8、`Io.Semaphore` と `Io.Mutex`)から借りる。
 - リクエストごとに arena アロケータを使う。
 - モジュール構成:
 
 ```
-build.zig / build.zig.zon
+build.zig / build.zig.zon / mise.toml
 src/
-  main.zig          起動、設定読み込み、スレッドプール
-  config.zig        環境変数 / .env の解析
-  http/             リクエスト解析、ルーティング、レスポンス、multipart
-  db/               libmariadb ラッパー、prepared statement、リポジトリ(users / uploads)
-  storage.zig       保存パス導出、アトミック書き込み、削除
-  auth.zig          API キー認証
-  handlers/         api_upload.zig, download.zig
-  views_debounce.zig  ビューカウンタのデバウンス(プロセス内メモリ + mutex)
-  errors.zig        error → HTTP ステータス / 互換 JSON の変換層
-tests/              単体テストと結合テスト
-deploy/             nginx.conf.example, zup.service(systemd ユニット例)
-docs/superpowers/   specs, plans
+  main.zig            起動(設定、DB 接続、待ち受け)
+  config.zig          環境変数 / .env の解析
+  server.zig          accept ループ、ルーティング、リクエスト → ハンドラ → レスポンス
+  upload.zig          POST /api/upload(DB はダックタイピングで差し替え可能)
+  download.zig        GET /{name}(名前検証、ban、送出方式、Content-Type、Range)
+  multipart.zig       ストリーミング multipart パーサ
+  storage.zig         一時ファイルへのストリーム書き込み、配置、掃除
+  storage_path.zig    uploads/<md5>/<md5>/<name> の導出
+  names.zig slug.zig format.zig disposition.zig json.zig clock.zig debounce.zig model.zig
+  db/mysql.zig        libmariadb ラッパー(prepared statement、接続プール、再接続)
+  db/c.h              translate-c の入力
+  fake_db.zig         テスト用のメモリ上の DB
+  dev_main.zig        偽 DB で起動する開発用サーバー
+  all_tests.zig db_tests.zig
+tests/schema.sql      使い捨て MySQL 用のスキーマ(既存マイグレーションから)
+scripts/              test-db.sh smoke.sh e2e.sh lib.sh
+deploy/               nginx.conf.example, zup.service, zup.env.example
+docs/                 ops.md, cutover.md, superpowers/(specs, plans)
 ```
 
-- **HTTP 層の方針**: Zig 0.17.1 の `std.http.Server` が本書の要件(ストリーム読み取り、タイムアウト、ヘッダ・ボディ上限)を満たすかを、計画書の検証タスクで確認する。満たす場合はそれを使い、満たさない場合は、`http/` に最小限の HTTP/1.1 パーサを自前で書く。どちらの場合も、`http/` モジュールの外向きインターフェイスは変えない。
+- **HTTP 層の方針(2026-12-18 検証済み)**: Zig 0.17.1 の `std.http.Server` を `std.Io.net` の上でそのまま使う。ヘッダの上限は読み取りバッファ(16 KiB)で決まり、超えると接続を閉じる。ボディは `Content-Length` の事前チェックと `Reader.limited` で `PER_UPLOAD_LIMIT` + 64 KiB に制限する。**アプリ側には読み取りタイムアウトがない**ので、低速なクライアントは nginx(`proxy_request_buffering on`、`client_header_timeout`、`client_body_timeout`)で吸収する前提とする(`deploy/nginx.conf.example`)。
 - 画像処理は第3段階で追加する。その際に別プロセスへ切り離せるよう、最初から独立したモジュールにする。
 
 ## 5. 設定
@@ -149,8 +156,16 @@ zup で追加する2つ(`STORAGE_PATH` と `LISTEN`)以外は現行と同じ意�
 
 1. 受信ボディを、保存先と同じファイルシステムの一時ファイルへストリームしながら、sha1(`original_hash`)を計算する。
 2. 同一ユーザーに同じ `original_hash` の行があれば、その行の URL を返す。`original_name` が異なる場合のみ `original_name` と `updated_at` を更新する。ステータスは新規作成と同じ 201 で、一時ファイルは削除する。
-3. 新規の場合は slug を生成し(第9節)、一時ファイルを最終パスへアトミックに rename し、`uploads` に INSERT する。INSERT が失敗したら最終ファイルを削除する。`hash` は保存後ファイルの sha1、`size` は保存後のバイト数(第1段階では再エンコードしないので `original_hash` と同じ値)。
+3. 新規の場合は slug を生成し(第9節)、**先に `uploads` へ INSERT して名前を確保する**(unique 制約違反なら slug を1文字伸ばして再試行)。そのあと一時ファイルを最終パスへ `rename` し、`rename` が失敗したら行を削除する。(先に `rename` すると、名前が衝突したときに他のユーザーのファイルを上書きしてしまう。)`hash` は保存後ファイルの sha1、`size` は保存後のバイト数(第1段階では再エンコードしないので `original_hash` と同じ値)。
 4. 201 で次の JSON を返す(スラッシュはエスケープしない)。
+
+multipart の補足(2026-12-18 追記):
+
+- `key` と `file` は**順序を問わない**。`file` が先に来たときは、認証の前に一時ファイルへ書く(`PER_UPLOAD_LIMIT` で上限があり、認証に失敗したら削除する)。判定の順序は、常に認証がファイルの判定より先。
+- `Content-Length` が `PER_UPLOAD_LIMIT` + 64 KiB を超えるリクエストは、ボディを読まずに 413 を返して接続を閉じる。
+- ファイル名は、Symfony と同様にディレクトリ部分を除く。**有効な UTF-8 で 255 文字以内**でなければ 400(`invalid_file_upload` の文言)。`utf8mb4` の列に入れられない値を、500 にしないため。
+- `name` が `file` で `filename` を持たないパートは、ファイルとして扱わない。
+- 起動時に、`STORAGE_PATH/tmp/` の1時間より古いファイルを削除する。
 
 ```json
 {"url": "<UPLOAD_URL の末尾スラッシュ正規化後><name>", "delete_url": "<scheme>://<アプリのホスト>/u/uploads/<name>/delete"}
@@ -171,7 +186,7 @@ zup で追加する2つ(`STORAGE_PATH` と `LISTEN`)以外は現行と同じ意�
 
 ### 7.4 ビューカウンタ
 
-- 現行は `cached_view:<IP>:<name>` を60秒キャッシュして、`uploads.views` を `UPDATE ... SET views = views + 1` で増やしている。zup は同じ意味を、プロセス内のメモリ(mutex 付きのハッシュマップ、60秒の TTL)で実現する。再起動でデバウンスの状態が消えることは許容する。
+- 現行は `cached_view:<IP>:<name>` を60秒キャッシュして、`uploads.views` を `UPDATE ... SET views = views + 1` で増やしている。zup は同じ意味を、プロセス内のメモリ(`std.Io.Mutex` 付きのハッシュマップ、60秒の TTL)で実現する。再起動でデバウンスの状態が消えることは許容する。
 - クライアント IP は、信頼するプロキシ(ループバック)からの `X-Forwarded-For` の先頭要素のみから取る。それ以外のソースからのヘッダは無視する。
 - **挙動の差**: 現行は「ログイン中の所有者の閲覧は数えない」が、第1段階にはセッションがないので、所有者の閲覧も数える。この処理は第2段階で入る。
 
@@ -205,7 +220,7 @@ zup で追加する2つ(`STORAGE_PATH` と `LISTEN`)以外は現行と同じ意�
 
 ## 9. slug と拡張子
 
-- slug は `[A-Za-z0-9]` の 62 文字から `std.crypto.random` で生成し、`name = <slug>.<ext>` とする。
+- slug は `[A-Za-z0-9]` の 62 文字から `std.Io` の `random`(`init.io`)で生成し、`name = <slug>.<ext>` とする。
 - 長さは `UPLOAD_SLUG_LENGTH` から始め、衝突するたびに 1 ずつ伸ばして再試行する。現行は「存在確認してから INSERT」で競合に弱いので、**`uploads.name` の unique 制約違反を検知して再試行**する形にする。
 - 拡張子は、クライアントのファイル名の拡張子を使う。**`[A-Za-z0-9]` のみ、長さ 1〜10 の許可リスト**で検証し、通らなければ破棄して `txt` にする(現行は空のときのみ MIME から推測するが、zup は第1段階では推測せず `txt` にする。MIME 推測は第3段階で検討する)。大文字小文字や `jpeg` などの表記は、現行と同じくクライアントの値のまま保存する(`jpeg` から `jpg` への正規化は、現行では MIME から推測した場合にしか行われないので、第1段階では行わない)。
 - `name` は DB とファイルパスに入るので、配信時(7.3)にも `[A-Za-z0-9.]` のみ、長さ上限つきで検証し、`/`、`..`、NUL などを含むものはファイルシステムに触れる前に 404 にする。
@@ -213,7 +228,7 @@ zup で追加する2つ(`STORAGE_PATH` と `LISTEN`)以外は現行と同じ意�
 ## 10. セキュリティ
 
 1. **信頼境界は nginx とアプリの間**。zup はループバックか UNIX ソケットでのみ待ち受ける。
-2. 多層防御として、アプリ側にも**ヘッダ上限、ボディ上限(`PER_UPLOAD_LIMIT` + multipart の余裕分)、読み取りタイムアウト、同時接続数の上限**を持つ。
+2. 多層防御として、アプリ側にも**ヘッダ上限(読み取りバッファ 16 KiB)とボディ上限(`PER_UPLOAD_LIMIT` + 64 KiB)**を持つ。**読み取りタイムアウトと同時接続数の上限はアプリ側に実装しない**(`std.http.Server` にタイムアウトの仕組みがなく、接続ごとのタスクを数える仕組みもまだ作っていない)。これらは nginx(`client_header_timeout`、`client_body_timeout`、`proxy_request_buffering on`、`limit_conn`)が担う。zup を nginx なしで公開してはならない(`LISTEN` がループバック以外だと起動を拒否するのはこのため)。
 3. **multipart パーサ**は、パート数、ヘッダ長、`file` パートは先頭のみ、という上限をかける。ボディはメモリに載せず、一時ファイルへストリームする。失敗時は一時ファイルを必ず削除する。
 4. **SQL は prepared statement のみ**(第6節)。
 5. **ビルドは本番も `ReleaseSafe`**(境界チェックと整数オーバーフロー検出を残す)。`ReleaseFast` は使わない。テストでは leak 検出つきのアロケータを使う。
@@ -229,9 +244,9 @@ zup で追加する2つ(`STORAGE_PATH` と `LISTEN`)以外は現行と同じ意�
 
 ### エラー処理
 
-- ハンドラは Zig の error union でエラーを返す。**`errors.zig` の1か所で** HTTP ステータスと互換 JSON に対応づける。
+- ハンドラは Zig の error union でエラーを返す。HTTP ステータスと互換 JSON への対応づけは `server.zig` の `isMalformedBody`(400)と `isDbUnavailable`(503)、それ以外は 500 の1か所で行う(`errors.zig` は作らない)。
 - 想定外の内部エラーは、汎用の 500 JSON を返し、詳細はログにだけ残す。
-- DB の接続断は、そのリクエスト内で1回だけ再接続を試み、失敗したら 503 にする。
+- DB の接続断は、そのリクエスト内で1回だけ再接続を試み、失敗したら 503 にする(**2026-12-18 検証済み**: `scripts/e2e.sh` が DB コンテナを止めて 503、再開後の 201 を確認する)。
 - Zig では panic がプロセス全体を落とすので、入力に依存する経路で `unreachable` を使わない。`Restart=always` と組み合わせる。
 
 ### テスト(TDD で進める)
@@ -243,6 +258,8 @@ zup で追加する2つ(`STORAGE_PATH` と `LISTEN`)以外は現行と同じ意�
 ### 切り替えと戻し
 
 - **並行運用**: nginx で `POST /api/upload` と配信ホストの `GET /{name}` を zup へ、それ以外(`/u/`、`/a/`、`/login` など)を旧 PHP へ振る。DB とストレージは共有する。
+- **ファイルの権限**: zup、旧 PHP、nginx が同じファイルに触れるので、共有グループと `UMask=0007` が必要(`docs/ops.md`)。
+- **既存データの名前の監査**: 許可リスト(第9節)に収まらない既存の行は 404 になる。切り替え前に監査クエリで確認する(`docs/cutover.md`)。
 - **既知の問題**: 旧 PHP は `uploads_total_size`、`uploads_size:{id}`、`uploads_count:{id}` を `Cache::rememberForever` で保持し、zup はこれを無効化しない。並行運用中、旧 PHP の画面の集計値が古くなる。対策として、並行運用の間は旧 PHP の `CACHE_DRIVER` を `array` にし、キャッシュを永続させない。
 - **戻し**: スキーマを変えないので、nginx の振り分けを旧 PHP のみに戻すだけでよい。zup が作った行とファイルは、旧 PHP がそのまま読める。
 
@@ -250,7 +267,7 @@ zup で追加する2つ(`STORAGE_PATH` と `LISTEN`)以外は現行と同じ意�
 
 仕様の前提に関わるため、実装より先に確認し、結果をこの仕様書へ反映する。いずれも、結果に応じた決定を下記のとおり決めてある。
 
-1. **稼働中の MySQL の版と認証方式**: `libmariadb` で、実サーバー(または同じ版のコンテナ)へ接続できることを確認する。接続できない認証プラグインの場合は、DB ユーザーの認証方式を変えるか、接続ライブラリを変える。
-2. **`std.http.Server` の適合**: 7.2 のストリーム読み取り、タイムアウト、上限が実現できなければ、第4節の方針どおり最小限の自前 HTTP/1.1 パーサを書く。
+1. **稼働中の MySQL の版と認証方式**: **2026-12-18 検証済み**: libmariadb 3.4 系と `mysql:latest`(26.7.0)で、`caching_sha2_password` による接続と全クエリが動いた。実行環境に**クライアントプラグインのディレクトリが必要**(`docs/ops.md`)。稼働中の本番の版は未確認で、`docs/cutover.md` の手順で確認する。接続できない認証プラグインの場合は、DB ユーザーの認証方式を変えるか、接続ライブラリを変える。
+2. **`std.http.Server` の適合**: **2026-12-18 検証済み**(第4節)。アプリ側のタイムアウトがないことだけが残る制約で、nginx に任せる。
 3. **CSP `sandbox` の影響**: 画像、PDF、動画の直接表示を確認し、影響があれば採用しない。
 4. **bcrypt の `$2y$`**(第2段階で必要。第1段階では使わない): Zig 0.17.1 の `std.crypto.pwhash.bcrypt` の `strVerify` が `$2y$` を受け付けるかを、標準ライブラリのソースで確認する。公式の一次情報はまだ見つかっていない。サードパーティの記事は、`$2y$` を受け付けない場合に接頭辞を `$2b$` へ読み替えれば同じハッシュが得られるとしている。受け付けない場合はこの読み替えを採用し、PHP が生成した実際のハッシュをテストベクタにする。
