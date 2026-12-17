@@ -3,6 +3,7 @@ comptime {
     _ = @import("config.zig");
     _ = @import("debounce.zig");
     _ = @import("disposition.zig");
+    _ = @import("download.zig");
     _ = @import("format.zig");
     _ = @import("json.zig");
     _ = @import("multipart.zig");
