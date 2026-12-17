@@ -1,0 +1,208 @@
+//! Configuration, same variable names and semantics as uPste's .env.
+//! See spec section 5. Pure: values come from a `lookup` callable so tests
+//! need no process environment.
+const std = @import("std");
+
+pub const Sendfile = enum { none, x_accel, x_sendfile };
+
+pub const Config = struct {
+    db_host: []const u8,
+    db_port: u16,
+    db_database: []const u8,
+    db_username: []const u8,
+    db_password: []const u8,
+    /// `UPLOAD_URL` with exactly one trailing slash.
+    upload_url: []const u8,
+    /// Host part of UPLOAD_URL (route condition for GET /{name}).
+    upload_host: []const u8,
+    slug_length: usize,
+    per_upload_limit: u64, // bytes
+    user_storage_quota: u64, // bytes, 0 = unlimited
+    require_user_approval: bool,
+    require_email_verification: bool,
+    sendfile: Sendfile,
+    storage_path: []const u8,
+    listen_host: []const u8,
+    listen_port: u16,
+};
+
+pub const Error = error{ MissingSetting, InvalidSetting, UnsupportedDb, OutOfMemory };
+
+/// Laravel env() semantics for booleans: true/(true), false/(false).
+pub fn parseBool(v: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "(true)")) return true;
+    if (std.ascii.eqlIgnoreCase(v, "false") or std.ascii.eqlIgnoreCase(v, "(false)")) return false;
+    return null;
+}
+
+/// Laravel env(): the strings null/(null) and empty/(empty) are special.
+fn isNull(v: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(v, "null") or std.ascii.eqlIgnoreCase(v, "(null)");
+}
+
+/// `lookup.get(key) ?[]const u8`. Strings in the result are allocated from `arena`.
+pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
+    const db_conn = lookup.get("DB_CONNECTION") orelse return error.MissingSetting;
+    if (!std.mem.eql(u8, db_conn, "mysql")) return error.UnsupportedDb;
+
+    const upload_url_raw = lookup.get("UPLOAD_URL") orelse "https://a.example.com";
+    const trimmed = std.mem.trimEnd(u8, upload_url_raw, "/");
+    const upload_url = try std.fmt.allocPrint(arena, "{s}/", .{trimmed});
+    const uri = std.Uri.parse(trimmed) catch return error.InvalidSetting;
+    const host_comp = uri.host orelse return error.InvalidSetting;
+    const upload_host = switch (host_comp) {
+        .raw => |h| h,
+        .percent_encoded => |h| h,
+    };
+
+    var listen_host: []const u8 = "127.0.0.1";
+    var listen_port: u16 = 8080;
+    if (lookup.get("LISTEN")) |l| {
+        const colon = std.mem.lastIndexOfScalar(u8, l, ':') orelse return error.InvalidSetting;
+        listen_host = l[0..colon];
+        listen_port = std.fmt.parseInt(u16, l[colon + 1 ..], 10) catch return error.InvalidSetting;
+    }
+
+    const sendfile: Sendfile = blk: {
+        const v = lookup.get("SENDFILE_METHOD") orelse break :blk .none;
+        if (isNull(v) or v.len == 0) break :blk .none;
+        if (std.mem.eql(u8, v, "x-accel")) break :blk .x_accel;
+        if (std.mem.eql(u8, v, "x-sendfile")) break :blk .x_sendfile;
+        return error.InvalidSetting;
+    };
+
+    return .{
+        .db_host = try arena.dupe(u8, lookup.get("DB_HOST") orelse "localhost"),
+        .db_port = try parseInt(u16, lookup.get("DB_PORT"), 3306),
+        .db_database = try arena.dupe(u8, lookup.get("DB_DATABASE") orelse return error.MissingSetting),
+        .db_username = try arena.dupe(u8, lookup.get("DB_USERNAME") orelse return error.MissingSetting),
+        .db_password = try arena.dupe(u8, lookup.get("DB_PASSWORD") orelse ""),
+        .upload_url = upload_url,
+        .upload_host = try arena.dupe(u8, upload_host),
+        .slug_length = try parseInt(usize, lookup.get("UPLOAD_SLUG_LENGTH"), 3),
+        .per_upload_limit = (try parseInt(u64, lookup.get("PER_UPLOAD_LIMIT"), 20)) * 1_000_000,
+        .user_storage_quota = (try parseInt(u64, lookup.get("USER_STORAGE_QUOTA"), 0)) * 1_000_000,
+        .require_user_approval = try parseFlag(lookup.get("REQUIRE_USER_APPROVAL"), true),
+        .require_email_verification = try parseFlag(lookup.get("REQUIRE_EMAIL_VERIFICATION"), false),
+        .sendfile = sendfile,
+        .storage_path = try arena.dupe(u8, lookup.get("STORAGE_PATH") orelse return error.MissingSetting),
+        .listen_host = try arena.dupe(u8, listen_host),
+        .listen_port = listen_port,
+    };
+}
+
+fn parseInt(comptime T: type, v: ?[]const u8, default: T) Error!T {
+    const s = v orelse return default;
+    return std.fmt.parseInt(T, s, 10) catch error.InvalidSetting;
+}
+
+fn parseFlag(v: ?[]const u8, default: bool) Error!bool {
+    const s = v orelse return default;
+    return parseBool(s) orelse error.InvalidSetting;
+}
+
+/// Parses `.env` text (KEY=value lines, `#` comments, optional quotes) into
+/// `map`. Keys already present in `map` are kept (the process environment wins).
+pub fn parseDotenv(arena: std.mem.Allocator, text: []const u8, map: *std.StringHashMapUnmanaged([]const u8)) Error!void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const key = std.mem.trim(u8, line[0..eq], " \t");
+        var val = std.mem.trim(u8, line[eq + 1 ..], " \t");
+        if (val.len >= 2 and (val[0] == '"' or val[0] == '\'') and val[val.len - 1] == val[0]) {
+            val = val[1 .. val.len - 1];
+        }
+        if (map.contains(key)) continue;
+        try map.put(arena, try arena.dupe(u8, key), try arena.dupe(u8, val));
+    }
+}
+
+const MapLookup = struct {
+    map: *const std.StringHashMapUnmanaged([]const u8),
+    pub fn get(self: MapLookup, key: []const u8) ?[]const u8 {
+        return self.map.get(key);
+    }
+};
+
+test "defaults and conversions follow .env.example" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    try parseDotenv(arena,
+        \\# comment
+        \\DB_CONNECTION=mysql
+        \\DB_DATABASE="upste"
+        \\DB_USERNAME=zup
+        \\DB_PASSWORD=pw=with=equals
+        \\UPLOAD_URL=https://a.example.com
+        \\SENDFILE_METHOD=x-accel
+        \\STORAGE_PATH=/srv/upste/storage/app
+        \\
+    , &map);
+    const cfg = try load(arena, MapLookup{ .map = &map });
+
+    try std.testing.expectEqualStrings("upste", cfg.db_database);
+    try std.testing.expectEqualStrings("pw=with=equals", cfg.db_password);
+    try std.testing.expectEqual(@as(u16, 3306), cfg.db_port);
+    try std.testing.expectEqualStrings("https://a.example.com/", cfg.upload_url);
+    try std.testing.expectEqualStrings("a.example.com", cfg.upload_host);
+    try std.testing.expectEqual(@as(usize, 3), cfg.slug_length);
+    try std.testing.expectEqual(@as(u64, 20_000_000), cfg.per_upload_limit);
+    try std.testing.expectEqual(@as(u64, 0), cfg.user_storage_quota);
+    try std.testing.expect(cfg.require_user_approval);
+    try std.testing.expect(!cfg.require_email_verification);
+    try std.testing.expectEqual(Sendfile.x_accel, cfg.sendfile);
+    try std.testing.expectEqualStrings("127.0.0.1", cfg.listen_host);
+    try std.testing.expectEqual(@as(u16, 8080), cfg.listen_port);
+}
+
+test "SENDFILE_METHOD=null means none; trailing slashes are normalised" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    try parseDotenv(arena, "DB_CONNECTION=mysql\nDB_DATABASE=d\nDB_USERNAME=u\nSTORAGE_PATH=/s\nSENDFILE_METHOD=null\nUPLOAD_URL=https://a.example.com///\nLISTEN=127.0.0.1:9000\nREQUIRE_USER_APPROVAL=(false)\n", &map);
+    const cfg = try load(arena, MapLookup{ .map = &map });
+    try std.testing.expectEqual(Sendfile.none, cfg.sendfile);
+    try std.testing.expectEqualStrings("https://a.example.com/", cfg.upload_url);
+    try std.testing.expectEqual(@as(u16, 9000), cfg.listen_port);
+    try std.testing.expect(!cfg.require_user_approval);
+}
+
+test "invalid and unsupported settings are rejected" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = "DB_DATABASE=d\nDB_USERNAME=u\nSTORAGE_PATH=/s\n";
+
+    var m1: std.StringHashMapUnmanaged([]const u8) = .empty;
+    try parseDotenv(arena, "DB_CONNECTION=sqlite\n" ++ base, &m1);
+    try std.testing.expectError(error.UnsupportedDb, load(arena, MapLookup{ .map = &m1 }));
+
+    var m2: std.StringHashMapUnmanaged([]const u8) = .empty;
+    try parseDotenv(arena, "DB_CONNECTION=mysql\nPER_UPLOAD_LIMIT=abc\n" ++ base, &m2);
+    try std.testing.expectError(error.InvalidSetting, load(arena, MapLookup{ .map = &m2 }));
+
+    var m3: std.StringHashMapUnmanaged([]const u8) = .empty;
+    try parseDotenv(arena, "DB_CONNECTION=mysql\nSENDFILE_METHOD=x-weird\n" ++ base, &m3);
+    try std.testing.expectError(error.InvalidSetting, load(arena, MapLookup{ .map = &m3 }));
+
+    var m4: std.StringHashMapUnmanaged([]const u8) = .empty;
+    try parseDotenv(arena, "DB_CONNECTION=mysql\nDB_DATABASE=d\n", &m4);
+    try std.testing.expectError(error.MissingSetting, load(arena, MapLookup{ .map = &m4 }));
+}
+
+test "existing keys win over .env contents" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    try map.put(arena, "DB_HOST", "from-env");
+    try parseDotenv(arena, "DB_HOST=from-file\nOTHER=1\n", &map);
+    try std.testing.expectEqualStrings("from-env", map.get("DB_HOST").?);
+    try std.testing.expectEqualStrings("1", map.get("OTHER").?);
+}

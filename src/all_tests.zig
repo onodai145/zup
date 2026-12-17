@@ -1,4 +1,7 @@
 comptime {
+    _ = @import("clock.zig");
+    _ = @import("config.zig");
+    _ = @import("debounce.zig");
     _ = @import("disposition.zig");
     _ = @import("format.zig");
     _ = @import("names.zig");
