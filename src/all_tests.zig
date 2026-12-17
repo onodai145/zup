@@ -8,6 +8,7 @@ comptime {
     _ = @import("json.zig");
     _ = @import("multipart.zig");
     _ = @import("names.zig");
+    _ = @import("server.zig");
     _ = @import("slug.zig");
     _ = @import("storage.zig");
     _ = @import("storage_path.zig");

@@ -1,0 +1,330 @@
+//! HTTP glue: accept loop, routing, request -> handler -> response.
+//! Generic over the DB type so it runs against fake_db in tests and the dev
+//! server, and against db/mysql.zig in production.
+const std = @import("std");
+const Io = std.Io;
+const http = std.http;
+const clock = @import("clock.zig");
+const Config = @import("config.zig").Config;
+const debounce_mod = @import("debounce.zig");
+const download = @import("download.zig");
+const json = @import("json.zig");
+const multipart = @import("multipart.zig");
+const upload = @import("upload.zig");
+
+const log = std.log.scoped(.zup);
+
+/// Slack on top of PER_UPLOAD_LIMIT for multipart framing and the other parts.
+pub const body_overhead: u64 = 64 * 1024;
+const read_buffer_len = 16 * 1024;
+const write_buffer_len = 8 * 1024;
+
+pub fn App(comptime Db: type) type {
+    return struct {
+        const Self = @This();
+
+        gpa: std.mem.Allocator,
+        io: Io,
+        cfg: *const Config,
+        db: *Db,
+        root: Io.Dir,
+        debounce: *debounce_mod.ViewDebounce,
+
+        /// Accepts connections until cancelled. Each connection runs in its
+        /// own `Io.Group` task (a thread under the default Threaded backend).
+        pub fn serve(self: *Self, listener: *Io.net.Server) void {
+            var group: Io.Group = .init;
+            defer group.cancel(self.io);
+            while (true) {
+                const stream = listener.accept(self.io) catch |err| switch (err) {
+                    error.Canceled, error.SocketNotListening => return,
+                    else => continue,
+                };
+                group.concurrent(self.io, connection, .{ self, stream }) catch stream.close(self.io);
+            }
+        }
+
+        fn connection(self: *Self, stream: Io.net.Stream) Io.Cancelable!void {
+            defer stream.close(self.io);
+            var rbuf: [read_buffer_len]u8 = undefined;
+            var wbuf: [write_buffer_len]u8 = undefined;
+            var sr = stream.reader(self.io, &rbuf);
+            var sw = stream.writer(self.io, &wbuf);
+            var server = http.Server.init(&sr.interface, &sw.interface);
+            while (true) {
+                var req = server.receiveHead() catch return;
+                var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+                defer arena_state.deinit();
+                const keep = self.handle(arena_state.allocator(), &req) catch |err| {
+                    log.err("request failed: {s}", .{@errorName(err)});
+                    return;
+                };
+                if (!keep) return;
+            }
+        }
+
+        const Headers = struct {
+            host: []const u8 = "",
+            forwarded_proto: ?[]const u8 = null,
+            forwarded_for: ?[]const u8 = null,
+            range: ?[]const u8 = null,
+        };
+
+        fn copyHeaders(arena: std.mem.Allocator, req: *http.Server.Request) !Headers {
+            var h: Headers = .{};
+            var it = req.iterateHeaders();
+            while (it.next()) |hd| {
+                if (std.ascii.eqlIgnoreCase(hd.name, "host")) h.host = try arena.dupe(u8, hd.value);
+                if (std.ascii.eqlIgnoreCase(hd.name, "x-forwarded-proto")) h.forwarded_proto = try arena.dupe(u8, hd.value);
+                if (std.ascii.eqlIgnoreCase(hd.name, "x-forwarded-for")) h.forwarded_for = try arena.dupe(u8, hd.value);
+                if (std.ascii.eqlIgnoreCase(hd.name, "range")) h.range = try arena.dupe(u8, hd.value);
+            }
+            return h;
+        }
+
+        /// Returns whether the connection may be reused.
+        fn handle(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request) !bool {
+            const headers = try copyHeaders(arena, req);
+            const target = try arena.dupe(u8, req.head.target);
+            const q = std.mem.indexOfScalar(u8, target, '?');
+            const path = if (q) |i| target[0..i] else target;
+            const query = if (q) |i| target[i + 1 ..] else "";
+            const host = hostOnly(headers.host);
+
+            if (req.head.method == .POST and std.mem.eql(u8, path, "/api/upload")) {
+                return self.handleUpload(arena, req, headers, query);
+            }
+            if ((req.head.method == .GET or req.head.method == .HEAD) and
+                path.len > 1 and path[0] == '/' and std.ascii.eqlIgnoreCase(host, self.cfg.upload_host))
+            {
+                return self.handleDownload(arena, req, headers, path[1..]);
+            }
+            try req.respond("Not Found\n", .{ .status = .not_found });
+            return true;
+        }
+
+        fn handleUpload(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, headers: Headers, query: []const u8) !bool {
+            const json_header = [_]http.Header{.{ .name = "content-type", .value = "application/json" }};
+            const boundary = if (req.head.content_type) |ct| multipart.boundaryFromContentType(ct) else null;
+            if (boundary == null) {
+                try req.respond(try json.errorArray(arena, "You didn't supply a file to upload."), .{ .status = .bad_request, .extra_headers = &json_header });
+                return false;
+            }
+            const boundary_copy = try arena.dupe(u8, boundary.?);
+
+            const max_body = self.cfg.per_upload_limit + body_overhead;
+            if (req.head.content_length) |len| if (len > max_body) {
+                try req.respond(try json.errorArray(arena, try upload.limitMessage(arena, "This file exceeds the max upload size of ", self.cfg.per_upload_limit, ".")), .{ .status = .payload_too_large, .extra_headers = &json_header, .keep_alive = false });
+                return false;
+            };
+
+            const query_key = queryParam(query, "key");
+            const scheme = if (headers.forwarded_proto) |p| (if (std.ascii.eqlIgnoreCase(p, "https")) "https" else "http") else "http";
+            var now_buf: [19]u8 = undefined;
+            const now = try arena.dupe(u8, clock.formatUtc(&now_buf, @intCast(Io.Timestamp.now(self.io, .real).toSeconds())));
+            const request_host = try arena.dupe(u8, headers.host);
+
+            var body_buf: [8 * 1024]u8 = undefined;
+            const body_reader = if (req.head.expect != null)
+                try req.readerExpectContinue(&body_buf)
+            else
+                req.readerExpectNone(&body_buf);
+            var limit_buf: [8 * 1024]u8 = undefined;
+            var limited = body_reader.limited(.limited64(max_body), &limit_buf);
+            var parser = multipart.Parser.init(&limited.interface, boundary_copy, .{});
+
+            const reply = upload.handle(arena, self.io, self.io, self.cfg, self.db, self.root, &parser, .{
+                .query_key = query_key,
+                .host = request_host,
+                .scheme = scheme,
+                .now = now,
+            }) catch |err| blk: {
+                if (isMalformedBody(err)) {
+                    break :blk upload.Reply{ .status = 400, .body = try json.errorArray(arena, "The file you're trying to upload isn't a valid form upload.") };
+                }
+                if (isDbUnavailable(err)) {
+                    log.err("upload failed, database unavailable: {s}", .{@errorName(err)});
+                    break :blk upload.Reply{ .status = 503, .body = try json.errorArray(arena, "Service Unavailable") };
+                }
+                log.err("upload failed: {s}", .{@errorName(err)});
+                break :blk upload.Reply{ .status = 500, .body = try json.errorArray(arena, "Internal Server Error") };
+            };
+            // After an error the body may be half-read: do not reuse the connection.
+            const reusable = reply.status < 400;
+            try req.respond(reply.body, .{
+                .status = @fromBackingInt(@intCast(reply.status)),
+                .extra_headers = &json_header,
+                .keep_alive = reusable,
+            });
+            return reusable;
+        }
+
+        fn handleDownload(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, headers: Headers, name: []const u8) !bool {
+            const plan = download.resolve(arena, self.io, self.db, self.root, name) catch |err| {
+                if (!isDbUnavailable(err)) return err;
+                log.err("download failed, database unavailable: {s}", .{@errorName(err)});
+                try req.respond("Service Unavailable\n", .{ .status = .service_unavailable, .keep_alive = false });
+                return false;
+            };
+            const found = switch (plan) {
+                .not_found => {
+                    try req.respond("Not Found\n", .{ .status = .not_found });
+                    return true;
+                },
+                .found => |f| f,
+            };
+
+            const ip = clientIp(headers.forwarded_for);
+            const now_ms: i64 = Io.Timestamp.now(self.io, .real).toMilliseconds();
+            if (self.debounce.shouldCount(self.io, now_ms, ip, found.name)) {
+                self.db.incrementViews(found.upload_id) catch |err| log.warn("view counter failed: {s}", .{@errorName(err)});
+            }
+
+            const prepared = try download.prepare(arena, self.cfg, found);
+            const common = [_]http.Header{
+                .{ .name = "content-disposition", .value = prepared.content_disposition },
+                .{ .name = "x-content-type-options", .value = "nosniff" },
+            };
+            switch (prepared.body) {
+                .x_accel => |p| {
+                    const hs = common ++ [_]http.Header{.{ .name = "x-accel-redirect", .value = p }};
+                    try req.respond("", .{ .extra_headers = &hs });
+                },
+                .x_sendfile => |p| {
+                    const hs = common ++ [_]http.Header{.{ .name = "x-sendfile", .value = p }};
+                    try req.respond("", .{ .extra_headers = &hs });
+                },
+                .direct => |content_type| try self.sendDirect(req, found.rel_path, content_type, &common, headers.range),
+            }
+            return true;
+        }
+
+        fn sendDirect(self: *Self, req: *http.Server.Request, rel_path: []const u8, content_type: []const u8, common: []const http.Header, range_header: ?[]const u8) !void {
+            var f = try self.root.openFile(self.io, rel_path, .{});
+            defer f.close(self.io);
+            const size = try f.length(self.io);
+
+            const range = download.parseRange(range_header, size) catch {
+                var cr: [48]u8 = undefined;
+                const hs = [_]http.Header{.{ .name = "content-range", .value = try std.fmt.bufPrint(&cr, "bytes */{d}", .{size}) }};
+                try req.respond("", .{ .status = .range_not_satisfiable, .extra_headers = &hs });
+                return;
+            };
+
+            var fbuf: [16 * 1024]u8 = undefined;
+            var fr = f.reader(self.io, &fbuf);
+            var status: http.Status = .ok;
+            var start: u64 = 0;
+            var len: u64 = size;
+            var cr_buf: [64]u8 = undefined;
+            var cr_header: ?http.Header = null;
+            if (range) |r| {
+                status = .partial_content;
+                start = r.start;
+                len = r.end_inclusive - r.start + 1;
+                cr_header = .{ .name = "content-range", .value = try std.fmt.bufPrint(&cr_buf, "bytes {d}-{d}/{d}", .{ r.start, r.end_inclusive, size }) };
+                try fr.seekTo(start);
+            }
+
+            var hs: [6]http.Header = undefined;
+            var n: usize = 0;
+            for (common) |h| {
+                hs[n] = h;
+                n += 1;
+            }
+            hs[n] = .{ .name = "content-type", .value = content_type };
+            n += 1;
+            hs[n] = .{ .name = "accept-ranges", .value = "bytes" };
+            n += 1;
+            if (cr_header) |h| {
+                hs[n] = h;
+                n += 1;
+            }
+
+            var wbuf: [8 * 1024]u8 = undefined;
+            var bw = try req.respondStreaming(&wbuf, .{
+                .content_length = len,
+                .respond_options = .{ .status = status, .extra_headers = hs[0..n] },
+            });
+            if (req.head.method == .HEAD) {
+                // The eliding writer only counts bytes; end() asserts the count
+                // matches content-length, so "write" the body without reading it.
+                try bw.writer.splatByteAll(0, len);
+                try bw.end();
+                return;
+            }
+            var chunk: [16 * 1024]u8 = undefined;
+            var remaining = len;
+            while (remaining > 0) {
+                const want: usize = @intCast(@min(chunk.len, remaining));
+                const got = try fr.interface.readSliceShort(chunk[0..want]);
+                // The file shrank after we promised content-length bytes. end()
+                // would assert (a panic kills the process), so fail the connection.
+                if (got == 0) return error.FileTruncated;
+                try bw.writer.writeAll(chunk[0..got]);
+                remaining -= got;
+            }
+            try bw.end();
+        }
+    };
+}
+
+/// Errors that mean "the client sent a broken body" (as opposed to a server fault).
+fn isMalformedBody(err: anyerror) bool {
+    return err == error.MalformedMultipart or err == error.HeaderTooLarge or
+        err == error.TooManyParts or err == error.EndOfStream or err == error.ReadFailed;
+}
+
+/// The database could not be reached even after the one reconnect attempt:
+/// the client should retry later (503), it is not an application bug (500).
+fn isDbUnavailable(err: anyerror) bool {
+    return err == error.ConnectionLost or err == error.ConnectFailed;
+}
+
+test "database outages are 503, everything else is not" {
+    try std.testing.expect(isDbUnavailable(error.ConnectionLost));
+    try std.testing.expect(isDbUnavailable(error.ConnectFailed));
+    try std.testing.expect(!isDbUnavailable(error.QueryFailed));
+    try std.testing.expect(!isDbUnavailable(error.OutOfMemory));
+    try std.testing.expect(!isMalformedBody(error.ConnectionLost));
+}
+
+fn hostOnly(host_header: []const u8) []const u8 {
+    if (host_header.len > 0 and host_header[0] == '[') {
+        const end = std.mem.indexOfScalar(u8, host_header, ']') orelse return host_header;
+        return host_header[0 .. end + 1];
+    }
+    const colon = std.mem.lastIndexOfScalar(u8, host_header, ':') orelse return host_header;
+    return host_header[0..colon];
+}
+
+fn queryParam(query: []const u8, key: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, query, '&');
+    while (it.next()) |pair| {
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+        if (std.mem.eql(u8, pair[0..eq], key)) return pair[eq + 1 ..];
+    }
+    return null;
+}
+
+/// First element of X-Forwarded-For (set by the trusted nginx), or a
+/// placeholder so a missing header still debounces consistently.
+fn clientIp(forwarded_for: ?[]const u8) []const u8 {
+    const v = forwarded_for orelse return "unknown";
+    const comma = std.mem.indexOfScalar(u8, v, ',') orelse v.len;
+    const ip = std.mem.trim(u8, v[0..comma], " \t");
+    return if (ip.len == 0 or ip.len > 64) "unknown" else ip;
+}
+
+test "hostOnly strips ports" {
+    try std.testing.expectEqualStrings("a.example.com", hostOnly("a.example.com:8443"));
+    try std.testing.expectEqualStrings("a.example.com", hostOnly("a.example.com"));
+    try std.testing.expectEqualStrings("[::1]", hostOnly("[::1]:80"));
+}
+
+test "queryParam and clientIp" {
+    try std.testing.expectEqualStrings("K1", queryParam("a=1&key=K1", "key").?);
+    try std.testing.expect(queryParam("a=1", "key") == null);
+    try std.testing.expectEqualStrings("1.2.3.4", clientIp("1.2.3.4, 10.0.0.1"));
+    try std.testing.expectEqualStrings("unknown", clientIp(null));
+}
