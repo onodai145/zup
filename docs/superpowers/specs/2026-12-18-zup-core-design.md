@@ -1,0 +1,256 @@
+# zup コア段階 設計仕様書
+
+- 日付: 2026-12-18
+- 対象: uPste(PHP / Laravel 5.2、アーカイブ済み)の Zig による互換再実装「zup」のうち、第1段階(コア)
+- 参照元: `lwatsondev/uPste`(ローカル: `~/repos/github.com/lwatsondev/uPste`)
+
+## 1. 目的
+
+メンテされなくなった uPste を、**既存の DB とアップロード済みファイルをそのまま使い回せる形で**、Zig で置き換える。主な利用者は作者本人だが、サービスはインターネットに公開される。動機の一部は Zig を使うこと自体にある。
+
+成功基準:
+
+1. 既存クライアント(ShareX、curl、`resources/views/account/resources/bash.blade.php` のスクリプト)が、設定の変更なしで `POST /api/upload` を使える。
+2. 既存のアップロード済みファイルが、移行作業なしで配信される。
+3. DB スキーマを変更しない。旧 PHP に戻すのが nginx の upstream の切り戻しだけで済む。
+4. 公開運用に耐える(第10節)。
+
+## 2. スコープ
+
+全機能の移植は1つの仕様書には大きすぎるため、3段階に分ける。各段階で仕様、計画、実装を回す。**本書は第1段階のみを定義する。**
+
+| 段階 | 内容 |
+|---|---|
+| 1. コア(本書) | 設定、MySQL 層、HTTP の土台、`POST /api/upload`、`GET /{name}` の配信、保存レイアウト互換、ビューカウンタ |
+| 2. Web UI | 登録、ログイン、セッション、アカウント画面、管理画面、パスワードリセット、メール、所有者閲覧の除外 |
+| 3. 付随機能 | サムネイル、EXIF 除去、reCAPTCHA、honeypot |
+
+### 第1段階の非目標
+
+- DB スキーマの変更と、マイグレーションの実行
+- 画像処理(サムネイル生成、EXIF 除去)。画像も他のファイルと同様に、受け取ったまま保存する。
+- セッション、Web UI、メール送信、reCAPTCHA
+- API キーのハッシュ化(複数のシステムが同じ列を読むため、変えるなら別段階で扱う)
+- `sessions` / `jobs` / `failed_jobs` / `preferences` / `password_resets` テーブルへのアクセス
+
+## 3. 前提と制約
+
+- **Zig 0.17.1**(2026-11-02 リリースの最新安定版。1.0 前なので、版ごとに標準ライブラリ API が壊れる前提で、`build.zig.zon` の `minimum_zig_version` で版を固定する)
+- DB は **MySQL**(稼働中の版は、計画書の最初の検証タスクで確認する。第12節)
+- DB クライアントは **libmariadb(MariaDB Connector/C)を `@cImport` で呼ぶ**
+- nginx の背後で動かす。TLS、サイズ制限、低速攻撃への対策は nginx が担う。
+- 日時は **UTC**(現行の `config/app.php` の `timezone` が `UTC`)。書式は `Y-m-d H:i:s`
+- 設定は現行と**同名の環境変数**で受け取る(第5節)。
+
+## 4. 全体構成
+
+```
+client ──TLS──> nginx ──127.0.0.1 / UNIX socket──> zup (単一バイナリ) ──> MySQL
+                  │                                      │
+                  └── internal /uploads (x-accel) <──────┴── storage/app/uploads
+```
+
+- ワーカーは**スレッドプール(ブロッキング IO)**。`libmariadb` が同期 API のため、非同期にしない。各ワーカーが MySQL 接続を持つ小さな接続プールを使う。
+- リクエストごとに arena アロケータを使う。
+- モジュール構成:
+
+```
+build.zig / build.zig.zon
+src/
+  main.zig          起動、設定読み込み、スレッドプール
+  config.zig        環境変数 / .env の解析
+  http/             リクエスト解析、ルーティング、レスポンス、multipart
+  db/               libmariadb ラッパー、prepared statement、リポジトリ(users / uploads)
+  storage.zig       保存パス導出、アトミック書き込み、削除
+  auth.zig          API キー認証
+  handlers/         api_upload.zig, download.zig
+  views_debounce.zig  ビューカウンタのデバウンス(プロセス内メモリ + mutex)
+  errors.zig        error → HTTP ステータス / 互換 JSON の変換層
+tests/              単体テストと結合テスト
+deploy/             nginx.conf.example, zup.service(systemd ユニット例)
+docs/superpowers/   specs, plans
+```
+
+- **HTTP 層の方針**: Zig 0.17.1 の `std.http.Server` が本書の要件(ストリーム読み取り、タイムアウト、ヘッダ・ボディ上限)を満たすかを、計画書の検証タスクで確認する。満たす場合はそれを使い、満たさない場合は、`http/` に最小限の HTTP/1.1 パーサを自前で書く。どちらの場合も、`http/` モジュールの外向きインターフェイスは変えない。
+- 画像処理は第3段階で追加する。その際に別プロセスへ切り離せるよう、最初から独立したモジュールにする。
+
+## 5. 設定
+
+現行 `.env.example` と同名の環境変数を使う。`.env` ファイルがあれば読む(環境変数が優先)。
+
+第1段階で使うもの:
+
+| 変数 | 意味 | 既定 |
+|---|---|---|
+| `DB_CONNECTION` | `mysql` のみ受け付ける。それ以外は起動時エラー | — |
+| `DB_HOST` / `DB_PORT` / `DB_DATABASE` / `DB_USERNAME` / `DB_PASSWORD` | 接続情報 | `DB_PORT` は 3306 |
+| `UPLOAD_URL` | 配信 URL。**ホスト部分が配信ルートの条件になる**(第7節) | `https://a.example.com` |
+| `UPLOAD_SLUG_LENGTH` | slug の初期長 | 3 |
+| `PER_UPLOAD_LIMIT` | 1ファイルの上限(MB × 1,000,000 バイト) | 20 |
+| `USER_STORAGE_QUOTA` | ユーザーごとの容量上限(MB × 1,000,000 バイト)。0 は無制限 | 0 |
+| `REQUIRE_USER_APPROVAL` | `enabled` でないユーザーを拒否する | true |
+| `REQUIRE_EMAIL_VERIFICATION` | `confirmed` でないユーザーを拒否する | false |
+| `SENDFILE_METHOD` | `x-accel` / `x-sendfile` / `null` | null |
+| `STORAGE_PATH` | `storage/app` の絶対パス(zup で追加) | — |
+| `LISTEN` | 待ち受け先(zup で追加)。`127.0.0.1:PORT` か UNIX ソケット | `127.0.0.1:8080` |
+
+zup で追加する2つ(`STORAGE_PATH` と `LISTEN`)以外は現行と同じ意味にする。それ以外の現行変数は第1段階では読まず、存在しても無視する。
+
+## 6. DB 互換
+
+- **スキーマは一切変更しない。** zup はマイグレーションを実行しない。スキーマの所有者は既存の Laravel マイグレーションとする。
+- 触るのは `users`(読み取りのみ)と `uploads`(読み書き)。使う列:
+  - `users`: `id`, `apikey`, `admin`, `enabled`, `banned`, `confirmed`
+  - `uploads`: `id`, `user_id`, `hash`, `name`(unique), `size`, `original_name`, `original_hash`, `views`, `created_at`, `updated_at`
+- zup 用に**別の MySQL ユーザー**を作り、`users` への `SELECT`、`uploads` への `SELECT, INSERT, UPDATE, DELETE` だけを与える。
+- SQL は**すべて prepared statement**(`mysql_stmt_*`)。文字列連結で SQL を組み立てない。
+- `created_at` / `updated_at` は UTC の `Y-m-d H:i:s` で書く。
+
+## 7. エンドポイント
+
+### 7.1 ホストによるルーティング
+
+現行の `Route::group(['domain' => parse_url(UPLOAD_URL)['host']])` を再現する。
+
+- `GET /{name}` は、`Host` が `UPLOAD_URL` のホストと一致するときに配信ルートとして扱う。
+- `UPLOAD_URL` のホストがアプリ本体のホストと同じ場合は、**単一ドメイン**で動く。別の場合は2ドメインで動く。zup が行う判定は、この Host の比較だけである。
+- 新規の slug は必ず拡張子を含む(拡張子がなければ `txt`)ので、`login` や `register` などのアプリのパスと衝突しない。
+
+### 7.2 `POST /api/upload`
+
+**リクエスト**: `multipart/form-data`。`key`(API キー。クエリ文字列でも受け付けて現行と互換にする)と `file`。
+
+**認証**(現行 `ApiAuthenticate` と同じ順序。メッセージは lang ではなくコード文字列):
+
+| 条件 | HTTP | ボディ |
+|---|---|---|
+| `key` なし | 401 | `["missing_api_key"]` |
+| `key` に対応するユーザーなし | 401 | `["invalid_api_key"]` |
+| `REQUIRE_EMAIL_VERIFICATION` かつ `confirmed` でない | 401 | `["email_not_confirmed"]` |
+| `REQUIRE_USER_APPROVAL` かつ `enabled` でない | 401 | `["account_not_approved"]` |
+| `banned` | 401 | `["user_banned"]` |
+
+**アップロード処理**(現行 `Api\UploadController::post` と同じ順序):
+
+| 条件 | HTTP | メッセージ(`resources/lang/en/messages.php`) |
+|---|---|---|
+| `file` パートがない | 400 | `upload_file_not_found`: "You didn't supply a file to upload." |
+| 有効なアップロードでない | 400 | `invalid_file_upload`: "The file you're trying to upload isn't a valid form upload." |
+| サイズ ≥ `PER_UPLOAD_LIMIT` | 413 | `upload_too_large`: "This file exceeds the max upload size of :limit." |
+| クォータ超過(下記) | 403 | `upload_quota_reached`: "You have reached the per-user storage quota of :limit." |
+
+- エラーボディは、1要素の JSON 配列(例 `["You didn't supply a file to upload."]`)。
+- `:limit` は現行の `formatBytes`(1000 進、小数点以下2桁で丸め、単位は B / KB / MB / GB / TB。例 `20 MB`)で整形する。
+- **現行コードの不整合**: PHP のコントローラは `messages.reached_upload_limit` を参照しているが、lang に定義されているキーは `upload_quota_reached` である。そのため現行は、キー文字列そのもの(`messages.reached_upload_limit`)をボディに返している。**zup は定義済みの文言(`upload_quota_reached`)を返す。** これは意図的な差分である。
+- クォータ判定: `USER_STORAGE_QUOTA > 0` かつユーザーが特権でない(`admin` または `id = 1` でない)とき、`SUM(size) + 今回のサイズ >= USER_STORAGE_QUOTA` なら拒否する。`SUM(size)` はキャッシュせず、リクエストごとに DB から取る。
+- サイズの比較は、現行と同じ `>=` を使う(境界値の挙動を変えない)。
+
+**成功時**:
+
+1. 受信ボディを、保存先と同じファイルシステムの一時ファイルへストリームしながら、sha1(`original_hash`)を計算する。
+2. 同一ユーザーに同じ `original_hash` の行があれば、その行の URL を返す。`original_name` が異なる場合のみ `original_name` と `updated_at` を更新する。ステータスは新規作成と同じ 201 で、一時ファイルは削除する。
+3. 新規の場合は slug を生成し(第9節)、一時ファイルを最終パスへアトミックに rename し、`uploads` に INSERT する。INSERT が失敗したら最終ファイルを削除する。`hash` は保存後ファイルの sha1、`size` は保存後のバイト数(第1段階では再エンコードしないので `original_hash` と同じ値)。
+4. 201 で次の JSON を返す(スラッシュはエスケープしない)。
+
+```json
+{"url": "<UPLOAD_URL の末尾スラッシュ正規化後><name>", "delete_url": "<scheme>://<アプリのホスト>/u/uploads/<name>/delete"}
+```
+
+- `delete_url` は、第1段階では**エンドポイントを提供しない**。旧 PHP の `/u/uploads/{name}/delete` が処理するため、並行運用中は nginx が `/u/` を PHP へ振る(第11節)。URL の生成に使う scheme は信頼するプロキシ(ループバック)からの `X-Forwarded-Proto`、ホストは `Host` ヘッダから取る。
+
+### 7.3 `GET /{name}`(配信ホストのみ)
+
+現行 `DownloadController::get` の順序を維持する。
+
+1. `name` を検証する(第9節)。不正なら、ファイルシステムに触れずに 404。
+2. `uploads` を `name` で引く。行がなければ 404。
+3. ファイル(第8節のパス)が存在しなければ 404。
+4. 所有ユーザーが `banned` なら 404。
+5. ビューカウンタ(7.4)。
+6. ファイルを送る(7.5)。
+
+### 7.4 ビューカウンタ
+
+- 現行は `cached_view:<IP>:<name>` を60秒キャッシュして、`uploads.views` を `UPDATE ... SET views = views + 1` で増やしている。zup は同じ意味を、プロセス内のメモリ(mutex 付きのハッシュマップ、60秒の TTL)で実現する。再起動でデバウンスの状態が消えることは許容する。
+- クライアント IP は、信頼するプロキシ(ループバック)からの `X-Forwarded-For` の先頭要素のみから取る。それ以外のソースからのヘッダは無視する。
+- **挙動の差**: 現行は「ログイン中の所有者の閲覧は数えない」が、第1段階にはセッションがないので、所有者の閲覧も数える。この処理は第2段階で入る。
+
+### 7.5 ファイルの送出
+
+`SENDFILE_METHOD` に従う。
+
+| 値 | 動作 |
+|---|---|
+| `x-accel` | `X-Accel-Redirect: /uploads/<md5>/<md5>/<name>` を返し、`Content-Type` は空にする。MIME は nginx の `types` に任せる。 |
+| `x-sendfile` | `X-Sendfile: <絶対パス>` を返し、`Content-Type` は空にする。 |
+| `null` | zup 自身がストリーム配信する。`Content-Type` は拡張子の小さな表から決め、不明なら `application/octet-stream`、HTML・SVG・JS など実行され得る種類は `text/plain` に固定する。単一の `Range` に対応する(動画のシークのため)。 |
+
+いずれの場合も付けるヘッダ:
+
+- `Content-Disposition: inline; filename="<original_name>"`。ファイル名から `"`、`\`、CR、LF、制御文字を除去する(ヘッダインジェクション対策)。
+- `X-Content-Type-Options: nosniff`
+
+## 8. 保存レイアウト(既存ファイルとの互換)
+
+現行 `Upload::getDir()` / `getPath()` と同じ規則を再現する。`storage/app` を `STORAGE_PATH` とする。
+
+```
+<STORAGE_PATH>/uploads/<md5(user_id の10進文字列)>/<md5(name の先頭1文字(UTF-8))>/<name>
+```
+
+- 先頭1文字は UTF-8 のコードポイント単位。新規の slug は ASCII だが、既存の行に対しても現行と同じ結果になるようにする。
+- `md5` は互換性のためだけに使う(セキュリティ用途ではない)。
+- 第1段階ではサムネイル(`thumbnails/` 以下の同構造のパス)を作らない。既存のサムネイルは触らない。
+- ファイルの削除は第2段階で入る。第1段階では、INSERT 失敗時の自分が作ったファイルの後始末だけを行う。
+
+## 9. slug と拡張子
+
+- slug は `[A-Za-z0-9]` の 62 文字から `std.crypto.random` で生成し、`name = <slug>.<ext>` とする。
+- 長さは `UPLOAD_SLUG_LENGTH` から始め、衝突するたびに 1 ずつ伸ばして再試行する。現行は「存在確認してから INSERT」で競合に弱いので、**`uploads.name` の unique 制約違反を検知して再試行**する形にする。
+- 拡張子は、クライアントのファイル名の拡張子を使う。**`[A-Za-z0-9]` のみ、長さ 1〜10 の許可リスト**で検証し、通らなければ破棄して `txt` にする(現行は空のときのみ MIME から推測するが、zup は第1段階では推測せず `txt` にする。MIME 推測は第3段階で検討する)。大文字小文字や `jpeg` などの表記は、現行と同じくクライアントの値のまま保存する(`jpeg` から `jpg` への正規化は、現行では MIME から推測した場合にしか行われないので、第1段階では行わない)。
+- `name` は DB とファイルパスに入るので、配信時(7.3)にも `[A-Za-z0-9.]` のみ、長さ上限つきで検証し、`/`、`..`、NUL などを含むものはファイルシステムに触れる前に 404 にする。
+
+## 10. セキュリティ
+
+1. **信頼境界は nginx とアプリの間**。zup はループバックか UNIX ソケットでのみ待ち受ける。
+2. 多層防御として、アプリ側にも**ヘッダ上限、ボディ上限(`PER_UPLOAD_LIMIT` + multipart の余裕分)、読み取りタイムアウト、同時接続数の上限**を持つ。
+3. **multipart パーサ**は、パート数、ヘッダ長、`file` パートは先頭のみ、という上限をかける。ボディはメモリに載せず、一時ファイルへストリームする。失敗時は一時ファイルを必ず削除する。
+4. **SQL は prepared statement のみ**(第6節)。
+5. **ビルドは本番も `ReleaseSafe`**(境界チェックと整数オーバーフロー検出を残す)。`ReleaseFast` は使わない。テストでは leak 検出つきのアロケータを使う。
+6. **ログ**には API キーとクエリ文字列を出さない。DB のパスワードは環境変数から読み、ログに出さない。
+7. **配信ドメインの隔離**:
+   - 配信ホストをアプリ本体と別にする2ドメイン構成を**推奨の既定**とし、`deploy/nginx.conf.example` もこの構成で書く。理由は、アップロードされたコンテンツがアプリ本体と同じオリジンで動くことを避けるため。
+   - 単一ドメインも許可する(第7.1節)。そのため、**ドメイン構成に関係なく常に**、配信レスポンスに `X-Content-Type-Options: nosniff` を付け、セッション Cookie(第2段階)は `HttpOnly` と `SameSite` を付ける。
+   - 配信レスポンスへの `Content-Security-Policy: sandbox` は、PDF や動画の直接表示に影響しないかを検証してから採否を決める(第12節)。
+8. 成果物として、`deploy/nginx.conf.example`(`limit_req` による `/api` のブルートフォース対策、`client_max_body_size`、`internal` の `/uploads` を含む)と、`deploy/zup.service`(`NoNewPrivileges`、`ProtectSystem=strict`、`PrivateTmp`、書き込み許可は storage のみ、`Restart=always`)を用意する。
+9. 画像などの信頼できない入力をパースする C ライブラリは、第3段階で導入するときに、プロセス分離を含めて別途設計する。第1段階には含まれない。
+
+## 11. エラー処理、テスト、切り替え
+
+### エラー処理
+
+- ハンドラは Zig の error union でエラーを返す。**`errors.zig` の1か所で** HTTP ステータスと互換 JSON に対応づける。
+- 想定外の内部エラーは、汎用の 500 JSON を返し、詳細はログにだけ残す。
+- DB の接続断は、そのリクエスト内で1回だけ再接続を試み、失敗したら 503 にする。
+- Zig では panic がプロセス全体を落とすので、入力に依存する経路で `unreachable` を使わない。`Restart=always` と組み合わせる。
+
+### テスト(TDD で進める)
+
+- **単体テスト**(`zig test`): slug 生成、保存パス導出、拡張子の許可リスト、`name` の検証、multipart パーサ(壊れた入力を含む)、`Content-Disposition` のサニタイズ、設定の解析、ビューのデバウンス、`formatBytes`
+- **互換性テスト**: 保存パス導出は、PHP の実装と同じ入力から得た期待値(`md5(user_id)` など)を固定して照合する。
+- **結合テスト**: 使い捨ての MySQL コンテナに、既存マイグレーションと同じスキーマを入れ、zup を起動して HTTP で API の契約(成功時とエラー時の JSON、ステータス)を検証する。スキーマ SQL は既存マイグレーションから起こすので、Laravel 側とずれるリスクがある。対策は計画書で決める。
+
+### 切り替えと戻し
+
+- **並行運用**: nginx で `POST /api/upload` と配信ホストの `GET /{name}` を zup へ、それ以外(`/u/`、`/a/`、`/login` など)を旧 PHP へ振る。DB とストレージは共有する。
+- **既知の問題**: 旧 PHP は `uploads_total_size`、`uploads_size:{id}`、`uploads_count:{id}` を `Cache::rememberForever` で保持し、zup はこれを無効化しない。並行運用中、旧 PHP の画面の集計値が古くなる。対策として、並行運用の間は旧 PHP の `CACHE_DRIVER` を `array` にし、キャッシュを永続させない。
+- **戻し**: スキーマを変えないので、nginx の振り分けを旧 PHP のみに戻すだけでよい。zup が作った行とファイルは、旧 PHP がそのまま読める。
+
+## 12. 計画書の最初に行う検証タスク
+
+仕様の前提に関わるため、実装より先に確認し、結果をこの仕様書へ反映する。いずれも、結果に応じた決定を下記のとおり決めてある。
+
+1. **稼働中の MySQL の版と認証方式**: `libmariadb` で、実サーバー(または同じ版のコンテナ)へ接続できることを確認する。接続できない認証プラグインの場合は、DB ユーザーの認証方式を変えるか、接続ライブラリを変える。
+2. **`std.http.Server` の適合**: 7.2 のストリーム読み取り、タイムアウト、上限が実現できなければ、第4節の方針どおり最小限の自前 HTTP/1.1 パーサを書く。
+3. **CSP `sandbox` の影響**: 画像、PDF、動画の直接表示を確認し、影響があれば採用しない。
+4. **bcrypt の `$2y$`**(第2段階で必要。第1段階では使わない): Zig 0.17.1 の `std.crypto.pwhash.bcrypt` の `strVerify` が `$2y$` を受け付けるかを、標準ライブラリのソースで確認する。公式の一次情報はまだ見つかっていない。サードパーティの記事は、`$2y$` を受け付けない場合に接頭辞を `$2b$` へ読み替えれば同じハッシュが得られるとしている。受け付けない場合はこの読み替えを採用し、PHP が生成した実際のハッシュをテストベクタにする。
