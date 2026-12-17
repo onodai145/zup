@@ -4,7 +4,9 @@ comptime {
     _ = @import("debounce.zig");
     _ = @import("disposition.zig");
     _ = @import("format.zig");
+    _ = @import("multipart.zig");
     _ = @import("names.zig");
     _ = @import("slug.zig");
+    _ = @import("storage.zig");
     _ = @import("storage_path.zig");
 }
