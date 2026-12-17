@@ -1,0 +1,441 @@
+//! POST /api/upload. See spec section 7.2.
+//!
+//! Generic over `db` (duck-typed, see fake_db.zig for the full interface) and
+//! `rng` (anything with `random(buf)`; std.Io qualifies), so the whole flow is
+//! testable without MySQL or a network.
+const std = @import("std");
+const Io = std.Io;
+const Config = @import("config.zig").Config;
+const format = @import("format.zig");
+const json = @import("json.zig");
+const model = @import("model.zig");
+const multipart = @import("multipart.zig");
+const names = @import("names.zig");
+const slug = @import("slug.zig");
+const storage = @import("storage.zig");
+const storage_path = @import("storage_path.zig");
+
+pub const Reply = struct {
+    status: u16,
+    /// JSON text, allocated from the request arena.
+    body: []const u8,
+};
+
+pub const Request = struct {
+    /// `key` from the query string (the multipart `key` field wins over it).
+    query_key: ?[]const u8,
+    /// Request Host header and scheme, used to build delete_url.
+    host: []const u8,
+    scheme: []const u8,
+    /// Current UTC time as `Y-m-d H:i:s`.
+    now: []const u8,
+};
+
+const File = union(enum) {
+    none,
+    too_large,
+    stored: struct { temp: []const u8, sha1: storage.Sha1Hex, size: u64, original_name: []const u8 },
+};
+
+fn errReply(arena: std.mem.Allocator, status: u16, message: []const u8) !Reply {
+    return .{ .status = status, .body = try json.errorArray(arena, message) };
+}
+
+/// Handles one upload. Unexpected failures (DB, filesystem) are returned as
+/// errors for the caller to turn into a generic 500.
+pub fn limitMessage(arena: std.mem.Allocator, comptime before: []const u8, limit: u64, comptime after: []const u8) ![]const u8 {
+    var buf: [48]u8 = undefined;
+    const human = try format.formatBytes(&buf, limit);
+    return std.fmt.allocPrint(arena, before ++ "{s}" ++ after, .{human});
+}
+
+pub fn handle(
+    arena: std.mem.Allocator,
+    io: Io,
+    rng: anytype,
+    cfg: *const Config,
+    db: anytype,
+    root: Io.Dir,
+    parser: *multipart.Parser,
+    req: Request,
+) !Reply {
+    var key: ?[]const u8 = req.query_key;
+    var file: File = .none;
+    var seen_file = false;
+    var placed = false;
+    defer if (!placed) switch (file) {
+        .stored => |s| storage.discard(io, root, s.temp),
+        else => {},
+    };
+
+    // ---- parse the body (any part order) ------------------------------------
+    var header_buf: [1024]u8 = undefined;
+    var key_buf: [256]u8 = undefined;
+    while (try parser.next(&header_buf)) |part| {
+        if (std.mem.eql(u8, part.name, "key")) {
+            const v = parser.readField(&key_buf) catch |e| switch (e) {
+                error.PartTooLarge => return errReply(arena, 401, "invalid_api_key"),
+                else => return e,
+            };
+            key = try arena.dupe(u8, v);
+        } else if (std.mem.eql(u8, part.name, "file") and part.filename != null and !seen_file) {
+            seen_file = true;
+            const original_name = try arena.dupe(u8, names.baseName(part.filename.?));
+            var tmp_buf: [storage.tmp_dir.len + 1 + 16]u8 = undefined;
+            const temp = try arena.dupe(u8, storage.tempName(rng, &tmp_buf));
+            // uPste rejects size >= limit, so the largest accepted size is limit - 1.
+            const max_accepted = cfg.per_upload_limit -| 1;
+            if (storage.storeStream(io, root, temp, parser, max_accepted)) |s| {
+                file = .{ .stored = .{ .temp = temp, .sha1 = s.sha1, .size = s.size, .original_name = original_name } };
+            } else |e| switch (e) {
+                error.TooLarge => file = .too_large,
+                else => return e,
+            }
+        }
+    }
+
+    // ---- authentication (same order as uPste's ApiAuthenticate) ----------------
+    const k = key orelse return errReply(arena, 401, "missing_api_key");
+    const user = (try db.findUserByApiKey(arena, k)) orelse return errReply(arena, 401, "invalid_api_key");
+    if (cfg.require_email_verification and !user.confirmed) return errReply(arena, 401, "email_not_confirmed");
+    if (cfg.require_user_approval and !user.enabled) return errReply(arena, 401, "account_not_approved");
+    if (user.banned) return errReply(arena, 401, "user_banned");
+
+    // ---- upload checks (same order as UploadController::post) ------------------
+    const stored = switch (file) {
+        .none => return errReply(arena, 400, "You didn't supply a file to upload."),
+        .too_large => return errReply(arena, 413, try limitMessage(arena, "This file exceeds the max upload size of ", cfg.per_upload_limit, ".")),
+        .stored => |s| s,
+    };
+    if (!names.isStorableOriginalName(stored.original_name)) {
+        return errReply(arena, 400, "The file you're trying to upload isn't a valid form upload.");
+    }
+    if (cfg.user_storage_quota > 0 and !user.isPrivileged()) {
+        const used = try db.sumUserUploadSize(user.id);
+        if (used + stored.size >= cfg.user_storage_quota) {
+            return errReply(arena, 403, try limitMessage(arena, "You have reached the per-user storage quota of ", cfg.user_storage_quota, "."));
+        }
+    }
+
+    // ---- duplicate of an earlier upload by the same user ----------------------
+    if (try db.findUploadByOriginalHash(arena, user.id, &stored.sha1)) |existing| {
+        if (!std.mem.eql(u8, existing.original_name, stored.original_name)) {
+            try db.updateOriginalName(existing.id, stored.original_name, req.now);
+        }
+        return success(arena, cfg, req, existing.name);
+    }
+
+    // ---- reserve a unique name, then move the file into place -------------------
+    const ext = names.sanitizeExt(names.extensionOf(stored.original_name));
+    var name_buf: [names.max_name_len]u8 = undefined;
+    var len = cfg.slug_length;
+    const name: []const u8 = while (true) {
+        const candidate = slug.makeName(&name_buf, rng, len, ext) catch |e| switch (e) {
+            error.NameTooLong => return error.NameSpaceExhausted,
+        };
+        db.insertUpload(.{
+            .user_id = user.id,
+            .hash = &stored.sha1,
+            .name = candidate,
+            .size = stored.size,
+            .original_name = stored.original_name,
+            .original_hash = &stored.sha1,
+            .now = req.now,
+        }) catch |e| {
+            if (e == error.DuplicateName) {
+                len += 1;
+                continue;
+            }
+            return e;
+        };
+        break try arena.dupe(u8, candidate);
+    };
+
+    var path_buf: [160]u8 = undefined;
+    const rel = try storage_path.relativePath(&path_buf, user.id, name);
+    storage.place(io, root, stored.temp, rel) catch |e| {
+        db.deleteUploadByName(name) catch {};
+        return e;
+    };
+    placed = true;
+    return success(arena, cfg, req, name);
+}
+
+fn success(arena: std.mem.Allocator, cfg: *const Config, req: Request, name: []const u8) !Reply {
+    const url = try std.fmt.allocPrint(arena, "{s}{s}", .{ cfg.upload_url, name });
+    const delete_url = try std.fmt.allocPrint(arena, "{s}://{s}/u/uploads/{s}/delete", .{ req.scheme, req.host, name });
+    return .{ .status = 201, .body = try json.uploadResult(arena, url, delete_url) };
+}
+
+// ---- tests ------------------------------------------------------------------
+
+const testing = std.testing;
+const FakeDb = @import("fake_db.zig").FakeDb;
+
+const FakeRng = struct {
+    byte: u8 = 0,
+    pub fn random(self: *FakeRng, out: []u8) void {
+        @memset(out, self.byte);
+    }
+};
+
+fn testConfig() Config {
+    return .{
+        .db_host = "",
+        .db_port = 3306,
+        .db_database = "",
+        .db_username = "",
+        .db_password = "",
+        .upload_url = "https://a.example.com/",
+        .upload_host = "a.example.com",
+        .slug_length = 3,
+        .per_upload_limit = 20_000_000,
+        .user_storage_quota = 0,
+        .require_user_approval = true,
+        .require_email_verification = false,
+        .sendfile = .none,
+        .storage_path = "",
+        .listen_host = "127.0.0.1",
+        .listen_port = 0,
+    };
+}
+
+const good_user: model.User = .{ .id = 7, .admin = false, .enabled = true, .banned = false, .confirmed = true };
+
+fn body(comptime first: []const u8, comptime second: []const u8) []const u8 {
+    return first ++ second ++ "--XB--\r\n";
+}
+const key_part = "--XB\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nK1\r\n";
+fn filePart(comptime filename: []const u8, comptime data: []const u8) []const u8 {
+    return "--XB\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" ++ filename ++ "\"\r\n\r\n" ++ data ++ "\r\n";
+}
+
+const Harness = struct {
+    arena_state: std.heap.ArenaAllocator,
+    tmp: testing.TmpDir,
+    db: FakeDb,
+    cfg: Config,
+    rng: FakeRng = .{},
+
+    fn init() !*Harness {
+        const h = try testing.allocator.create(Harness);
+        h.* = .{
+            .arena_state = std.heap.ArenaAllocator.init(testing.allocator),
+            .tmp = testing.tmpDir(.{}),
+            .db = FakeDb.init(testing.allocator),
+            .cfg = testConfig(),
+        };
+        try h.db.addUser("K1", good_user);
+        return h;
+    }
+    fn deinit(h: *Harness) void {
+        h.db.deinit();
+        h.tmp.cleanup();
+        h.arena_state.deinit();
+        testing.allocator.destroy(h);
+    }
+    fn run(h: *Harness, raw: []const u8, query_key: ?[]const u8) !Reply {
+        var r: Io.Reader = .fixed(raw);
+        var parser = multipart.Parser.init(&r, "XB", .{});
+        return handle(h.arena_state.allocator(), testing.io, &h.rng, &h.cfg, &h.db, h.tmp.dir, &parser, .{
+            .query_key = query_key,
+            .host = "u.example.com",
+            .scheme = "https",
+            .now = "2026-12-18 00:00:00",
+        });
+    }
+    fn tmpIsEmpty(h: *Harness) !bool {
+        var d = h.tmp.dir.openDir(testing.io, "tmp", .{ .iterate = true }) catch return true;
+        defer d.close(testing.io);
+        var it = d.iterate();
+        return (try it.next(testing.io)) == null;
+    }
+};
+
+test "success: row inserted, file placed, 201 with urls" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const reply = try h.run(comptime body(key_part, filePart("My Photo.PNG", "PNGDATA")), null);
+    try testing.expectEqual(@as(u16, 201), reply.status);
+    try testing.expectEqualStrings(
+        "{\"url\":\"https://a.example.com/AAA.PNG\",\"delete_url\":\"https://u.example.com/u/uploads/AAA.PNG/delete\"}",
+        reply.body,
+    );
+    try testing.expectEqual(@as(usize, 1), h.db.uploads.items.len);
+    const row = h.db.uploads.items[0];
+    try testing.expectEqual(@as(u64, 7), row.user_id);
+    try testing.expectEqual(@as(u64, 7), row.size);
+    try testing.expectEqualStrings("My Photo.PNG", row.original_name);
+
+    var path_buf: [160]u8 = undefined;
+    const rel = try storage_path.relativePath(&path_buf, 7, "AAA.PNG");
+    var f = try h.tmp.dir.openFile(testing.io, rel, .{});
+    defer f.close(testing.io);
+    var rb: [16]u8 = undefined;
+    var fr = f.reader(testing.io, &rb);
+    var out: [16]u8 = undefined;
+    const n = try fr.interface.readSliceShort(&out);
+    try testing.expectEqualStrings("PNGDATA", out[0..n]);
+    try testing.expect(try h.tmpIsEmpty());
+}
+
+test "authentication failures use the uPste codes and leave nothing behind" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const f = comptime filePart("a.txt", "x");
+
+    var r = try h.run(comptime "--XB\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n1\r\n" ++ f ++ "--XB--\r\n", null);
+    try testing.expectEqual(@as(u16, 401), r.status);
+    try testing.expectEqualStrings("[\"missing_api_key\"]", r.body);
+
+    r = try h.run(comptime "--XB\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nnope\r\n" ++ f ++ "--XB--\r\n", null);
+    try testing.expectEqualStrings("[\"invalid_api_key\"]", r.body);
+
+    try h.db.addUser("K2", .{ .id = 8, .admin = false, .enabled = false, .banned = false, .confirmed = true });
+    r = try h.run(comptime "--XB\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nK2\r\n" ++ f ++ "--XB--\r\n", null);
+    try testing.expectEqualStrings("[\"account_not_approved\"]", r.body);
+
+    try h.db.addUser("K3", .{ .id = 9, .admin = false, .enabled = true, .banned = true, .confirmed = true });
+    r = try h.run(comptime "--XB\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nK3\r\n" ++ f ++ "--XB--\r\n", null);
+    try testing.expectEqualStrings("[\"user_banned\"]", r.body);
+
+    h.cfg.require_email_verification = true;
+    try h.db.addUser("K4", .{ .id = 10, .admin = false, .enabled = true, .banned = false, .confirmed = false });
+    r = try h.run(comptime "--XB\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nK4\r\n" ++ f ++ "--XB--\r\n", null);
+    try testing.expectEqualStrings("[\"email_not_confirmed\"]", r.body);
+
+    try testing.expectEqual(@as(usize, 0), h.db.uploads.items.len);
+    try testing.expect(try h.tmpIsEmpty());
+}
+
+test "key may come from the query string or after the file part" {
+    const h = try Harness.init();
+    defer h.deinit();
+    var r = try h.run(comptime "" ++ filePart("a.txt", "x") ++ "--XB--\r\n", "K1");
+    try testing.expectEqual(@as(u16, 201), r.status);
+    r = try h.run(comptime filePart("b.txt", "y") ++ key_part ++ "--XB--\r\n", null);
+    try testing.expectEqual(@as(u16, 201), r.status);
+    try testing.expectEqual(@as(usize, 2), h.db.uploads.items.len);
+}
+
+test "missing file part is 400 with the uPste message" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const r = try h.run(comptime key_part ++ "--XB--\r\n", null);
+    try testing.expectEqual(@as(u16, 400), r.status);
+    try testing.expectEqualStrings("[\"You didn't supply a file to upload.\"]", r.body);
+}
+
+test "size >= PER_UPLOAD_LIMIT is 413 and the temp file is removed" {
+    const h = try Harness.init();
+    defer h.deinit();
+    h.cfg.per_upload_limit = 5_000_000; // keep the message short: "5 MB"
+    // exactly at the limit is refused; we shrink the limit to 5 bytes for the data
+    h.cfg.per_upload_limit = 5;
+    const r = try h.run(comptime body(key_part, filePart("a.bin", "12345")), null);
+    try testing.expectEqual(@as(u16, 413), r.status);
+    try testing.expectEqualStrings("[\"This file exceeds the max upload size of 5 B.\"]", r.body);
+    try testing.expect(try h.tmpIsEmpty());
+    const ok = try h.run(comptime body(key_part, filePart("a.bin", "1234")), null);
+    try testing.expectEqual(@as(u16, 201), ok.status);
+}
+
+test "quota: reached is 403, privileged users are exempt" {
+    const h = try Harness.init();
+    defer h.deinit();
+    h.cfg.user_storage_quota = 10;
+    try h.db.seedUpload(7, "old.txt", 6, "old.txt", "deadbeef");
+    var r = try h.run(comptime body(key_part, filePart("a.txt", "1234")), null);
+    try testing.expectEqual(@as(u16, 403), r.status); // 6 + 4 >= 10
+    try testing.expectEqualStrings("[\"You have reached the per-user storage quota of 10 B.\"]", r.body);
+    r = try h.run(comptime body(key_part, filePart("a.txt", "123")), null);
+    try testing.expectEqual(@as(u16, 201), r.status); // 6 + 3 < 10
+
+    h.db.users.items[0].user.admin = true;
+    r = try h.run(comptime body(key_part, filePart("big.txt", "123456789012")), null);
+    try testing.expectEqual(@as(u16, 201), r.status);
+}
+
+test "duplicate content returns the existing url and refreshes original_name" {
+    const h = try Harness.init();
+    defer h.deinit();
+    var r = try h.run(comptime body(key_part, filePart("first.txt", "same")), null);
+    try testing.expectEqual(@as(u16, 201), r.status);
+    r = try h.run(comptime body(key_part, filePart("second.txt", "same")), null);
+    try testing.expectEqual(@as(u16, 201), r.status);
+    try testing.expectEqual(@as(usize, 1), h.db.uploads.items.len);
+    try testing.expectEqualStrings("second.txt", h.db.uploads.items[0].original_name);
+    try testing.expect(try h.tmpIsEmpty());
+}
+
+test "name collisions lengthen the slug" {
+    const h = try Harness.init();
+    defer h.deinit();
+    try h.db.seedUpload(1, "AAA.txt", 1, "x", "h1");
+    const r = try h.run(comptime body(key_part, filePart("a.txt", "z")), null);
+    try testing.expectEqual(@as(u16, 201), r.status);
+    try testing.expect(std.mem.indexOf(u8, r.body, "https://a.example.com/AAAA.txt") != null);
+}
+
+test "extensions: odd client extensions fall back to txt, directories are stripped" {
+    const h = try Harness.init();
+    defer h.deinit();
+    var r = try h.run(comptime body(key_part, filePart("../../etc/pass wd.p/hp", "1")), null);
+    try testing.expect(std.mem.indexOf(u8, r.body, "AAA.txt") != null);
+    try testing.expectEqualStrings("hp", names.baseName("../../etc/pass wd.p/hp"));
+    h.rng.byte = 1;
+    r = try h.run(comptime body(key_part, filePart("a b.c d", "2")), null);
+    try testing.expect(std.mem.indexOf(u8, r.body, "BBB.txt") != null);
+}
+
+test "an insert failure leaves no temp file and surfaces the error" {
+    const h = try Harness.init();
+    defer h.deinit();
+    h.db.fail_insert_once = error.Boom;
+    try testing.expectError(error.Boom, h.run(comptime body(key_part, filePart("a.txt", "q")), null));
+    try testing.expect(try h.tmpIsEmpty());
+}
+
+/// Test helper: `s` repeated `n` times (Zig 0.17 has no `**` operator).
+fn repeat(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
+    const out = comptime blk: {
+        var buf: [s.len * n]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        const final = buf;
+        break :blk final;
+    };
+    return &out;
+}
+
+test "invalid UTF-8 or over-long file names are a 400, not a database error" {
+    const h = try Harness.init();
+    defer h.deinit();
+    var r = try h.run(comptime body(key_part, filePart("bad\xff.png", "1")), null);
+    try testing.expectEqual(@as(u16, 400), r.status);
+    try testing.expectEqualStrings("[\"The file you're trying to upload isn't a valid form upload.\"]", r.body);
+    r = try h.run(comptime body(key_part, filePart(repeat("あ", 256) ++ ".png", "2")), null);
+    try testing.expectEqual(@as(u16, 400), r.status);
+    // 255 characters (> 255 bytes) is fine
+    r = try h.run(comptime body(key_part, filePart(repeat("あ", 250) ++ ".png", "3")), null);
+    try testing.expectEqual(@as(u16, 201), r.status);
+    try testing.expect(try h.tmpIsEmpty());
+}
+
+test "a form field called file without a filename is not a file" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const r = try h.run(comptime key_part ++ "--XB\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\ntext\r\n--XB--\r\n", null);
+    try testing.expectEqual(@as(u16, 400), r.status);
+    try testing.expectEqualStrings("[\"You didn't supply a file to upload.\"]", r.body);
+}
+
+test "oversize file followed by the key: auth is decided first, nothing is left behind" {
+    const h = try Harness.init();
+    defer h.deinit();
+    h.cfg.per_upload_limit = 3;
+    var r = try h.run(comptime filePart("a.bin", "toolong") ++ key_part ++ "--XB--\r\n", null);
+    try testing.expectEqual(@as(u16, 413), r.status);
+    r = try h.run(comptime filePart("a.bin", "toolong") ++ "--XB--\r\n", null);
+    try testing.expectEqual(@as(u16, 401), r.status); // no key at all: 401 wins over 413
+    try testing.expect(try h.tmpIsEmpty());
+}
