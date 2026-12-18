@@ -15,6 +15,8 @@ const slug = @import("slug.zig");
 const storage = @import("storage.zig");
 const storage_path = @import("storage_path.zig");
 
+const log = std.log.scoped(.zup);
+
 pub const Reply = struct {
     status: u16,
     /// JSON text, allocated from the request arena.
@@ -69,7 +71,7 @@ pub fn handle(
     };
 
     // ---- parse the body (any part order) ------------------------------------
-    var header_buf: [1024]u8 = undefined;
+    var header_buf: [2048]u8 = undefined; // a 255-character name of 4-byte characters is ~1020 bytes
     var key_buf: [256]u8 = undefined;
     while (try parser.next(&header_buf)) |part| {
         if (std.mem.eql(u8, part.name, "key")) {
@@ -110,6 +112,8 @@ pub fn handle(
     if (!names.isStorableOriginalName(stored.original_name)) {
         return errReply(arena, 400, "The file you're trying to upload isn't a valid form upload.");
     }
+    // The legacy columns are utf8 (3 bytes per character): 4-byte characters would be rejected.
+    const original_name = try names.replaceNonBmp(arena, stored.original_name);
     if (cfg.user_storage_quota > 0 and !user.isPrivileged()) {
         const used = try db.sumUserUploadSize(user.id);
         if (used + stored.size >= cfg.user_storage_quota) {
@@ -118,27 +122,37 @@ pub fn handle(
     }
 
     // ---- duplicate of an earlier upload by the same user ----------------------
-    if (try db.findUploadByOriginalHash(arena, user.id, &stored.sha1)) |existing| {
-        if (!std.mem.eql(u8, existing.original_name, stored.original_name)) {
-            try db.updateOriginalName(existing.id, stored.original_name, req.now);
+    // Reuse it only when its file is still there; a row without a file (an
+    // orphan) must not be handed out again, upload as new instead.
+    if (try db.findUploadByOriginalHash(arena, user.id, &stored.sha1)) |existing| reuse: {
+        var epath: [160]u8 = undefined;
+        const erel = storage_path.relativePath(&epath, user.id, existing.name) catch break :reuse;
+        if (!names.isValidName(existing.name) or !storage.exists(io, root, erel)) break :reuse;
+        if (!std.mem.eql(u8, existing.original_name, original_name)) {
+            try db.updateOriginalName(existing.id, original_name, req.now);
         }
         return success(arena, cfg, req, existing.name);
     }
 
     // ---- reserve a unique name, then move the file into place -------------------
-    const ext = names.sanitizeExt(names.extensionOf(stored.original_name));
+    const ext = names.sanitizeExt(names.extensionOf(original_name));
     var name_buf: [names.max_name_len]u8 = undefined;
     var len = cfg.slug_length;
-    const name: []const u8 = while (true) {
-        const candidate = slug.makeName(&name_buf, rng, len, ext) catch |e| switch (e) {
+    // Set once the row exists; any later failure removes it again.
+    var inserted: ?[]const u8 = null;
+    errdefer if (inserted) |n| db.deleteUploadByName(n) catch |e| {
+        log.warn("could not roll back upload row {s}: {s}", .{ n, @errorName(e) });
+    };
+    const candidate: []const u8 = while (true) {
+        const c = slug.makeName(&name_buf, rng, len, ext) catch |e| switch (e) {
             error.NameTooLong => return error.NameSpaceExhausted,
         };
         db.insertUpload(.{
             .user_id = user.id,
             .hash = &stored.sha1,
-            .name = candidate,
+            .name = c,
             .size = stored.size,
-            .original_name = stored.original_name,
+            .original_name = original_name,
             .original_hash = &stored.sha1,
             .now = req.now,
         }) catch |e| {
@@ -148,17 +162,18 @@ pub fn handle(
             }
             return e;
         };
-        break try arena.dupe(u8, candidate);
+        inserted = c;
+        break c;
     };
 
     var path_buf: [160]u8 = undefined;
-    const rel = try storage_path.relativePath(&path_buf, user.id, name);
-    storage.place(io, root, stored.temp, rel) catch |e| {
-        db.deleteUploadByName(name) catch {};
-        return e;
-    };
+    const rel = try storage_path.relativePath(&path_buf, user.id, candidate);
+    const name = try arena.dupe(u8, candidate);
+    // Everything that can fail except placing the file happens before it.
+    const reply = try success(arena, cfg, req, name);
+    try storage.place(io, root, stored.temp, rel);
     placed = true;
-    return success(arena, cfg, req, name);
+    return reply;
 }
 
 fn success(arena: std.mem.Allocator, cfg: *const Config, req: Request, name: []const u8) !Reply {
@@ -394,6 +409,53 @@ test "an insert failure leaves no temp file and surfaces the error" {
     h.db.fail_insert_once = error.Boom;
     try testing.expectError(error.Boom, h.run(comptime body(key_part, filePart("a.txt", "q")), null));
     try testing.expect(try h.tmpIsEmpty());
+}
+
+test "a duplicate whose file is missing is uploaded as new, not reused" {
+    const h = try Harness.init();
+    defer h.deinit();
+    // The row exists (e.g. the file was deleted by hand) but there is no file for it.
+    try h.db.seedUpload(7, "orph.txt", 4, "old.txt", "a9993e364706816aba3e25717850c26c9cd0d89d");
+    const r = try h.run(comptime body(key_part, filePart("abc.txt", "abc")), null); // sha1("abc") above
+    try testing.expectEqual(@as(u16, 201), r.status);
+    try testing.expect(std.mem.indexOf(u8, r.body, "orph.txt") == null);
+    try testing.expect(std.mem.indexOf(u8, r.body, "AAA.txt") != null);
+    try testing.expectEqual(@as(usize, 2), h.db.uploads.items.len);
+    var path_buf: [160]u8 = undefined;
+    try testing.expect(storage.exists(testing.io, h.tmp.dir, try storage_path.relativePath(&path_buf, 7, "AAA.txt")));
+    // The next identical upload now finds the newest row (with its file), not the orphan.
+    const again = try h.run(comptime body(key_part, filePart("abc.txt", "abc")), null);
+    try testing.expect(std.mem.indexOf(u8, again.body, "AAA.txt") != null);
+    try testing.expectEqual(@as(usize, 2), h.db.uploads.items.len);
+}
+
+test "a failure while placing the file removes the reserved row" {
+    const h = try Harness.init();
+    defer h.deinit();
+    // A regular file where the uploads/ directory belongs: creating the target directory fails.
+    try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "uploads", .data = "not a directory" });
+    if (h.run(comptime body(key_part, filePart("a.txt", "q")), null)) |_| {
+        return error.TestExpectedError;
+    } else |_| {}
+    try testing.expectEqual(@as(usize, 0), h.db.uploads.items.len);
+    try testing.expect(try h.tmpIsEmpty());
+}
+
+test "4-byte characters in the file name are stored as U+FFFD" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const r = try h.run(comptime body(key_part, filePart("a\u{1F600}b\u{1F4A9}.png", "e")), null);
+    try testing.expectEqual(@as(u16, 201), r.status);
+    try testing.expectEqualStrings("a\u{FFFD}b\u{FFFD}.png", h.db.uploads.items[0].original_name);
+    // a duplicate upload refreshes the name with the sanitised spelling too
+    const r2 = try h.run(comptime body(key_part, filePart("x\u{1F600}.png", "e")), null);
+    try testing.expectEqual(@as(u16, 201), r2.status);
+    try testing.expectEqual(@as(usize, 1), h.db.uploads.items.len);
+    try testing.expectEqualStrings("x\u{FFFD}.png", h.db.uploads.items[0].original_name);
+    // 255 emoji: valid, and fits the buffers after replacement
+    const r3 = try h.run(comptime body(key_part, filePart(repeat("\u{1F600}", 255), "f")), null);
+    try testing.expectEqual(@as(u16, 201), r3.status);
+    try testing.expectEqual(@as(usize, 255 * 3), h.db.uploads.items[1].original_name.len);
 }
 
 /// Test helper: `s` repeated `n` times (Zig 0.17 has no `**` operator).

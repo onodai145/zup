@@ -1,6 +1,9 @@
 -- Schema of the uPste tables zup touches, as left by the Laravel migrations
 -- in lwatsondev/uPste (database/migrations, 2015-12-09 .. 2016-07-26).
 -- Only for the throwaway test database; production schema is never changed by zup.
+-- Charset/collation follow the application's Laravel 5.2 config/database.php
+-- (charset utf8, collation utf8_bin): utf8 means 3-byte utf8mb3, so 4-byte
+-- characters (emoji) are rejected in strict mode. utf8mb3 is the explicit spelling of `utf8`.
 CREATE TABLE users (
   id int unsigned NOT NULL AUTO_INCREMENT,
   name varchar(255) NOT NULL,
@@ -19,7 +22,7 @@ CREATE TABLE users (
   UNIQUE KEY users_name_unique (name),
   UNIQUE KEY users_email_unique (email),
   UNIQUE KEY users_apikey_unique (apikey)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_bin;
 
 CREATE TABLE uploads (
   id int unsigned NOT NULL AUTO_INCREMENT,
@@ -36,7 +39,7 @@ CREATE TABLE uploads (
   UNIQUE KEY uploads_name_unique (name),
   KEY uploads_user_id_foreign (user_id),
   CONSTRAINT uploads_user_id_foreign FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_bin;
 
 -- Least-privilege account zup runs as (spec section 6).
 CREATE USER 'zup'@'%' IDENTIFIED BY 'zup-test-pw';

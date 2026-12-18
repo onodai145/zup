@@ -332,7 +332,7 @@ fn sumUserUploadSizeOp(conn: *c.MYSQL, user_id_in: u64) Error!u64 {
 }
 
 fn findUploadByOriginalHashOp(conn: *c.MYSQL, arena: std.mem.Allocator, user_id_in: u64, original_hash: []const u8) Error!?model.Upload {
-    const st = try Stmt.open(conn, "SELECT id, name, original_name FROM uploads WHERE user_id = ? AND original_hash = ? LIMIT 1");
+    const st = try Stmt.open(conn, "SELECT id, name, original_name FROM uploads WHERE user_id = ? AND original_hash = ? ORDER BY id DESC LIMIT 1");
     defer st.close();
     var user_id = user_id_in;
     var hash_len: c_ulong = undefined;
@@ -342,7 +342,7 @@ fn findUploadByOriginalHashOp(conn: *c.MYSQL, arena: std.mem.Allocator, user_id_
     try st.execute(&params);
 
     var id: u64 = 0;
-    var name_buf: [64]u8 = undefined;
+    var name_buf: [128]u8 = undefined; // varchar(32) holds up to 96 (utf8mb3) / 128 (utf8mb4) bytes in legacy rows
     var name_len: c_ulong = 0;
     var oname_buf: [1100]u8 = undefined; // 255 characters, up to 4 bytes each
     var oname_len: c_ulong = 0;
@@ -410,7 +410,7 @@ fn findDownloadTargetOp(conn: *c.MYSQL, arena: std.mem.Allocator, name: []const 
 
     var id: u64 = 0;
     var user_id: u64 = 0;
-    var name_buf: [64]u8 = undefined;
+    var name_buf: [128]u8 = undefined; // varchar(32) holds up to 96 (utf8mb3) / 128 (utf8mb4) bytes in legacy rows
     var name_len: c_ulong = 0;
     var oname_buf: [1100]u8 = undefined;
     var oname_len: c_ulong = 0;

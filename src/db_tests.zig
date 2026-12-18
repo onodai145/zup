@@ -4,6 +4,7 @@
 const std = @import("std");
 const mysql = @import("db/mysql.zig");
 const model = @import("model.zig");
+const names = @import("names.zig");
 
 const testing = std.testing;
 
@@ -82,6 +83,78 @@ test "uploads: full lifecycle and duplicate names" {
     try db.incrementViews(t.upload_id);
     try db.deleteUploadByName("cD4.txt");
     try testing.expect((try db.findDownloadTarget(a, "cD4.txt")) == null);
+}
+
+test "findUploadByOriginalHash returns the newest row" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const now = "2026-12-18 00:00:00";
+    try db.insertUpload(.{ .user_id = 1, .hash = "h", .name = "old.txt", .size = 1, .original_name = "x", .original_hash = "same", .now = now });
+    try db.insertUpload(.{ .user_id = 1, .hash = "h", .name = "new.txt", .size = 1, .original_name = "x", .original_hash = "same", .now = now });
+    try testing.expectEqualStrings("new.txt", (try db.findUploadByOriginalHash(a, 1, "same")).?.name);
+}
+
+/// `n` copies of `s` (Zig 0.17 has no `**`).
+fn repeated(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
+    const out = comptime blk: {
+        var buf: [s.len * n]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        const final = buf;
+        break :blk final;
+    };
+    return &out;
+}
+
+test "charset: 255 three-byte characters round-trip, emoji are stored as U+FFFD" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const now = "2026-12-18 00:00:00";
+
+    // 255 characters x 3 bytes = 765 bytes in a varchar(255) utf8mb3 column
+    const long = repeated("あ", 255);
+    try db.insertUpload(.{ .user_id = 1, .hash = "h", .name = "long.txt", .size = 1, .original_name = long, .original_hash = "oh-long", .now = now });
+    const got = (try db.findUploadByOriginalHash(a, 1, "oh-long")).?;
+    try testing.expectEqualStrings(long, got.original_name);
+    try testing.expectEqualStrings(long, (try db.findDownloadTarget(a, "long.txt")).?.original_name);
+
+    // The tables are utf8 (utf8mb3): a raw 4-byte character is refused in strict mode ...
+    try testing.expectError(error.QueryFailed, db.insertUpload(.{ .user_id = 1, .hash = "h", .name = "emo.txt", .size = 1, .original_name = "a\u{1F600}b.png", .original_hash = "oh-emo", .now = now }));
+    // ... which is why the upload path replaces them first.
+    const clean = try names.replaceNonBmp(a, "a\u{1F600}b.png");
+    try db.insertUpload(.{ .user_id = 1, .hash = "h", .name = "emo.txt", .size = 1, .original_name = clean, .original_hash = "oh-emo", .now = now });
+    try testing.expectEqualStrings("a\u{FFFD}b.png", (try db.findUploadByOriginalHash(a, 1, "oh-emo")).?.original_name);
+    try db.updateOriginalName(got.id, clean, now);
+    try testing.expectEqualStrings("a\u{FFFD}b.png", (try db.findDownloadTarget(a, "long.txt")).?.original_name);
+}
+
+test "a legacy multibyte name (varchar(32) of 3-byte characters) is not truncated" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const legacy = repeated("あ", 32); // 32 characters, 96 bytes: more than the old 64-byte buffer
+    try root.execRaw("INSERT INTO uploads (user_id, hash, name, size, original_name, original_hash) VALUES " ++
+        "(1, 'h', '" ++ legacy ++ "', 1, 'x', 'oh-legacy')");
+    const t = (try db.findDownloadTarget(a, legacy)).?;
+    try testing.expectEqualStrings(legacy, t.name);
+    try testing.expectEqualStrings(legacy, (try db.findUploadByOriginalHash(a, 1, "oh-legacy")).?.name);
 }
 
 test "download target reports the owner's ban" {

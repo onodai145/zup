@@ -74,7 +74,11 @@ pub const FakeDb = struct {
     }
 
     pub fn findUploadByOriginalHash(self: *FakeDb, arena: std.mem.Allocator, user_id: u64, original_hash: []const u8) !?model.Upload {
-        for (self.uploads.items) |r| {
+        // Newest first, like `ORDER BY id DESC` in the MySQL layer.
+        var i = self.uploads.items.len;
+        while (i > 0) {
+            i -= 1;
+            const r = self.uploads.items[i];
             if (r.user_id == user_id and std.mem.eql(u8, r.original_hash, original_hash)) {
                 return .{
                     .id = r.id,
