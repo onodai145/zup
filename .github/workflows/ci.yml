@@ -1,0 +1,56 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Third-party actions are pinned to commit SHAs (the tag is in the comment).
+jobs:
+  unit:
+    name: unit, release build and smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - name: Install libmariadb
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmariadb-dev libmariadb3
+      - name: Format
+        run: mise exec -- zig fmt --check src build.zig build.zig.zon
+      - name: Unit tests
+        run: mise exec -- zig build test --summary all
+      - name: Production build (ReleaseSafe)
+        run: mise exec -- zig build --release=safe
+      - name: Dev server and HTTP smoke test
+        run: |
+          mise exec -- zig build dev-build
+          scripts/smoke.sh
+
+  integration:
+    name: MySQL integration and end-to-end
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - name: Install libmariadb
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmariadb-dev libmariadb3
+      - name: Start the test MySQL
+        run: scripts/test-db.sh start
+      - name: DB integration tests
+        run: mise exec -- zig build test-db --summary all
+      - name: Production build (ReleaseSafe)
+        run: mise exec -- zig build --release=safe
+      - name: End-to-end test against MySQL
+        run: scripts/e2e.sh
+      - name: Remove the test MySQL
+        if: always()
+        run: scripts/test-db.sh stop
