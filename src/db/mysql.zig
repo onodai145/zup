@@ -16,7 +16,15 @@ pub const Options = struct {
     password: []const u8,
     /// Number of pooled connections (one per concurrently running request).
     pool_size: usize = 8,
+    /// Seconds to wait for the TCP connect and handshake.
+    connect_timeout_s: c_uint = default_connect_timeout_s,
+    /// Seconds to wait for a read or write on an open connection (a silent
+    /// server then surfaces as ConnectionLost instead of hanging the pool).
+    io_timeout_s: c_uint = default_io_timeout_s,
 };
+
+pub const default_connect_timeout_s: c_uint = 5;
+pub const default_io_timeout_s: c_uint = 30;
 
 pub const Error = error{
     ConnectFailed,
@@ -71,6 +79,11 @@ pub const Db = struct {
         const conn = c.mysql_init(null) orelse return error.ConnectFailed;
         errdefer c.mysql_close(conn);
         _ = c.mysql_options(conn, c.MYSQL_SET_CHARSET_NAME, @as([*:0]const u8, "utf8mb4"));
+        var connect_timeout = self.opts.connect_timeout_s;
+        var io_timeout = self.opts.io_timeout_s;
+        _ = c.mysql_options(conn, c.MYSQL_OPT_CONNECT_TIMEOUT, &connect_timeout);
+        _ = c.mysql_options(conn, c.MYSQL_OPT_READ_TIMEOUT, &io_timeout);
+        _ = c.mysql_options(conn, c.MYSQL_OPT_WRITE_TIMEOUT, &io_timeout);
         var arena_state = std.heap.ArenaAllocator.init(self.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
@@ -87,7 +100,9 @@ pub const Db = struct {
 
     const Lease = struct { index: usize, conn: *c.MYSQL };
 
-    fn acquire(self: *Db) Error!Lease {
+    /// Leases a slot. With `fresh`, a pooled connection is never reused: the
+    /// retry after ConnectionLost must not land on another stale connection.
+    fn acquire(self: *Db, fresh: bool) Error!Lease {
         self.available.waitUncancelable(self.io);
         errdefer self.available.post(self.io);
 
@@ -95,16 +110,19 @@ pub const Db = struct {
         var take: ?usize = null;
         for (self.slots, 0..) |s, i| {
             if (s.in_use) continue;
-            if (s.conn != null) {
+            if (s.conn != null and !fresh) {
                 take = i;
                 break;
             }
-            if (take == null) take = i; // remember a free, unconnected slot
+            if (take == null or (s.conn == null and self.slots[take.?].conn != null)) take = i; // prefer a free, unconnected slot
         }
         const index = take.?; // the semaphore guarantees a free slot
         self.slots[index].in_use = true;
-        const existing = self.slots[index].conn;
+        const stale = if (fresh) self.slots[index].conn else null;
+        const existing = if (fresh) null else self.slots[index].conn;
+        if (fresh) self.slots[index].conn = null;
         self.mutex.unlock(self.io);
+        if (stale) |conn| c.mysql_close(conn);
 
         const conn = existing orelse self.connect() catch |err| {
             self.mutex.lockUncancelable(self.io);
@@ -133,7 +151,7 @@ pub const Db = struct {
     fn run(self: *Db, comptime op: anytype, args: anytype) !Payload(op) {
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
-            const lease = try self.acquire();
+            const lease = try self.acquire(attempt > 0);
             const result = @call(.auto, op, .{lease.conn} ++ args);
             if (result) |v| {
                 self.release(lease, true);

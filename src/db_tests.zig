@@ -134,3 +134,70 @@ test "pool serves more concurrent callers than connections" {
     try group.await(testing.io);
     try testing.expectEqual(@as(u32, 120), ok.load(.monotonic));
 }
+
+/// Kills every server-side connection of the `zup` user, so the pooled client
+/// connections become stale (as after a DB restart or wait_timeout).
+fn killZupConnections() !void {
+    const c = mysql.c;
+    const conn = c.mysql_init(null) orelse return error.ConnectFailed;
+    defer c.mysql_close(conn);
+    if (c.mysql_real_connect(conn, "127.0.0.1", "root", "zup-test-root", "upste", 13306, null, 0) == null) return error.ConnectFailed;
+    if (c.mysql_query(conn, "SELECT id FROM information_schema.processlist WHERE user = 'zup'") != 0) return error.QueryFailed;
+    const res = c.mysql_store_result(conn) orelse return error.QueryFailed;
+    var ids: [16]u64 = undefined;
+    var n: usize = 0;
+    while (c.mysql_fetch_row(res)) |row| : (n += 1) ids[n] = try std.fmt.parseInt(u64, std.mem.span(row[0].?), 10);
+    c.mysql_free_result(res);
+    try testing.expect(n >= 2); // both pooled connections exist
+    for (ids[0..n]) |id| {
+        var buf: [32]u8 = undefined;
+        const sql = try std.fmt.bufPrint(&buf, "KILL CONNECTION {d}\x00", .{id});
+        if (c.mysql_query(conn, sql.ptr) != 0) return error.QueryFailed;
+    }
+}
+
+test "every pooled connection stale: the single retry gets a fresh connection" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+
+    // Two overlapping statements force the pool to open both of its connections.
+    const Worker = struct {
+        fn run(d: *mysql.Db) void {
+            d.execRaw("DO SLEEP(1)") catch {};
+        }
+    };
+    var group: std.Io.Group = .init;
+    var n: usize = 0;
+    while (n < 2) : (n += 1) try group.concurrent(testing.io, Worker.run, .{&db});
+    try group.await(testing.io);
+
+    try killZupConnections();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    // Attempt 1 hits a stale connection; the retry must not pick the other stale one.
+    const u = (try db.findUserByApiKey(arena_state.allocator(), "KEY1")).?;
+    try testing.expect(u.admin);
+    // ...and the pool keeps working afterwards.
+    try testing.expect((try db.findUserByApiKey(arena_state.allocator(), "KEY1")) != null);
+}
+
+test "a silent server times out as ConnectionLost" {
+    var db = try mysql.Db.init(testing.allocator, testing.io, .{
+        .host = "127.0.0.1",
+        .port = 13306,
+        .database = "upste",
+        .username = "zup",
+        .password = "zup-test-pw",
+        .pool_size = 2,
+        .io_timeout_s = 1,
+    });
+    defer db.deinit();
+    // Not a SELECT on a table: the zup account may run DO, and DO SLEEP outlasts the 1 s read timeout.
+    try testing.expectError(error.ConnectionLost, db.execRaw("DO SLEEP(3)"));
+    // The timed-out connection was dropped; the pool recovers.
+    try db.execRaw("DO 1");
+}

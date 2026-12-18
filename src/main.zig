@@ -3,6 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const config = @import("config.zig");
 const debounce_mod = @import("debounce.zig");
+const listen = @import("listen.zig");
 const mysql = @import("db/mysql.zig");
 const server = @import("server.zig");
 const storage = @import("storage.zig");
@@ -17,10 +18,6 @@ const Settings = struct {
         return self.map.get(key);
     }
 };
-
-fn isLoopback(host: []const u8) bool {
-    return std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "::1") or std.mem.eql(u8, host, "localhost");
-}
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -43,10 +40,11 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
     // The app trusts X-Forwarded-* from its peer, so the peer must be the local proxy.
-    if (!isLoopback(cfg.listen_host)) {
+    // Checked first: nothing is opened or swept for a configuration that cannot run.
+    const addr = listen.loopbackAddress(cfg.listen_host, cfg.listen_port) catch {
         log.err("LISTEN must be a loopback address (got {s}); put nginx in front", .{cfg.listen_host});
         return error.ListenNotLoopback;
-    }
+    };
 
     var db = try mysql.Db.init(init.gpa, io, .{
         .host = cfg.db_host,
@@ -65,7 +63,6 @@ pub fn main(init: std.process.Init) !void {
     defer debounce.deinit();
 
     var app: server.App(mysql.Db) = .{ .gpa = init.gpa, .io = io, .cfg = &cfg, .db = &db, .root = root, .debounce = &debounce };
-    const addr = try Io.net.IpAddress.parse(cfg.listen_host, cfg.listen_port);
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     log.info("listening on {s}:{d}, uploads at {s}", .{ cfg.listen_host, cfg.listen_port, cfg.upload_url });

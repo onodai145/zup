@@ -6,6 +6,7 @@ comptime {
     _ = @import("download.zig");
     _ = @import("format.zig");
     _ = @import("json.zig");
+    _ = @import("listen.zig");
     _ = @import("multipart.zig");
     _ = @import("names.zig");
     _ = @import("server.zig");
