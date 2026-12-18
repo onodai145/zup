@@ -1,0 +1,450 @@
+//! MySQL access through libmariadb (MariaDB Connector/C) prepared statements.
+//! Implements the duck-typed DB interface used by upload.zig / download.zig
+//! (see fake_db.zig for the reference semantics).
+const std = @import("std");
+const Io = std.Io;
+const model = @import("../model.zig");
+
+/// MariaDB Connector/C, translated by build.zig (src/db/c.h).
+pub const c = @import("c");
+
+pub const Options = struct {
+    host: []const u8,
+    port: u16,
+    database: []const u8,
+    username: []const u8,
+    password: []const u8,
+    /// Number of pooled connections (one per concurrently running request).
+    pool_size: usize = 8,
+    /// Seconds to wait for the TCP connect and handshake.
+    connect_timeout_s: c_uint = default_connect_timeout_s,
+    /// Seconds to wait for a read or write on an open connection (a silent
+    /// server then surfaces as ConnectionLost instead of hanging the pool).
+    io_timeout_s: c_uint = default_io_timeout_s,
+};
+
+pub const default_connect_timeout_s: c_uint = 5;
+pub const default_io_timeout_s: c_uint = 30;
+
+pub const Error = error{
+    ConnectFailed,
+    QueryFailed,
+    /// The server closed the connection (CR_SERVER_GONE_ERROR / CR_SERVER_LOST).
+    ConnectionLost,
+    DuplicateName,
+    OutOfMemory,
+};
+
+const log = std.log.scoped(.mysql);
+
+/// The success type of an operation `fn (...) Error!T`.
+fn Payload(comptime op: anytype) type {
+    const ret = @typeInfo(@TypeOf(op)).@"fn".return_type.?;
+    return @typeInfo(ret).error_union.payload;
+}
+
+pub const Db = struct {
+    gpa: std.mem.Allocator,
+    opts: Options,
+    io: Io,
+    mutex: Io.Mutex = .init,
+    slots: []Slot,
+    /// Counts slots that are not leased, so acquire() blocks when all are busy.
+    available: Io.Semaphore,
+
+    const Slot = struct {
+        /// null: not connected yet, or dropped after an error.
+        conn: ?*c.MYSQL = null,
+        in_use: bool = false,
+    };
+
+    pub fn init(gpa: std.mem.Allocator, io: Io, opts: Options) !Db {
+        if (c.mysql_library_init(0, null, null) != 0) return error.ConnectFailed;
+        const slots = try gpa.alloc(Slot, opts.pool_size);
+        errdefer gpa.free(slots);
+        @memset(slots, .{});
+        var db: Db = .{ .gpa = gpa, .opts = opts, .io = io, .slots = slots, .available = .{ .permits = opts.pool_size } };
+        // Fail fast on bad credentials: open the first connection now.
+        db.slots[0].conn = try db.connect();
+        return db;
+    }
+
+    pub fn deinit(self: *Db) void {
+        for (self.slots) |s| if (s.conn) |conn| c.mysql_close(conn);
+        self.gpa.free(self.slots);
+        c.mysql_library_end();
+    }
+
+    fn connect(self: *Db) Error!*c.MYSQL {
+        const conn = c.mysql_init(null) orelse return error.ConnectFailed;
+        errdefer c.mysql_close(conn);
+        _ = c.mysql_options(conn, c.MYSQL_SET_CHARSET_NAME, @as([*:0]const u8, "utf8mb4"));
+        var connect_timeout = self.opts.connect_timeout_s;
+        var io_timeout = self.opts.io_timeout_s;
+        _ = c.mysql_options(conn, c.MYSQL_OPT_CONNECT_TIMEOUT, &connect_timeout);
+        _ = c.mysql_options(conn, c.MYSQL_OPT_READ_TIMEOUT, &io_timeout);
+        _ = c.mysql_options(conn, c.MYSQL_OPT_WRITE_TIMEOUT, &io_timeout);
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const host = a.dupeSentinel(u8, self.opts.host, 0) catch return error.OutOfMemory;
+        const user = a.dupeSentinel(u8, self.opts.username, 0) catch return error.OutOfMemory;
+        const pass = a.dupeSentinel(u8, self.opts.password, 0) catch return error.OutOfMemory;
+        const name = a.dupeSentinel(u8, self.opts.database, 0) catch return error.OutOfMemory;
+        if (c.mysql_real_connect(conn, host.ptr, user.ptr, pass.ptr, name.ptr, self.opts.port, null, 0) == null) {
+            log.warn("connect failed: {s}", .{c.mysql_error(conn)});
+            return error.ConnectFailed;
+        }
+        return conn;
+    }
+
+    const Lease = struct { index: usize, conn: *c.MYSQL };
+
+    /// Leases a slot. With `fresh`, a pooled connection is never reused: the
+    /// retry after ConnectionLost must not land on another stale connection.
+    fn acquire(self: *Db, fresh: bool) Error!Lease {
+        self.available.waitUncancelable(self.io);
+        errdefer self.available.post(self.io);
+
+        self.mutex.lockUncancelable(self.io);
+        var take: ?usize = null;
+        for (self.slots, 0..) |s, i| {
+            if (s.in_use) continue;
+            if (s.conn != null and !fresh) {
+                take = i;
+                break;
+            }
+            if (take == null or (s.conn == null and self.slots[take.?].conn != null)) take = i; // prefer a free, unconnected slot
+        }
+        const index = take.?; // the semaphore guarantees a free slot
+        self.slots[index].in_use = true;
+        const stale = if (fresh) self.slots[index].conn else null;
+        const existing = if (fresh) null else self.slots[index].conn;
+        if (fresh) self.slots[index].conn = null;
+        self.mutex.unlock(self.io);
+        if (stale) |conn| c.mysql_close(conn);
+
+        const conn = existing orelse self.connect() catch |err| {
+            self.mutex.lockUncancelable(self.io);
+            self.slots[index].in_use = false;
+            self.mutex.unlock(self.io);
+            return err;
+        };
+        return .{ .index = index, .conn = conn };
+    }
+
+    /// Returns the connection to the pool, or closes it when `healthy` is false.
+    fn release(self: *Db, lease: Lease, healthy: bool) void {
+        if (!healthy) c.mysql_close(lease.conn);
+        self.mutex.lockUncancelable(self.io);
+        self.slots[lease.index] = .{ .conn = if (healthy) lease.conn else null, .in_use = false };
+        self.mutex.unlock(self.io);
+        self.available.post(self.io);
+    }
+
+    /// Test helper: runs one statement without parameters or results.
+    pub fn execRaw(self: *Db, sql: []const u8) Error!void {
+        return self.run(execRawOp, .{sql});
+    }
+
+    /// Runs `op(conn, args...)`; on a lost connection reconnects once and retries.
+    fn run(self: *Db, comptime op: anytype, args: anytype) !Payload(op) {
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            const lease = try self.acquire(attempt > 0);
+            const result = @call(.auto, op, .{lease.conn} ++ args);
+            if (result) |v| {
+                self.release(lease, true);
+                return v;
+            } else |err| {
+                self.release(lease, err != error.ConnectionLost);
+                if (err == error.ConnectionLost and attempt == 0) continue;
+                return err;
+            }
+        }
+    }
+
+    // ---- DB interface ----------------------------------------------------------
+
+    pub fn findUserByApiKey(self: *Db, arena: std.mem.Allocator, key: []const u8) !?model.User {
+        _ = arena;
+        return self.run(findUserByApiKeyOp, .{key});
+    }
+    pub fn sumUserUploadSize(self: *Db, user_id: u64) !u64 {
+        return self.run(sumUserUploadSizeOp, .{user_id});
+    }
+    pub fn findUploadByOriginalHash(self: *Db, arena: std.mem.Allocator, user_id: u64, original_hash: []const u8) !?model.Upload {
+        return self.run(findUploadByOriginalHashOp, .{ arena, user_id, original_hash });
+    }
+    pub fn updateOriginalName(self: *Db, id: u64, original_name: []const u8, now: []const u8) !void {
+        return self.run(updateOriginalNameOp, .{ id, original_name, now });
+    }
+    pub fn insertUpload(self: *Db, n: model.NewUpload) !void {
+        return self.run(insertUploadOp, .{n});
+    }
+    pub fn deleteUploadByName(self: *Db, name: []const u8) !void {
+        return self.run(deleteUploadByNameOp, .{name});
+    }
+    pub fn findDownloadTarget(self: *Db, arena: std.mem.Allocator, name: []const u8) !?model.DownloadTarget {
+        return self.run(findDownloadTargetOp, .{ arena, name });
+    }
+    pub fn incrementViews(self: *Db, upload_id: u64) !void {
+        return self.run(incrementViewsOp, .{upload_id});
+    }
+};
+
+// ---- prepared statement helpers -------------------------------------------------
+
+const Stmt = struct {
+    s: *c.MYSQL_STMT,
+    conn: *c.MYSQL,
+
+    fn open(conn: *c.MYSQL, sql: []const u8) Error!Stmt {
+        const s = c.mysql_stmt_init(conn) orelse return error.QueryFailed;
+        if (c.mysql_stmt_prepare(s, sql.ptr, sql.len) != 0) {
+            const err = classify(c.mysql_stmt_errno(s));
+            log.warn("prepare failed: {s}", .{c.mysql_stmt_error(s)});
+            _ = c.mysql_stmt_close(s);
+            return err;
+        }
+        return .{ .s = s, .conn = conn };
+    }
+
+    fn close(self: Stmt) void {
+        _ = c.mysql_stmt_close(self.s);
+    }
+
+    fn fail(self: Stmt) Error {
+        const errno = c.mysql_stmt_errno(self.s);
+        if (errno != c.ER_DUP_ENTRY) log.warn("statement failed ({d}): {s}", .{ errno, c.mysql_stmt_error(self.s) });
+        return classify(errno);
+    }
+
+    fn execute(self: Stmt, params: []c.MYSQL_BIND) Error!void {
+        if (params.len > 0 and c.mysql_stmt_bind_param(self.s, params.ptr) != 0) return self.fail();
+        if (c.mysql_stmt_execute(self.s) != 0) return self.fail();
+    }
+
+    fn bindResult(self: Stmt, results: []c.MYSQL_BIND) Error!void {
+        if (c.mysql_stmt_bind_result(self.s, results.ptr) != 0) return self.fail();
+        if (c.mysql_stmt_store_result(self.s) != 0) return self.fail();
+    }
+
+    /// true when a row was fetched into the bound result buffers.
+    fn fetch(self: Stmt) Error!bool {
+        const rc = c.mysql_stmt_fetch(self.s);
+        if (rc == 0) return true;
+        if (rc == c.MYSQL_NO_DATA) return false;
+        if (rc == c.MYSQL_DATA_TRUNCATED) return error.QueryFailed;
+        return self.fail();
+    }
+
+    fn affected(self: Stmt) u64 {
+        return c.mysql_stmt_affected_rows(self.s);
+    }
+};
+
+fn classify(errno: c_uint) Error {
+    return switch (errno) {
+        c.ER_DUP_ENTRY => error.DuplicateName,
+        c.CR_SERVER_GONE_ERROR, c.CR_SERVER_LOST => error.ConnectionLost,
+        else => error.QueryFailed,
+    };
+}
+
+fn zeroBind() c.MYSQL_BIND {
+    return std.mem.zeroes(c.MYSQL_BIND);
+}
+
+fn inStr(b: *c.MYSQL_BIND, s: []const u8, len: *c_ulong) void {
+    len.* = s.len;
+    b.* = zeroBind();
+    b.buffer_type = c.MYSQL_TYPE_STRING;
+    b.buffer = @ptrCast(@constCast(s.ptr));
+    b.buffer_length = s.len;
+    b.length = len;
+}
+
+fn inU64(b: *c.MYSQL_BIND, v: *u64) void {
+    b.* = zeroBind();
+    b.buffer_type = c.MYSQL_TYPE_LONGLONG;
+    b.buffer = @ptrCast(v);
+    b.is_unsigned = 1;
+}
+
+fn outU64(b: *c.MYSQL_BIND, v: *u64) void {
+    inU64(b, v);
+}
+
+fn outBool(b: *c.MYSQL_BIND, v: *i8) void {
+    b.* = zeroBind();
+    b.buffer_type = c.MYSQL_TYPE_TINY;
+    b.buffer = @ptrCast(v);
+}
+
+fn outStr(b: *c.MYSQL_BIND, buf: []u8, len: *c_ulong) void {
+    b.* = zeroBind();
+    b.buffer_type = c.MYSQL_TYPE_STRING;
+    b.buffer = @ptrCast(buf.ptr);
+    b.buffer_length = buf.len;
+    b.length = len;
+}
+
+// ---- the operations (each runs on one leased connection) --------------------------
+
+fn findUserByApiKeyOp(conn: *c.MYSQL, key: []const u8) Error!?model.User {
+    const st = try Stmt.open(conn, "SELECT id, admin, enabled, banned, confirmed FROM users WHERE apikey = ? LIMIT 1");
+    defer st.close();
+    var key_len: c_ulong = undefined;
+    var params: [1]c.MYSQL_BIND = undefined;
+    inStr(&params[0], key, &key_len);
+    try st.execute(&params);
+
+    var id: u64 = 0;
+    var admin: i8 = 0;
+    var enabled: i8 = 0;
+    var banned: i8 = 0;
+    var confirmed: i8 = 0;
+    var res: [5]c.MYSQL_BIND = undefined;
+    outU64(&res[0], &id);
+    outBool(&res[1], &admin);
+    outBool(&res[2], &enabled);
+    outBool(&res[3], &banned);
+    outBool(&res[4], &confirmed);
+    try st.bindResult(&res);
+    if (!try st.fetch()) return null;
+    return .{ .id = id, .admin = admin != 0, .enabled = enabled != 0, .banned = banned != 0, .confirmed = confirmed != 0 };
+}
+
+fn sumUserUploadSizeOp(conn: *c.MYSQL, user_id_in: u64) Error!u64 {
+    const st = try Stmt.open(conn, "SELECT CAST(COALESCE(SUM(size), 0) AS UNSIGNED) FROM uploads WHERE user_id = ?");
+    defer st.close();
+    var user_id = user_id_in;
+    var params: [1]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &user_id);
+    try st.execute(&params);
+    var total: u64 = 0;
+    var res: [1]c.MYSQL_BIND = undefined;
+    outU64(&res[0], &total);
+    try st.bindResult(&res);
+    _ = try st.fetch();
+    return total;
+}
+
+fn findUploadByOriginalHashOp(conn: *c.MYSQL, arena: std.mem.Allocator, user_id_in: u64, original_hash: []const u8) Error!?model.Upload {
+    const st = try Stmt.open(conn, "SELECT id, name, original_name FROM uploads WHERE user_id = ? AND original_hash = ? ORDER BY id DESC LIMIT 1");
+    defer st.close();
+    var user_id = user_id_in;
+    var hash_len: c_ulong = undefined;
+    var params: [2]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &user_id);
+    inStr(&params[1], original_hash, &hash_len);
+    try st.execute(&params);
+
+    var id: u64 = 0;
+    var name_buf: [128]u8 = undefined; // varchar(32) holds up to 96 (utf8mb3) / 128 (utf8mb4) bytes in legacy rows
+    var name_len: c_ulong = 0;
+    var oname_buf: [1100]u8 = undefined; // 255 characters, up to 4 bytes each
+    var oname_len: c_ulong = 0;
+    var res: [3]c.MYSQL_BIND = undefined;
+    outU64(&res[0], &id);
+    outStr(&res[1], &name_buf, &name_len);
+    outStr(&res[2], &oname_buf, &oname_len);
+    try st.bindResult(&res);
+    if (!try st.fetch()) return null;
+    return .{
+        .id = id,
+        .user_id = user_id_in,
+        .name = arena.dupe(u8, name_buf[0..name_len]) catch return error.OutOfMemory,
+        .original_name = arena.dupe(u8, oname_buf[0..oname_len]) catch return error.OutOfMemory,
+    };
+}
+
+fn updateOriginalNameOp(conn: *c.MYSQL, id_in: u64, original_name: []const u8, now: []const u8) Error!void {
+    const st = try Stmt.open(conn, "UPDATE uploads SET original_name = ?, updated_at = ? WHERE id = ?");
+    defer st.close();
+    var id = id_in;
+    var l1: c_ulong = undefined;
+    var l2: c_ulong = undefined;
+    var params: [3]c.MYSQL_BIND = undefined;
+    inStr(&params[0], original_name, &l1);
+    inStr(&params[1], now, &l2);
+    inU64(&params[2], &id);
+    try st.execute(&params);
+}
+
+fn insertUploadOp(conn: *c.MYSQL, n: model.NewUpload) Error!void {
+    const st = try Stmt.open(conn, "INSERT INTO uploads (user_id, hash, name, size, original_name, original_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+    defer st.close();
+    var user_id = n.user_id;
+    var size = n.size;
+    var l: [6]c_ulong = undefined;
+    var params: [8]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &user_id);
+    inStr(&params[1], n.hash, &l[0]);
+    inStr(&params[2], n.name, &l[1]);
+    inU64(&params[3], &size);
+    inStr(&params[4], n.original_name, &l[2]);
+    inStr(&params[5], n.original_hash, &l[3]);
+    inStr(&params[6], n.now, &l[4]);
+    inStr(&params[7], n.now, &l[5]);
+    try st.execute(&params);
+}
+
+fn deleteUploadByNameOp(conn: *c.MYSQL, name: []const u8) Error!void {
+    const st = try Stmt.open(conn, "DELETE FROM uploads WHERE name = ?");
+    defer st.close();
+    var l: c_ulong = undefined;
+    var params: [1]c.MYSQL_BIND = undefined;
+    inStr(&params[0], name, &l);
+    try st.execute(&params);
+}
+
+fn findDownloadTargetOp(conn: *c.MYSQL, arena: std.mem.Allocator, name: []const u8) Error!?model.DownloadTarget {
+    const st = try Stmt.open(conn, "SELECT u.id, u.user_id, u.name, u.original_name, o.banned FROM uploads u JOIN users o ON o.id = u.user_id WHERE u.name = ? LIMIT 1");
+    defer st.close();
+    var l: c_ulong = undefined;
+    var params: [1]c.MYSQL_BIND = undefined;
+    inStr(&params[0], name, &l);
+    try st.execute(&params);
+
+    var id: u64 = 0;
+    var user_id: u64 = 0;
+    var name_buf: [128]u8 = undefined; // varchar(32) holds up to 96 (utf8mb3) / 128 (utf8mb4) bytes in legacy rows
+    var name_len: c_ulong = 0;
+    var oname_buf: [1100]u8 = undefined;
+    var oname_len: c_ulong = 0;
+    var banned: i8 = 0;
+    var res: [5]c.MYSQL_BIND = undefined;
+    outU64(&res[0], &id);
+    outU64(&res[1], &user_id);
+    outStr(&res[2], &name_buf, &name_len);
+    outStr(&res[3], &oname_buf, &oname_len);
+    outBool(&res[4], &banned);
+    try st.bindResult(&res);
+    if (!try st.fetch()) return null;
+    return .{
+        .upload_id = id,
+        .user_id = user_id,
+        .name = arena.dupe(u8, name_buf[0..name_len]) catch return error.OutOfMemory,
+        .original_name = arena.dupe(u8, oname_buf[0..oname_len]) catch return error.OutOfMemory,
+        .user_banned = banned != 0,
+    };
+}
+
+fn incrementViewsOp(conn: *c.MYSQL, upload_id: u64) Error!void {
+    const st = try Stmt.open(conn, "UPDATE uploads SET views = views + 1 WHERE id = ?");
+    defer st.close();
+    var id = upload_id;
+    var params: [1]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &id);
+    try st.execute(&params);
+}
+
+fn execRawOp(conn: *c.MYSQL, sql: []const u8) Error!void {
+    if (c.mysql_real_query(conn, sql.ptr, sql.len) != 0) {
+        const errno = c.mysql_errno(conn);
+        if (errno != c.ER_DUP_ENTRY) log.warn("raw query failed ({d}): {s}", .{ errno, c.mysql_error(conn) });
+        return classify(errno);
+    }
+}

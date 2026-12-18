@@ -99,7 +99,7 @@ docs/                 ops.md, cutover.md, superpowers/(specs, plans)
 | `REQUIRE_EMAIL_VERIFICATION` | `confirmed` でないユーザーを拒否する | false |
 | `SENDFILE_METHOD` | `x-accel` / `x-sendfile` / `null` | null |
 | `STORAGE_PATH` | `storage/app` の絶対パス(zup で追加) | — |
-| `LISTEN` | 待ち受け先(zup で追加)。`127.0.0.1:PORT` か UNIX ソケット | `127.0.0.1:8080` |
+| `LISTEN` | 待ち受け先(zup で追加)。ループバックの IP リテラル(`127.0.0.0/8`、`::1`)か `localhost` と、ポート。UNIX ソケットは実装していない | `127.0.0.1:8080` |
 
 zup で追加する2つ(`STORAGE_PATH` と `LISTEN`)以外は現行と同じ意味にする。それ以外の現行変数は第1段階では読まず、存在しても無視する。
 
@@ -163,7 +163,7 @@ multipart の補足(2026-12-18 追記):
 
 - `key` と `file` は**順序を問わない**。`file` が先に来たときは、認証の前に一時ファイルへ書く(`PER_UPLOAD_LIMIT` で上限があり、認証に失敗したら削除する)。判定の順序は、常に認証がファイルの判定より先。
 - `Content-Length` が `PER_UPLOAD_LIMIT` + 64 KiB を超えるリクエストは、ボディを読まずに 413 を返して接続を閉じる。
-- ファイル名は、Symfony と同様にディレクトリ部分を除く。**有効な UTF-8 で 255 文字以内**でなければ 400(`invalid_file_upload` の文言)。`utf8mb4` の列に入れられない値を、500 にしないため。
+- ファイル名は、Symfony と同様にディレクトリ部分を除く。**有効な UTF-8 で 255 文字以内**でなければ 400(`invalid_file_upload` の文言)。列に入れられない値を、500 にしないため。**旧 uPste の本番テーブルは `utf8`(3バイト)/ `utf8_bin` の可能性が高い**(Laravel 5.2 の `config/database.php`)ので、BMP 外の文字(絵文字など)は U+FFFD に置き換えて保存する(文字数は変わらない)。
 - `name` が `file` で `filename` を持たないパートは、ファイルとして扱わない。
 - 起動時に、`STORAGE_PATH/tmp/` の1時間より古いファイルを削除する。
 
@@ -186,7 +186,7 @@ multipart の補足(2026-12-18 追記):
 
 ### 7.4 ビューカウンタ
 
-- 現行は `cached_view:<IP>:<name>` を60秒キャッシュして、`uploads.views` を `UPDATE ... SET views = views + 1` で増やしている。zup は同じ意味を、プロセス内のメモリ(`std.Io.Mutex` 付きのハッシュマップ、60秒の TTL)で実現する。再起動でデバウンスの状態が消えることは許容する。
+- 現行は `cached_view:<IP>:<name>` を60秒キャッシュして、`uploads.views` を `UPDATE ... SET views = views + 1` で増やしている(**Laravel 5.2 の `Cache::put` の第3引数は分なので、実際の窓は60分**。仕様の初版は60秒と誤読していた)。zup は同じ意味を、プロセス内のメモリ(`std.Io.Mutex` 付きのハッシュマップ、60分の TTL、エントリ数に上限あり、掃除は窓ごとに1回)で実現する。再起動でデバウンスの状態が消えることは許容する。
 - クライアント IP は、信頼するプロキシ(ループバック)からの `X-Forwarded-For` の先頭要素のみから取る。それ以外のソースからのヘッダは無視する。
 - **挙動の差**: 現行は「ログイン中の所有者の閲覧は数えない」が、第1段階にはセッションがないので、所有者の閲覧も数える。この処理は第2段階で入る。
 
@@ -196,8 +196,8 @@ multipart の補足(2026-12-18 追記):
 
 | 値 | 動作 |
 |---|---|
-| `x-accel` | `X-Accel-Redirect: /uploads/<md5>/<md5>/<name>` を返し、`Content-Type` は空にする。MIME は nginx の `types` に任せる。 |
-| `x-sendfile` | `X-Sendfile: <絶対パス>` を返し、`Content-Type` は空にする。 |
+| `x-accel` | `X-Accel-Redirect: /uploads/<md5>/<md5>/<name>` を返す。`Content-Type` は、`text/plain` に固定する種類(マークアップ、SVG、JS など)のときだけ付け、それ以外は nginx の `types` に任せる(nginx がバックエンドの `Content-Type` を採用するかは未検証)。 |
+| `x-sendfile` | `X-Sendfile: <絶対パス>` を返す。`Content-Type` の扱いは `x-accel` と同じ。 |
 | `null` | zup 自身がストリーム配信する。`Content-Type` は拡張子の小さな表から決め、不明なら `application/octet-stream`、HTML・SVG・JS など実行され得る種類は `text/plain` に固定する。単一の `Range` に対応する(動画のシークのため)。 |
 
 いずれの場合も付けるヘッダ:
@@ -227,11 +227,11 @@ multipart の補足(2026-12-18 追記):
 
 ## 10. セキュリティ
 
-1. **信頼境界は nginx とアプリの間**。zup はループバックか UNIX ソケットでのみ待ち受ける。
-2. 多層防御として、アプリ側にも**ヘッダ上限(読み取りバッファ 16 KiB)とボディ上限(`PER_UPLOAD_LIMIT` + 64 KiB)**を持つ。**読み取りタイムアウトと同時接続数の上限はアプリ側に実装しない**(`std.http.Server` にタイムアウトの仕組みがなく、接続ごとのタスクを数える仕組みもまだ作っていない)。これらは nginx(`client_header_timeout`、`client_body_timeout`、`proxy_request_buffering on`、`limit_conn`)が担う。zup を nginx なしで公開してはならない(`LISTEN` がループバック以外だと起動を拒否するのはこのため)。
+1. **信頼境界は nginx とアプリの間**。zup はループバックでのみ待ち受ける(`LISTEN` がループバックの IP リテラルか `localhost` でなければ起動を拒否する)。
+2. 多層防御として、アプリ側にも**ヘッダ上限(読み取りバッファ 16 KiB)とボディ上限(`PER_UPLOAD_LIMIT` + 64 KiB)**を持つ。**読み取りタイムアウトと同時接続数の上限はアプリ側に実装しない**(`std.http.Server` にタイムアウトの仕組みがなく、接続ごとのタスクを数える仕組みもまだ作っていない)。これらは nginx(`client_header_timeout`、`client_body_timeout`、`proxy_request_buffering on`、`limit_conn`)が担う。**アップロードへの応答は常に接続を閉じる**(multipart パーサが本文の末尾を読み切らないので、接続を再利用すると、未読の本文が次のリクエストとして解釈される)。zup を nginx なしで公開してはならない(`LISTEN` がループバック以外だと起動を拒否するのはこのため)。
 3. **multipart パーサ**は、パート数、ヘッダ長、`file` パートは先頭のみ、という上限をかける。ボディはメモリに載せず、一時ファイルへストリームする。失敗時は一時ファイルを必ず削除する。
 4. **SQL は prepared statement のみ**(第6節)。
-5. **ビルドは本番も `ReleaseSafe`**(境界チェックと整数オーバーフロー検出を残す)。`ReleaseFast` は使わない。テストでは leak 検出つきのアロケータを使う。
+5. **ビルドは本番も `ReleaseSafe`**(境界チェックと整数オーバーフロー検出を残す)。`zig build` だけでは Debug になるので、`zig build --release=safe` を使う。`ReleaseFast` は使わない。テストでは leak 検出つきのアロケータを使う。
 6. **ログ**には API キーとクエリ文字列を出さない。DB のパスワードは環境変数から読み、ログに出さない。
 7. **配信ドメインの隔離**:
    - 配信ホストをアプリ本体と別にする2ドメイン構成を**推奨の既定**とし、`deploy/nginx.conf.example` もこの構成で書く。理由は、アップロードされたコンテンツがアプリ本体と同じオリジンで動くことを避けるため。

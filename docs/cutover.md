@@ -1,0 +1,97 @@
+# 旧 uPste(PHP)から zup(コア段階)への切り替え
+
+コア段階の zup は `POST /api/upload` と配信だけを受け持つ。Web UI、管理画面、ログインは旧 PHP のまま動かす(並行運用)。
+スキーマを変えないので、いつでも nginx の振り分けを戻すだけで元の状態になる。
+
+## 0. 準備(ホスト、DB ユーザー、環境ファイル)
+
+次をこの順で済ませる。手順の中身は `docs/ops.md` の各節にあるので、そちらを見る(ここでは重複させない)。
+
+1. **バイナリ**: zup を `zig build --release=safe`(ReleaseSafe。引数なしの `zig build` は Debug)でビルドし、`/usr/local/bin/zup` に置く。ビルドの依存は `docs/ops.md` の「ビルドと依存」。
+2. **ユーザーとグループ**: ユーザー `zup` を作り、共有グループ `upste` を作って、zup、PHP-FPM のユーザー、nginx のユーザーを入れる。`docs/ops.md` の「ファイルの権限」。
+3. **環境ファイル**: `deploy/zup.env.example` を `/etc/zup/zup.env` として置き、値を設定する。モードは 0640、所有者は root、グループは zup。`docs/ops.md` の「設定」。
+4. **DB ユーザー**: `docs/ops.md` の「DB ユーザー」の `CREATE USER` と `GRANT` を実行する。パスワードは手順 3 の `DB_PASSWORD` と一致させる。
+5. **unit の配置**: `deploy/zup.service` を `/etc/systemd/system/zup.service` に置き、`systemctl daemon-reload` する。
+6. **保存先**: `STORAGE_PATH`(既定は `/srv/upste/storage/app`)のディレクトリを作り、zup が書き込めるようにする。unit の `ReadWritePaths=` と同じパスにする。
+
+## 1. 事前確認(本番 DB に対して、読み取りだけ)
+
+1. **スキーマの一致**: 本番とテスト用 DB で、同じ問い合わせの結果を比べる。
+
+   ```sql
+   SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, CHARACTER_SET_NAME, COLLATION_NAME
+   FROM information_schema.COLUMNS
+   WHERE TABLE_SCHEMA = 'upste' AND TABLE_NAME IN ('users', 'uploads')
+   ORDER BY TABLE_NAME, ORDINAL_POSITION;
+
+   SELECT TABLE_NAME, TABLE_COLLATION
+   FROM information_schema.TABLES
+   WHERE TABLE_SCHEMA = 'upste' AND TABLE_NAME IN ('users', 'uploads');
+   ```
+
+   文字セットと照合順序も比べる。Laravel 5.2 の既定(`charset` が `utf8`、`collation` が `utf8_bin`)なら、列は `utf8mb3` / `utf8mb3_bin`(MySQL 8 では `utf8` は `utf8mb3` の別名)で、
+   `tests/schema.sql` はこれに合わせてある。本番が `utf8mb4` なら、4バイト文字(絵文字)が入る点だけが違う(下の「旧実装との挙動の差」。zup は常に `U+FFFD` に置き換える)ので、
+   差をそのまま記録して判断する。
+
+   テスト側は `scripts/test-db.sh start` のあと `scripts/test-db.sh sql "<上の問い合わせ>"`。差があれば `tests/schema.sql` を直してから進む。
+
+2. **既存の名前が許可リストに収まるか**(収まらない行は、移行後に 404 になる):
+
+   ```sql
+   SELECT id, name FROM uploads
+   WHERE name NOT REGEXP BINARY '^[A-Za-z0-9][A-Za-z0-9.]*$' OR name LIKE '%..%' OR CHAR_LENGTH(name) > 32;
+   ```
+
+   0 行ならそのまま進める。行があれば、名前を直す(ファイルの移動を伴う)か、許可リストを広げるかを、先に判断する。
+
+3. **MySQL の版と認証方式**: `SELECT VERSION();` と `SELECT plugin FROM mysql.user WHERE user = 'zup';`
+   (`docs/ops.md` の認証プラグインの節を参照)。
+
+4. **ファイルの権限**: `docs/ops.md` の共有グループを設定し、zup のユーザーで `STORAGE_PATH` に書き込めることを確認する。
+
+## 2. 旧 PHP 側の設定(並行運用中のみ)
+
+旧 PHP は `uploads_size:{id}` などの集計を `Cache::rememberForever` で保持し、zup はそれを無効化できない。
+画面の集計値が古くなるのを避けるため、並行運用の間は旧 PHP の `.env` を `CACHE_DRIVER=array` にして `php artisan config:cache` を再実行する。
+ファイルキャッシュを使っていた場合は、`php artisan cache:clear` も実行する。
+
+## 3. zup を起動する
+
+`systemctl enable --now zup`。ログに `listening on 127.0.0.1:8080` が出て、エラーが出ていないこと。`removed N stale temp file(s)` は起動時の情報メッセージで、異常ではない。
+
+## 4. nginx の振り分けを切り替える
+
+`deploy/nginx.conf.example` を参考に、次の2つだけを zup に向ける(それ以外は旧 PHP のまま)。
+
+- アプリ側のホストの `= /api/upload`
+- 配信側のホストの `/`(`/uploads/` は `internal`)
+
+`nginx -t` で設定を確認してから `systemctl reload nginx`。
+
+## 5. 動作確認
+
+- 既存のファイル(旧 PHP でアップロードしたもの)が配信側のホストで見られる。
+- ShareX または `curl -F key=... -F file=@... https://u.example.com/api/upload` が 201 を返し、返された URL が開ける。
+- 返された `delete_url` が旧 PHP の画面で動く(ログイン後)。
+- 同じファイルを再度アップロードすると、同じ URL が返る。
+- `SELECT name, views FROM uploads ORDER BY id DESC LIMIT 5;` で、行と `views` が増えている。
+- 本番の MySQL を再起動した直後のリクエストが、成功するか、短時間 503 になって自動的に回復する(テスト用 DB では `scripts/e2e.sh` が確認済み。本番の再起動は、並行運用の初日に一度だけ試す)。
+
+## 6. 旧実装との挙動の差(意図的)
+
+- 容量超過の文言は、定義済みの `You have reached the per-user storage quota of N.` を返す(旧 PHP はキー文字列そのものを返していた)。
+- コア段階では、所有者本人の閲覧も `views` に数える(セッションがないため)。
+- 画像のサムネイル作成と EXIF 除去は、第3段階まで行わない。この間にアップロードされた画像は、サムネイルが作られない。
+- 拡張子は英数字のみ(1〜10 文字)を受け付け、それ以外は `txt` になる。
+- `multipart/form-data` でない(boundary がない)`POST /api/upload` は、400(`You didn't supply a file to upload.`)を返して接続を閉じる。旧 PHP はキーの検査が先で、キーがなければ 401 を返していた。
+- 空の `key=` は `invalid_api_key`(401)になる。旧 PHP は `missing_api_key` だった。
+- ファイル名(`original_name`)の 4 バイト文字(U+FFFF より上の絵文字など)は、`U+FFFD`(�)に置き換えて保存する。旧 PHP のテーブルは `utf8`(3 バイト)で、
+  厳格モードの MySQL は 4 バイト文字の `INSERT` を拒否して 500 になるため。文字数(255 文字まで)は変わらない。ダウンロード時のファイル名にも置き換え後の文字が出る。
+- 閲覧数の重複抑止(同じ IP と名前は 1 回だけ数える)の時間は 60 分。旧 PHP の `Cache::put($key, 1, 60)` は Laravel 5.2 では分単位なので同じ。
+  zup の記録はプロセス内だけで、再起動すると消える。最大 65536 組を覚え、満杯のときは重複抑止せずに数える。
+- アップロードの応答は成功時も `Connection: close` を付けて接続を閉じる(multipart の終端のあとに読み残しがあると、次のリクエストとして解釈されるのを避けるため)。
+
+## 7. 戻す
+
+nginx の振り分けを旧 PHP のみに戻して reload する。zup が作った行とファイルは、旧 PHP がそのまま読める。
+旧 PHP の `CACHE_DRIVER` を元に戻す場合は、`php artisan cache:clear` も実行する。
