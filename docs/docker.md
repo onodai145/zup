@@ -37,7 +37,7 @@ docker compose -f deploy/docker/compose.example.yml up -d --build
 | `LISTEN` | `0.0.0.0:8080` | コンテナの中では、Traefik からつながる必要がある。起動時に「ループバックではない」警告が出る(正常) |
 | `SENDFILE_METHOD` | `null` | nginx がないので `X-Accel-Redirect` は使えない。zup が NFS から直接ストリームする |
 | `STORAGE_PATH` | `/data` | NFS ボリュームのマウント先 |
-| `TRUSTED_PROXIES` | Traefik のネットワークの CIDR | `docker network inspect traefik_traefik` の Subnet。ここにない接続元の転送ヘッダは無視される |
+| `TRUSTED_PROXIES` | Traefik のネットワークの Subnet(できれば Traefik のコンテナのアドレスだけ) | `docker network inspect traefik_traefik` で確認する。同じネットワークの他のコンテナ(旧 PHP など)も範囲に入るとクライアント IP を偽装できるので、広い範囲(`172.16.0.0/12` など)にしない。ここにない接続元の転送ヘッダは無視される |
 | `CLIENT_IP_HEADER` | 既定(`X-Forwarded-For`)。条件を満たせば `CF-Connecting-IP` | 次の「Cloudflare とクライアント IP」 |
 | `DB_HOST` | MariaDB のアドレス | 旧 PHP の `.env` と同じ |
 

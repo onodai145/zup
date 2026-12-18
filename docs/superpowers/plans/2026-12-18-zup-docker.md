@@ -10,6 +10,11 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-18-zup-docker-design.md`(以下「Docker 仕様」)。置き換える対象は `docs/superpowers/specs/2026-12-18-zup-core-design.md`(「コア仕様」)の第5、7.1、7.4、10節。
 
+> **実装後の注記(2026-12-18)**: 最終レビューの指摘で、次の2点が本書のコードブロックから変わっている。**正は `git log` と実際のソースである**。
+>
+> - `scripts/e2e.sh`: 「LISTEN に名前を渡すと拒否される」のケースは、終了コードではなく、ログの `LISTEN must be an IP address` を検査する(DB 設定がないと、LISTEN が受理されても起動に失敗し、元のケースは何も検査していなかった)。
+> - `deploy/docker/zup.env.example` と `docs/docker.md`: `TRUSTED_PROXIES` の例を `172.16.0.0/12` から単一のサブネット(例 `172.18.0.0/16`)にし、広い範囲にしない理由を書いた(同じネットワークの他のコンテナがクライアント IP を偽装できる)。
+
 ## この計画書の読み方
 
 - 各タスクのコードは、**作成時に、タスク1から順に再現して検証済み**(スクラッチのツリーで、`zig fmt --check`、`zig build test`(84 件)、`zig build dev-build && scripts/smoke.sh`(36 件)、`zig build test-db`(17 件)、`scripts/e2e.sh`(38 件)、`scripts/docker-smoke.sh`(9 件)が通った)。実行者は、コードを書き換えず、そのまま書き、期待値と照らす。
