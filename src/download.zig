@@ -83,7 +83,7 @@ pub fn contentTypeFor(ext: []const u8) []const u8 {
         .{ "wav", "audio/wav" },       .{ "flac", "audio/flac" },
     };
     for (map) |e| if (std.mem.eql(u8, lower, e[0])) return e[1];
-    const texty = [_][]const u8{ "txt", "html", "htm", "svg", "js", "mjs", "css", "json", "xml", "md", "log", "sh", "py", "c", "h", "zig", "rs", "go", "php", "yml", "yaml", "toml", "ini", "conf", "csv", "diff", "patch" };
+    const texty = [_][]const u8{ "txt", "html", "htm", "svg", "js", "mjs", "css", "json", "xml", "md", "log", "sh", "py", "c", "h", "zig", "rs", "go", "php", "yml", "yaml", "toml", "ini", "conf", "csv", "diff", "patch", "shtml", "xhtml", "xht", "mml", "svgz", "atom", "rss", "kml", "xspf", "xsl", "xslt" };
     for (texty) |t| if (std.mem.eql(u8, lower, t)) return "text/plain; charset=utf-8";
     return "application/octet-stream";
 }
@@ -230,6 +230,10 @@ test "contentTypeFor never lets markup through" {
     try testing.expectEqualStrings("text/plain; charset=utf-8", contentTypeFor("html"));
     try testing.expectEqualStrings("text/plain; charset=utf-8", contentTypeFor("SVG"));
     try testing.expectEqualStrings("text/plain; charset=utf-8", contentTypeFor("js"));
+    // XML dialects a browser renders or scripts (nginx's mime.types knows them as active types)
+    for ([_][]const u8{ "xhtml", "XHT", "mml", "svgz", "atom", "rss", "kml", "xspf", "xsl", "xslt", "shtml" }) |e| {
+        try testing.expectEqualStrings("text/plain; charset=utf-8", contentTypeFor(e));
+    }
     try testing.expectEqualStrings("application/octet-stream", contentTypeFor("exe"));
     try testing.expectEqualStrings("application/octet-stream", contentTypeFor(""));
 }
