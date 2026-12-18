@@ -88,21 +88,22 @@ pub fn App(comptime Db: type) type {
         fn copyHeaders(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, peer: ?Io.net.IpAddress) !Headers {
             var h: Headers = .{};
             const trusted = proxy.peerIsTrusted(self.cfg.trusted_proxies, peer);
-            var ip_header: ?[]const u8 = null;
+            // The lines of the client address header, joined into one list (RFC 9110 5.3). Appending to one
+            // buffer keeps the memory linear in the header size, however many lines the peer sends.
+            var ip_lines: std.ArrayList(u8) = .empty;
+            var ip_seen = false;
             var it = req.iterateHeaders();
             while (it.next()) |hd| {
                 if (std.ascii.eqlIgnoreCase(hd.name, "host")) h.host = try arena.dupe(u8, hd.value);
                 if (trusted and std.ascii.eqlIgnoreCase(hd.name, "x-forwarded-proto")) h.forwarded_proto = try arena.dupe(u8, hd.value);
                 if (trusted and std.ascii.eqlIgnoreCase(hd.name, self.cfg.client_ip_header)) {
-                    // Several lines of one header are one comma separated list (RFC 9110 5.3).
-                    ip_header = if (ip_header) |prev|
-                        try std.fmt.allocPrint(arena, "{s}, {s}", .{ prev, hd.value })
-                    else
-                        try arena.dupe(u8, hd.value);
+                    if (ip_seen) try ip_lines.appendSlice(arena, ", ");
+                    try ip_lines.appendSlice(arena, hd.value);
+                    ip_seen = true;
                 }
                 if (std.ascii.eqlIgnoreCase(hd.name, "range")) h.range = try arena.dupe(u8, hd.value);
             }
-            h.client_ip = try proxy.clientAddress(arena, self.cfg.trusted_proxies, peer, self.cfg.client_ip_header, ip_header);
+            h.client_ip = try proxy.clientAddress(arena, self.cfg.trusted_proxies, peer, self.cfg.client_ip_header, if (ip_seen) ip_lines.items else null);
             return h;
         }
 
