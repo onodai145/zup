@@ -67,7 +67,8 @@ zup を、Docker コンテナとして、次の構成で動かす。
    - ヘッダが無い、または IP として不正なときは、接続元のアドレスにする。
 3. `X-Forwarded-Proto` は、接続元が信頼リストにあるときだけ、スキームの判定(`delete_url` などの `http` / `https`)に使う。
 4. 接続元のアドレスが取れないとき(想定外)は、`unknown` とする。
-5. コア仕様の「先頭要素」は、この規則に置き換える。nginx が `X-Forwarded-For` を上書きして1要素だけを渡す従来の構成では、結果は同じ。
+5. 同じヘッダが複数行で届いたときは、カンマでつないで1つのリストとして読む(RFC 9110 5.3)。最後の行だけを見ると、信頼リストの中身だけの行で、前の行の本当のクライアントが消える。
+6. コア仕様の「先頭要素」は、この規則に置き換える。nginx が `X-Forwarded-For` を上書きして1要素だけを渡す従来の構成では、結果は同じ。
 
 **クライアント IP の用途**: ビューカウンタの重複排除(同じ IP から同じファイルを60分に1回だけ数える)と、ログだけ。レート制限は、Cloudflare と Traefik が受け持つ。偽装できても、影響は閲覧数の増減にとどまる。
 
@@ -91,7 +92,7 @@ zup を、Docker コンテナとして、次の構成で動かす。
 - `user: "<UID>:<GID>"`、`init: true`、`read_only: true`、`tmpfs: /tmp`、`cap_drop: [ALL]`、`security_opt: [no-new-privileges:true]`。
 - ストレージは、PHP のコンテナと同じ NFS ボリュームを、`STORAGE_PATH` にマウントする。
 - ネットワークは、Traefik と同じ外部ネットワークに参加する。ポートは、ホストに公開しない。
-- 環境変数は `env_file` で渡す。`LISTEN=0.0.0.0:8080`、`SENDFILE_METHOD=null`、`TRUSTED_PROXIES`(Traefik のネットワークの CIDR)、`CLIENT_IP_HEADER=CF-Connecting-IP`。
+- 環境変数は `env_file` で渡す。`LISTEN=0.0.0.0:8080`、`SENDFILE_METHOD=null`、`TRUSTED_PROXIES`(Traefik のネットワークの CIDR)。`CLIENT_IP_HEADER=CF-Connecting-IP` は、6.3 の前提条件を満たすまで、既定のままにする(例ではコメントアウトして、理由を書く)。
 - ドメインと NFS のアドレスは、ダミー(`example.com`)にする。実際の値は、リポジトリに書かない。
 
 ## 6. 運用ドキュメント
@@ -125,8 +126,9 @@ PHP 側が返す静的ファイル(`/robots.txt`、`/favicon.ico` など)は、z
 ## 7. テストと CI
 
 - 単体テスト: `TRUSTED_PROXIES` の解釈(IPv4、IPv6、不正な要素、空白)、CIDR の包含判定、`X-Forwarded-For` の「右から信頼リストにない最初」(Cloudflare + Traefik の3要素の例、すべて信頼リスト、不正な値、ヘッダなし)、信頼されない接続元でヘッダが無視されること、`LISTEN` の解釈(`0.0.0.0`、`[::]`、`localhost`、IP 以外の拒否)。
-- スモークテスト(`scripts/smoke.sh`): 信頼されない接続元からの偽の `X-Forwarded-For` で、閲覧数が重複排除を迂回できないこと。
-- CI: Docker イメージのビルドを検証する。コンテナを起動して、既存の end-to-end を通すところまでは、実装計画で詰める。
+- 実バイナリの end-to-end(`scripts/e2e.sh`): 既定、信頼されない接続元、`CLIENT_IP_HEADER=CF-Connecting-IP`、複数行のヘッダ、`X-Forwarded-Proto` の扱い、非ループバックの `LISTEN` の警告、IP でない `LISTEN` の拒否。
+- コンテナのスモークテスト(`scripts/docker-smoke.sh`): compose の例と同じ設定(非 root、読み取り専用、`cap_drop: ALL`、`init`)で、アップロードと配信、Docker のゲートウェイからの偽の `X-Forwarded-For` が閲覧者を増やさないこと、`TRUSTED_PROXIES` に入れると効くこと、`docker stop` が速いこと。
+- CI: 既存の統合ジョブ(ジョブ名は変えない)に、`scripts/docker-smoke.sh`(イメージのビルドを含む)を足す。
 
 ## 8. 未検証とリスク
 
@@ -137,8 +139,8 @@ PHP 側が返す静的ファイル(`/robots.txt`、`/favicon.ico` など)は、z
 | Authenticated Origin Pulls / Tunnel の導入 | 利用者側の作業。この仕様の前提条件 |
 | Docker の NAT 越しで、MariaDB から見た接続元が、ホストのアドレスになること | 一般的な挙動だが、実機で未確認 |
 | NFS 上での `rename` の置換、`mtime`、UID の対応 | 実機で未確認 |
-| `debian:bookworm-slim` の `libmariadb3` と、MariaDB 10.8.3 への接続 | 手元では、MariaDB 10.6 / 10.11 で確認済み(10.8.3 そのものは未確認) |
-| PID 1 の SIGTERM(`init: true` で回避) | 実機で未確認 |
+| `debian:bookworm-slim` の `libmariadb3` と、MariaDB 10.8.3 への接続 | コンテナから、テスト用 DB(`scripts/test-db.sh` の既定)への接続と、アップロード・配信を確認済み(`scripts/docker-smoke.sh`)。MariaDB 10.8.3 そのものは未確認 |
+| PID 1 の SIGTERM(`init: true` で回避) | 測定済み: `init` なしの `docker stop` は 10 秒(SIGKILL)、ありは 5 秒以内 |
 | Zig 0.17.1 のサーバー側 TLS | 未確認(使わない) |
 
 ## 9. 検討して採らなかった案
