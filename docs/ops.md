@@ -7,8 +7,11 @@
   - Debian / Ubuntu: `libmariadb-dev`(ビルド用)と `libmariadb3`(実行用。プラグインを含む)。この構成で検証済み。
   - Arch 系: `mariadb-libs`。ヘッダとプラグインの場所は未検証。次で確認する。
     `pacman -Ql mariadb-libs | grep -E 'mysql\.h|caching_sha2_password'`
-- `zig build -Dmariadb-include=<mysql.h のあるディレクトリ> -Dmariadb-libdir=<libmariadb.so のあるディレクトリ>`
+- `zig build --release=safe -Dmariadb-include=<mysql.h のあるディレクトリ> -Dmariadb-libdir=<libmariadb.so のあるディレクトリ>`
   既定は `/usr/include/mariadb` とシステムの検索パス。
+  **本番用バイナリは必ず `--release=safe`(ReleaseSafe)でビルドする。** 引数なしの `zig build` は Debug になる
+  (`build.zig` の既定の最適化モードは `--release` を付けたときだけ効く)。ReleaseSafe は境界チェックなどの安全検査を残す。
+  `--release=fast` / `--release=small` は検査を外すので使わない。
 
 ### 認証プラグイン(重要)
 
@@ -20,12 +23,24 @@ libmariadb はこれをクライアントプラグインとして**実行時に�
 connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sha2_password.so: cannot open shared object file
 ```
 
-プラグインが別の場所にある場合は `MARIADB_PLUGIN_DIR=<dir>` で指定する(systemd なら `zup.env` に書く)。
+プラグインが別の場所にある場合は `MARIADB_PLUGIN_DIR=<dir>` で指定する(systemd なら `zup.env` に書く。`deploy/zup.env.example` にコメント行がある)。
 
 ## 設定
 
 `deploy/zup.env.example` を `/etc/zup/zup.env`(0640、root:zup)として置く。変数名は uPste の `.env` と同じ。
-`DB_CONNECTION` は `mysql` のみ。`LISTEN` はループバックのみ受け付ける(`X-Forwarded-*` を信頼するため)。
+`DB_CONNECTION` は `mysql` のみ。
+
+- `LISTEN` は **ループバックの IP リテラル**(`127.0.0.0/8`、`::1`、または `localhost`)の `host:port` のみ受け付ける(`X-Forwarded-*` を信頼するため)。
+  IPv6 は `[::1]:8080` と書く。ホスト名(`localhost` 以外)や `0.0.0.0` は起動時に拒否される。
+  **nginx の `upstream zup` のポートは `LISTEN` のポートと同じにする**(`deploy/nginx.conf.example` は 8080)。
+- zup は**作業ディレクトリの `.env`** も読む(実環境の変数が優先)。`deploy/zup.service` は `WorkingDirectory=/` を指定するので、
+  systemd で動かすときに効くのは `EnvironmentFile`(`/etc/zup/zup.env`)だけ。手元で動かすときは、起動するディレクトリに `.env` を置ける。
+- 次の 2 組は手で揃える(自動では検査されない)。
+  - unit の `ReadWritePaths=` は `STORAGE_PATH` と同じパスにする。存在するディレクトリでなければ unit が起動しない(`ProtectSystem=strict`)。
+  - nginx の `client_max_body_size`(例では `21m`)は `PER_UPLOAD_LIMIT` に合わせて決める(`PER_UPLOAD_LIMIT` MB + 少しの余裕)。
+    zup の上限と nginx の上限のあいだの大きさのボディは、nginx ではなく zup が JSON の 413 で断る。
+    nginx の上限のほうが小さいと、nginx の 413(HTML)になる。
+- unit は `LimitNOFILE=65536` を指定している。同時接続が多いと fd が尽きて `accept` が失敗する(zup は 100 ms 待って再試行する)ので、この値を下げない。
 
 ## DB ユーザー
 
@@ -53,11 +68,12 @@ zup が起動時に、1時間より古いものを削除する。
 
 ```
 mise install
+# DB 層と本番バイナリのビルドには、いずれも -Dmariadb-include / -Dmariadb-libdir が要る場合がある(上の節)。
 zig build test                       # 単体テスト(DB 不要)
 zig build dev-build && scripts/smoke.sh     # HTTP 層(メモリ上の偽 DB)
 scripts/test-db.sh start             # 使い捨ての MySQL(docker)
 zig build test-db                    # DB 層
-zig build && scripts/e2e.sh          # 本番バイナリ + 実 MySQL
+zig build --release=safe && scripts/e2e.sh   # 本番と同じ ReleaseSafe のバイナリ + 実 MySQL
 scripts/test-db.sh stop
 ```
 

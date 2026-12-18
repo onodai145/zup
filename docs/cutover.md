@@ -7,7 +7,7 @@
 
 次をこの順で済ませる。手順の中身は `docs/ops.md` の各節にあるので、そちらを見る(ここでは重複させない)。
 
-1. **バイナリ**: zup をビルドし、`/usr/local/bin/zup` に置く。ビルドの依存は `docs/ops.md` の「ビルドと依存」。
+1. **バイナリ**: zup を `zig build --release=safe`(ReleaseSafe。引数なしの `zig build` は Debug)でビルドし、`/usr/local/bin/zup` に置く。ビルドの依存は `docs/ops.md` の「ビルドと依存」。
 2. **ユーザーとグループ**: ユーザー `zup` を作り、共有グループ `upste` を作って、zup、PHP-FPM のユーザー、nginx のユーザーを入れる。`docs/ops.md` の「ファイルの権限」。
 3. **環境ファイル**: `deploy/zup.env.example` を `/etc/zup/zup.env` として置き、値を設定する。モードは 0640、所有者は root、グループは zup。`docs/ops.md` の「設定」。
 4. **DB ユーザー**: `docs/ops.md` の「DB ユーザー」の `CREATE USER` と `GRANT` を実行する。パスワードは手順 3 の `DB_PASSWORD` と一致させる。
@@ -19,11 +19,19 @@
 1. **スキーマの一致**: 本番とテスト用 DB で、同じ問い合わせの結果を比べる。
 
    ```sql
-   SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT
+   SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, CHARACTER_SET_NAME, COLLATION_NAME
    FROM information_schema.COLUMNS
    WHERE TABLE_SCHEMA = 'upste' AND TABLE_NAME IN ('users', 'uploads')
    ORDER BY TABLE_NAME, ORDINAL_POSITION;
+
+   SELECT TABLE_NAME, TABLE_COLLATION
+   FROM information_schema.TABLES
+   WHERE TABLE_SCHEMA = 'upste' AND TABLE_NAME IN ('users', 'uploads');
    ```
+
+   文字セットと照合順序も比べる。Laravel 5.2 の既定(`charset` が `utf8`、`collation` が `utf8_bin`)なら、列は `utf8mb3` / `utf8mb3_bin`(MySQL 8 では `utf8` は `utf8mb3` の別名)で、
+   `tests/schema.sql` はこれに合わせてある。本番が `utf8mb4` なら、4バイト文字(絵文字)が入る点だけが違う(下の「旧実装との挙動の差」。zup は常に `U+FFFD` に置き換える)ので、
+   差をそのまま記録して判断する。
 
    テスト側は `scripts/test-db.sh start` のあと `scripts/test-db.sh sql "<上の問い合わせ>"`。差があれば `tests/schema.sql` を直してから進む。
 
@@ -75,6 +83,13 @@
 - コア段階では、所有者本人の閲覧も `views` に数える(セッションがないため)。
 - 画像のサムネイル作成と EXIF 除去は、第3段階まで行わない。この間にアップロードされた画像は、サムネイルが作られない。
 - 拡張子は英数字のみ(1〜10 文字)を受け付け、それ以外は `txt` になる。
+- `multipart/form-data` でない(boundary がない)`POST /api/upload` は、400(`You didn't supply a file to upload.`)を返して接続を閉じる。旧 PHP はキーの検査が先で、キーがなければ 401 を返していた。
+- 空の `key=` は `invalid_api_key`(401)になる。旧 PHP は `missing_api_key` だった。
+- ファイル名(`original_name`)の 4 バイト文字(U+FFFF より上の絵文字など)は、`U+FFFD`(�)に置き換えて保存する。旧 PHP のテーブルは `utf8`(3 バイト)で、
+  厳格モードの MySQL は 4 バイト文字の `INSERT` を拒否して 500 になるため。文字数(255 文字まで)は変わらない。ダウンロード時のファイル名にも置き換え後の文字が出る。
+- 閲覧数の重複抑止(同じ IP と名前は 1 回だけ数える)の時間は 60 分。旧 PHP の `Cache::put($key, 1, 60)` は Laravel 5.2 では分単位なので同じ。
+  zup の記録はプロセス内だけで、再起動すると消える。最大 65536 組を覚え、満杯のときは重複抑止せずに数える。
+- アップロードの応答は成功時も `Connection: close` を付けて接続を閉じる(multipart の終端のあとに読み残しがあると、次のリクエストとして解釈されるのを避けるため)。
 
 ## 7. 戻す
 

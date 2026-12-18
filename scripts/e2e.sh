@@ -1,7 +1,8 @@
 #!/bin/sh
 # End-to-end test of the production binary against the throwaway MySQL.
 #   scripts/test-db.sh start
-#   zig build && scripts/e2e.sh        (needs libmariadb and its auth plugins, see docs/ops.md)
+#   zig build --release=safe && scripts/e2e.sh   (the production build mode; needs libmariadb and its
+#                                                  auth plugins, see docs/ops.md)
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/lib.sh"
@@ -72,6 +73,21 @@ check "utf-8 file name is stored as sent" "E697A5E69CACE8AA9E2E747874" "$(sql "S
 printf 'y' > "$WORK/two"
 check "invalid utf-8 file name is a 400" '["The file you'"'"'re trying to upload isn'"'"'t a valid form upload."] 400' \
   "$(curl -s -m 5 -w ' %{http_code}' -F key=E2EKEY -F "file=@$WORK/two;filename=$(printf 'bad\377.txt')" "$U/api/upload")"
+
+# 4-byte characters: the tables are utf8 (3 bytes), so the name is stored with U+FFFD instead of a 500.
+printf 'em' > "$WORK/emoji"
+R=$(curl -s -m 5 -w ' %{http_code}' -F key=E2EKEY -F "file=@$WORK/emoji;filename=$(printf 'a\360\237\230\200b.txt')" "$U/api/upload")
+check "emoji file name is accepted" "201" "${R##* }"
+# 61 EFBFBD 62 2E747874 = "a", U+FFFD, "b", ".txt"
+check "emoji is stored as U+FFFD" "61EFBFBD622E747874" "$(sql "SELECT HEX(original_name) FROM uploads WHERE name = '$(json_name "${R% *}")'" | tail -1)"
+
+# Orphan row (file removed behind zup's back): the same content is uploaded as new, not handed out dead.
+rm -f "$ST/uploads/$(md5 1)/$(md5 "$(printf '%s' "$NAME" | cut -c1)")/$NAME"
+R=$(curl -s -m 10 -w ' %{http_code}' -F key=E2EKEY -F "file=@$WORK/rand.bin;filename=rand.bin" "$U/api/upload")
+check "re-upload after the file vanished is a 201" "201" "${R##* }"
+NAME2=$(json_name "${R% *}")
+check "orphan row is not reused" "different" "$([ "$NAME2" != "$NAME" ] && echo different || echo same)"
+check "the new url serves the content" "same" "$(curl -s -m 10 -H "$H" "$U/$NAME2" | cmp -s - "$WORK/rand.bin" && echo same || echo different)"
 
 # Outage: the database goes away, zup answers 503 (not 500, not a hang), and recovers by itself.
 printf 'z' > "$WORK/three"
