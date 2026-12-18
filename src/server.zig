@@ -11,6 +11,7 @@ const download = @import("download.zig");
 const json = @import("json.zig");
 const multipart = @import("multipart.zig");
 const names = @import("names.zig");
+const proxy = @import("proxy.zig");
 const upload = @import("upload.zig");
 
 const log = std.log.scoped(.zup);
@@ -57,6 +58,7 @@ pub fn App(comptime Db: type) type {
             defer stream.close(self.io);
             var rbuf: [read_buffer_len]u8 = undefined;
             var wbuf: [write_buffer_len]u8 = undefined;
+            const peer: ?Io.net.IpAddress = stream.socket.address;
             var sr = stream.reader(self.io, &rbuf);
             var sw = stream.writer(self.io, &wbuf);
             var server = http.Server.init(&sr.interface, &sw.interface);
@@ -66,7 +68,7 @@ pub fn App(comptime Db: type) type {
                 const client_keep_alive = req.head.keep_alive;
                 var arena_state = std.heap.ArenaAllocator.init(self.gpa);
                 defer arena_state.deinit();
-                const keep = self.handle(arena_state.allocator(), &req) catch |err| {
+                const keep = self.handle(arena_state.allocator(), &req, peer) catch |err| {
                     log.err("request failed: {s}", .{@errorName(err)});
                     return;
                 };
@@ -76,26 +78,37 @@ pub fn App(comptime Db: type) type {
 
         const Headers = struct {
             host: []const u8 = "",
+            /// Only set when the peer is a trusted proxy.
             forwarded_proto: ?[]const u8 = null,
-            forwarded_for: ?[]const u8 = null,
+            /// The client address (view counter, logs), see proxy.clientAddress.
+            client_ip: []const u8 = proxy.unknown,
             range: ?[]const u8 = null,
         };
 
-        fn copyHeaders(arena: std.mem.Allocator, req: *http.Server.Request) !Headers {
+        fn copyHeaders(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, peer: ?Io.net.IpAddress) !Headers {
             var h: Headers = .{};
+            const trusted = proxy.peerIsTrusted(self.cfg.trusted_proxies, peer);
+            var ip_header: ?[]const u8 = null;
             var it = req.iterateHeaders();
             while (it.next()) |hd| {
                 if (std.ascii.eqlIgnoreCase(hd.name, "host")) h.host = try arena.dupe(u8, hd.value);
-                if (std.ascii.eqlIgnoreCase(hd.name, "x-forwarded-proto")) h.forwarded_proto = try arena.dupe(u8, hd.value);
-                if (std.ascii.eqlIgnoreCase(hd.name, "x-forwarded-for")) h.forwarded_for = try arena.dupe(u8, hd.value);
+                if (trusted and std.ascii.eqlIgnoreCase(hd.name, "x-forwarded-proto")) h.forwarded_proto = try arena.dupe(u8, hd.value);
+                if (trusted and std.ascii.eqlIgnoreCase(hd.name, self.cfg.client_ip_header)) {
+                    // Several lines of one header are one comma separated list (RFC 9110 5.3).
+                    ip_header = if (ip_header) |prev|
+                        try std.fmt.allocPrint(arena, "{s}, {s}", .{ prev, hd.value })
+                    else
+                        try arena.dupe(u8, hd.value);
+                }
                 if (std.ascii.eqlIgnoreCase(hd.name, "range")) h.range = try arena.dupe(u8, hd.value);
             }
+            h.client_ip = try proxy.clientAddress(arena, self.cfg.trusted_proxies, peer, self.cfg.client_ip_header, ip_header);
             return h;
         }
 
         /// Returns whether the connection may be reused.
-        fn handle(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request) !bool {
-            const headers = try copyHeaders(arena, req);
+        fn handle(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, peer: ?Io.net.IpAddress) !bool {
+            const headers = try self.copyHeaders(arena, req, peer);
             const target = try arena.dupe(u8, req.head.target);
             const q = std.mem.indexOfScalar(u8, target, '?');
             const path = if (q) |i| target[0..i] else target;
@@ -189,7 +202,7 @@ pub fn App(comptime Db: type) type {
                 .found => |f| f,
             };
 
-            const ip = clientIp(headers.forwarded_for);
+            const ip = headers.client_ip;
             const now_ms: i64 = Io.Timestamp.now(self.io, .real).toMilliseconds();
             if (self.debounce.shouldCount(self.io, now_ms, ip, found.name)) {
                 self.db.incrementViews(found.upload_id) catch |err| log.warn("view counter failed: {s}", .{@errorName(err)});
@@ -370,24 +383,13 @@ fn queryParam(query: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
-/// First element of X-Forwarded-For (set by the trusted nginx), or a
-/// placeholder so a missing header still debounces consistently.
-fn clientIp(forwarded_for: ?[]const u8) []const u8 {
-    const v = forwarded_for orelse return "unknown";
-    const comma = std.mem.indexOfScalar(u8, v, ',') orelse v.len;
-    const ip = std.mem.trim(u8, v[0..comma], " \t");
-    return if (ip.len == 0 or ip.len > 64) "unknown" else ip;
-}
-
 test "hostOnly strips ports" {
     try std.testing.expectEqualStrings("a.example.com", hostOnly("a.example.com:8443"));
     try std.testing.expectEqualStrings("a.example.com", hostOnly("a.example.com"));
     try std.testing.expectEqualStrings("[::1]", hostOnly("[::1]:80"));
 }
 
-test "queryParam and clientIp" {
+test "queryParam" {
     try std.testing.expectEqualStrings("K1", queryParam("a=1&key=K1", "key").?);
     try std.testing.expect(queryParam("a=1", "key") == null);
-    try std.testing.expectEqualStrings("1.2.3.4", clientIp("1.2.3.4, 10.0.0.1"));
-    try std.testing.expectEqualStrings("unknown", clientIp(null));
 }
