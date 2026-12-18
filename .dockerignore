@@ -1,0 +1,9 @@
+.git
+.github
+.zig-cache
+zig-out
+docs
+deploy
+scripts
+tests
+.superpowers

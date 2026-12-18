@@ -1,0 +1,46 @@
+# Example only: replace example.com, the UID:GID, the NFS address/path and the Traefik details with your own.
+# Design and caveats: docs/docker.md and docs/superpowers/specs/2026-12-18-zup-docker-design.md.
+#
+#   cp deploy/docker/zup.env.example deploy/docker/zup.env   # then edit; keep it out of git
+#   docker compose -f deploy/docker/compose.example.yml up -d --build
+services:
+  zup:
+    build:
+      context: ../..
+    image: zup:local
+    init: true # PID 1 would ignore SIGTERM (docker stop would wait 10 s, then SIGKILL)
+    restart: unless-stopped
+    user: "33:33" # the UID:GID of the PHP container's www-data (check: docker exec <php> id)
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    env_file: zup.env
+    volumes:
+      - uploads:/data # the same NFS export the PHP container mounts at storage/app
+    networks:
+      - traefik
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=traefik_traefik
+      # Single domain: zup takes the upload API and one-segment names with an extension; PHP keeps the rest.
+      - traefik.http.routers.zup.rule=Host(`files.example.com`) && ((Method(`POST`) && Path(`/api/upload`)) || PathRegexp(`^/[A-Za-z0-9]+\.[A-Za-z0-9.]+$$`))
+      - traefik.http.routers.zup.priority=100
+      - traefik.http.routers.zup.entrypoints=websecure
+      - traefik.http.routers.zup.tls=true
+      - traefik.http.services.zup.loadbalancer.server.port=8080
+
+networks:
+  traefik:
+    name: traefik_traefik
+    external: true
+
+volumes:
+  uploads:
+    driver: local
+    driver_opts:
+      type: nfs
+      o: addr=nfs.example.com,nfsvers=4,rw
+      device: ":/export/upste/storage/app"
