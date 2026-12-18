@@ -1,0 +1,44 @@
+[Unit]
+Description=zup - uPste-compatible file host
+After=network-online.target mysql.service mariadb.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zup
+Group=upste
+# The environment file holds DB_PASSWORD: mode 0640, owner root, group zup/upste.
+EnvironmentFile=/etc/zup/zup.env
+ExecStart=/usr/local/bin/zup
+Restart=always
+RestartSec=2
+
+# Files and directories zup creates must stay readable/writable by the PHP
+# app (UI deletes) and readable by nginx (x-accel): shared group `upste`.
+UMask=0007
+
+# Sandboxing. The only writable path is the shared storage directory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/srv/upste/storage/app
+
+[Install]
+WantedBy=multi-user.target
