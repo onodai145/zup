@@ -1,5 +1,73 @@
+//! zup: uPste-compatible file host (core stage). See docs/superpowers/specs.
 const std = @import("std");
+const Io = std.Io;
+const config = @import("config.zig");
+const debounce_mod = @import("debounce.zig");
+const mysql = @import("db/mysql.zig");
+const server = @import("server.zig");
+const storage = @import("storage.zig");
+
+const log = std.log.scoped(.zup);
+
+/// Environment variables plus `.env` from the working directory (if any).
+/// Real environment variables win over the file, as in Laravel.
+const Settings = struct {
+    map: std.StringHashMapUnmanaged([]const u8) = .empty,
+    pub fn get(self: Settings, key: []const u8) ?[]const u8 {
+        return self.map.get(key);
+    }
+};
+
+fn isLoopback(host: []const u8) bool {
+    return std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "::1") or std.mem.eql(u8, host, "localhost");
+}
 
 pub fn main(init: std.process.Init) !void {
-    _ = init;
+    const io = init.io;
+    const arena = init.arena.allocator();
+
+    var settings: Settings = .{};
+    var env_it = init.environ_map.iterator();
+    while (env_it.next()) |e| {
+        try settings.map.put(arena, try arena.dupe(u8, e.key_ptr.*), try arena.dupe(u8, e.value_ptr.*));
+    }
+    if (Io.Dir.cwd().readFileAlloc(io, ".env", arena, .limited(64 * 1024))) |text| {
+        try config.parseDotenv(arena, text, &settings.map);
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
+    const cfg = config.load(arena, settings) catch |err| {
+        log.err("invalid configuration: {s}", .{@errorName(err)});
+        return err;
+    };
+    // The app trusts X-Forwarded-* from its peer, so the peer must be the local proxy.
+    if (!isLoopback(cfg.listen_host)) {
+        log.err("LISTEN must be a loopback address (got {s}); put nginx in front", .{cfg.listen_host});
+        return error.ListenNotLoopback;
+    }
+
+    var db = try mysql.Db.init(init.gpa, io, .{
+        .host = cfg.db_host,
+        .port = cfg.db_port,
+        .database = cfg.db_database,
+        .username = cfg.db_username,
+        .password = cfg.db_password,
+    });
+    defer db.deinit();
+
+    const root = try Io.Dir.cwd().openDir(io, cfg.storage_path, .{});
+    defer root.close(io);
+    const swept = try storage.sweepTemp(io, root, 3600);
+    if (swept > 0) log.info("removed {d} stale temp file(s)", .{swept});
+    var debounce = debounce_mod.ViewDebounce.init(init.gpa);
+    defer debounce.deinit();
+
+    var app: server.App(mysql.Db) = .{ .gpa = init.gpa, .io = io, .cfg = &cfg, .db = &db, .root = root, .debounce = &debounce };
+    const addr = try Io.net.IpAddress.parse(cfg.listen_host, cfg.listen_port);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    log.info("listening on {s}:{d}, uploads at {s}", .{ cfg.listen_host, cfg.listen_port, cfg.upload_url });
+    app.serve(&listener);
 }

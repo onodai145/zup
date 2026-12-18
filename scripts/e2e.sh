@@ -1,0 +1,88 @@
+#!/bin/sh
+# End-to-end test of the production binary against the throwaway MySQL.
+#   scripts/test-db.sh start
+#   zig build && scripts/e2e.sh        (needs libmariadb and its auth plugins, see docs/ops.md)
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib.sh"
+BIN="${ZUP_BIN:-$HERE/../zig-out/bin/zup}"
+PORT=18080
+U="http://127.0.0.1:$PORT"
+WORK="$(mktemp -d)"
+ST="$WORK/storage"
+PID=""
+cleanup() { [ -n "$PID" ] && kill "$PID" 2>/dev/null; rm -rf "$WORK"; }
+trap cleanup EXIT
+sql() { "$HERE/test-db.sh" sql "$1" 2>&1 | grep -v 'Using a password'; }
+md5() { printf '%s' "$1" | md5sum | cut -d' ' -f1; }
+H='Host: files.localhost'
+
+mkdir -p "$ST"
+sql "DELETE FROM uploads; DELETE FROM users;
+INSERT INTO users (id,name,email,apikey,password,admin,enabled,banned,confirmed) VALUES
+ (1,'me','me@example.com','E2EKEY','x',1,1,0,1),
+ (2,'bad','b@example.com','BADKEY','x',0,1,1,1),
+ (3,'wait','w@example.com','WAITKEY','x',0,0,0,1);" >/dev/null
+
+# Rows and files as the PHP application would have left them.
+mkdir -p "$ST/uploads/$(md5 1)/$(md5 o)" "$ST/uploads/$(md5 2)/$(md5 b)"
+printf 'legacy file\n' > "$ST/uploads/$(md5 1)/$(md5 o)/old.txt"
+printf 'banned\n' > "$ST/uploads/$(md5 2)/$(md5 b)/ban.txt"
+sql "INSERT INTO uploads (user_id,hash,name,size,original_name,created_at,updated_at,original_hash,views) VALUES
+ (1,'h','old.txt',12,'legacy.txt','2016-01-01 00:00:00','2016-01-01 00:00:00','legacyhash',5);
+INSERT INTO uploads (user_id,hash,name,size,original_name,original_hash) VALUES (2,'h','ban.txt',7,'ban.txt','bh');" >/dev/null
+
+env DB_CONNECTION=mysql DB_HOST=127.0.0.1 DB_PORT=13306 DB_DATABASE=upste DB_USERNAME=zup DB_PASSWORD=zup-test-pw \
+    UPLOAD_URL="http://files.localhost:$PORT" STORAGE_PATH="$ST" LISTEN="127.0.0.1:$PORT" PER_UPLOAD_LIMIT=1 \
+    "$BIN" > "$WORK/server.log" 2>&1 &
+PID=$!
+wait_for_port "$PORT" || { cat "$WORK/server.log"; exit 1; }
+
+check "legacy file from the PHP layout is served" "legacy file" "$(curl -s -m 5 -H "$H" "$U/old.txt")"
+check "legacy original_name becomes the download name" 'content-disposition: inline; filename="legacy.txt"' \
+  "$(curl -s -m 5 -D - -o /dev/null -H "$H" "$U/old.txt" | tr -d '\r' | grep -i '^content-disposition')"
+check "banned owner's file is hidden" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/ban.txt")"
+
+head -c 700000 /dev/urandom > "$WORK/rand.bin"
+R=$(curl -s -m 10 -w ' %{http_code}' -F key=E2EKEY -F "file=@$WORK/rand.bin;filename=rand.bin" "$U/api/upload")
+check "upload" "201" "${R##* }"
+NAME=$(json_name "${R% *}")
+check "binary roundtrip is identical" "same" "$(curl -s -m 10 -H "$H" "$U/$NAME" | cmp -s - "$WORK/rand.bin" && echo same || echo different)"
+tail -c +1001 "$WORK/rand.bin" | head -c 1000 > "$WORK/slice"
+check "range slice is identical" "same" "$(curl -s -m 10 -H "$H" -H 'Range: bytes=1000-1999' "$U/$NAME" | cmp -s - "$WORK/slice" && echo same || echo different)"
+
+check "file is stored under the md5 layout" "yes" "$([ -f "$ST/uploads/$(md5 1)/$(md5 "$(printf '%s' "$NAME" | cut -c1)")/$NAME" ] && echo yes || echo no)"
+check "temp dir is empty" "0" "$(ls "$ST/tmp" 2>/dev/null | wc -l | tr -d ' ')"
+check "hash columns agree" "1" "$(sql "SELECT hash = original_hash FROM uploads WHERE name = '$NAME'" | tail -1)"
+check "size column" "700000" "$(sql "SELECT size FROM uploads WHERE name = '$NAME'" | tail -1)"
+check "created_at is a UTC timestamp" "1" "$(sql "SELECT created_at REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\$' FROM uploads WHERE name = '$NAME'" | tail -1)"
+
+check "banned user cannot upload" '["user_banned"] 401' "$(curl -s -m 5 -w ' %{http_code}' -F key=BADKEY -F "file=@$WORK/rand.bin" "$U/api/upload")"
+check "unapproved user cannot upload" '["account_not_approved"] 401' "$(curl -s -m 5 -w ' %{http_code}' -F key=WAITKEY -F "file=@$WORK/rand.bin" "$U/api/upload")"
+
+before=$(sql "SELECT views FROM uploads WHERE name='old.txt'" | tail -1)
+for i in 1 2 3; do curl -s -m 5 -o /dev/null -H "$H" -H 'X-Forwarded-For: 9.9.9.9' "$U/old.txt"; done
+after=$(sql "SELECT views FROM uploads WHERE name='old.txt'" | tail -1)
+check "three views from one IP count once" "1" "$((after - before))"
+
+printf 'x' > "$WORK/one"
+curl -s -m 5 -o /dev/null -F key=E2EKEY -F "file=@$WORK/one;filename=日本語.txt" "$U/api/upload"
+# E697A5 E69CAC E8AA9E = 日本語 in UTF-8
+check "utf-8 file name is stored as sent" "E697A5E69CACE8AA9E2E747874" "$(sql "SELECT HEX(original_name) FROM uploads WHERE original_name LIKE '%.txt' AND size = 1" | tail -1)"
+printf 'y' > "$WORK/two"
+check "invalid utf-8 file name is a 400" '["The file you'"'"'re trying to upload isn'"'"'t a valid form upload."] 400' \
+  "$(curl -s -m 5 -w ' %{http_code}' -F key=E2EKEY -F "file=@$WORK/two;filename=$(printf 'bad\377.txt')" "$U/api/upload")"
+
+# Outage: the database goes away, zup answers 503 (not 500, not a hang), and recovers by itself.
+printf 'z' > "$WORK/three"
+"$HERE/test-db.sh" down
+check "database outage is a 503" '["Service Unavailable"] 503' "$(curl -s -m 20 -w ' %{http_code}' -F key=E2EKEY -F "file=@$WORK/three" "$U/api/upload")"
+check "download during an outage is a 503" "503" "$(curl -s -m 20 -o /dev/null -w '%{http_code}' -H "$H" "$U/old.txt")"
+"$HERE/test-db.sh" up
+check "upload works again after the database returns" "201" "$(curl -s -m 20 -o /dev/null -w '%{http_code}' -F key=E2EKEY -F "file=@$WORK/three;filename=back.txt" "$U/api/upload")"
+check "no temp files after the outage" "0" "$(ls "$ST/tmp" 2>/dev/null | wc -l | tr -d ' ')"
+
+check "server is still alive" "alive" "$(kill -0 "$PID" 2>/dev/null && echo alive || echo dead)"
+check "no panic in the server log" "0" "$(grep -c -E 'panic' "$WORK/server.log")"
+check "only the outage produced error lines" "0" "$(grep -E '\(err\)' "$WORK/server.log" | grep -v -c -E 'database unavailable')"
+summary

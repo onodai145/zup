@@ -1,0 +1,44 @@
+-- Schema of the uPste tables zup touches, as left by the Laravel migrations
+-- in lwatsondev/uPste (database/migrations, 2015-12-09 .. 2016-07-26).
+-- Only for the throwaway test database; production schema is never changed by zup.
+CREATE TABLE users (
+  id int unsigned NOT NULL AUTO_INCREMENT,
+  name varchar(255) NOT NULL,
+  email varchar(255) NOT NULL,
+  apikey varchar(64) NOT NULL,
+  password varchar(255) NOT NULL,
+  admin tinyint(1) NOT NULL DEFAULT 0,
+  enabled tinyint(1) NOT NULL DEFAULT 0,
+  banned tinyint(1) NOT NULL DEFAULT 0,
+  remember_token varchar(100) DEFAULT NULL,
+  created_at timestamp NULL DEFAULT NULL,
+  updated_at timestamp NULL DEFAULT NULL,
+  confirmed tinyint(1) NOT NULL DEFAULT 0,
+  confirmation_code varchar(32) DEFAULT NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY users_name_unique (name),
+  UNIQUE KEY users_email_unique (email),
+  UNIQUE KEY users_apikey_unique (apikey)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE uploads (
+  id int unsigned NOT NULL AUTO_INCREMENT,
+  user_id int unsigned NOT NULL,
+  hash varchar(40) NOT NULL,
+  name varchar(32) NOT NULL,
+  size bigint unsigned NOT NULL,
+  original_name varchar(255) NOT NULL,
+  created_at timestamp NULL DEFAULT NULL,
+  updated_at timestamp NULL DEFAULT NULL,
+  original_hash varchar(40) NOT NULL,
+  views bigint unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (id),
+  UNIQUE KEY uploads_name_unique (name),
+  KEY uploads_user_id_foreign (user_id),
+  CONSTRAINT uploads_user_id_foreign FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Least-privilege account zup runs as (spec section 6).
+CREATE USER 'zup'@'%' IDENTIFIED BY 'zup-test-pw';
+GRANT SELECT ON upste.users TO 'zup'@'%';
+GRANT SELECT, INSERT, UPDATE, DELETE ON upste.uploads TO 'zup'@'%';
