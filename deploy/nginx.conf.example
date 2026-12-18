@@ -5,6 +5,17 @@
 limit_req_zone $binary_remote_addr zone=zup_api:10m rate=5r/s;
 limit_conn_zone $binary_remote_addr zone=zup_conn:10m;   # zup has no connection cap of its own
 
+# Content-Security-Policy: sandbox for everything the browser could run as a document.
+# PDFs, video and audio are left out (Chrome's PDF viewer does not work in a sandbox);
+# $sent_http_content_type is the type of the final response, also after X-Accel-Redirect.
+# An empty value makes add_header skip the header.
+map $sent_http_content_type $zup_csp {
+    default                "sandbox";
+    ~^application/pdf      "";
+    ~^video/               "";
+    ~^audio/               "";
+}
+
 upstream zup {
     server 127.0.0.1:8080;
     keepalive 16;
@@ -53,6 +64,8 @@ server {
         text/plain rb rs lua ls hy asm S conf vim;
         text/plain moon log tcl tk md coffee;
         text/plain scss ts less d hs zig;
+        # XML dialects that browsers render or script (kept in step with contentTypeFor in src/download.zig).
+        text/plain xhtml xht mml svgz atom rss kml xspf xsl xslt;
     }
 
     gzip on;
@@ -61,7 +74,7 @@ server {
     # nginx keeps only a few headers (Content-Type, Content-Disposition, ...) from an
     # X-Accel-Redirect response, so the security headers must be set here.
     add_header X-Content-Type-Options nosniff always;
-    # Candidate (spec 12-3, verify PDF/video first): add_header Content-Security-Policy "sandbox" always;
+    add_header Content-Security-Policy $zup_csp always;
 
     # SENDFILE_METHOD=x-accel: zup answers with X-Accel-Redirect: /uploads/<md5>/<md5>/<name>
     location /uploads/ {
