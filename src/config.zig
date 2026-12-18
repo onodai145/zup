@@ -3,6 +3,7 @@
 //! need no process environment.
 const std = @import("std");
 const names = @import("names.zig");
+const proxy = @import("proxy.zig");
 
 pub const Sendfile = enum { none, x_accel, x_sendfile };
 
@@ -25,6 +26,10 @@ pub const Config = struct {
     storage_path: []const u8,
     listen_host: []const u8,
     listen_port: u16,
+    /// Peers whose forwarding headers are believed (CIDR list). Default: loopback.
+    trusted_proxies: []const proxy.Cidr = &proxy.loopback_default,
+    /// Header that carries the client address when the peer is trusted.
+    client_ip_header: []const u8 = "X-Forwarded-For",
 };
 
 pub const Error = error{ MissingSetting, InvalidSetting, UnsupportedDb, OutOfMemory };
@@ -72,6 +77,13 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
         return error.InvalidSetting;
     };
 
+    const trusted_proxies = proxy.parseCidrList(arena, lookup.get("TRUSTED_PROXIES") orelse "127.0.0.0/8,::1") catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidAddress => return error.InvalidSetting,
+    };
+    const client_ip_header = lookup.get("CLIENT_IP_HEADER") orelse "X-Forwarded-For";
+    if (!proxy.isHeaderName(client_ip_header)) return error.InvalidSetting;
+
     return .{
         .db_host = try arena.dupe(u8, lookup.get("DB_HOST") orelse "localhost"),
         .db_port = try parseInt(u16, lookup.get("DB_PORT"), 3306),
@@ -89,6 +101,8 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
         .storage_path = try arena.dupe(u8, lookup.get("STORAGE_PATH") orelse return error.MissingSetting),
         .listen_host = try arena.dupe(u8, listen_host),
         .listen_port = listen_port,
+        .trusted_proxies = trusted_proxies,
+        .client_ip_header = try arena.dupe(u8, client_ip_header),
     };
 }
 
@@ -175,6 +189,24 @@ test "defaults and conversions follow .env.example" {
     try std.testing.expectEqual(Sendfile.x_accel, cfg.sendfile);
     try std.testing.expectEqualStrings("127.0.0.1", cfg.listen_host);
     try std.testing.expectEqual(@as(u16, 8080), cfg.listen_port);
+    try std.testing.expectEqual(@as(usize, 2), cfg.trusted_proxies.len);
+    try std.testing.expectEqualStrings("X-Forwarded-For", cfg.client_ip_header);
+}
+
+test "TRUSTED_PROXIES and CLIENT_IP_HEADER" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cfg = try loadWith(arena, "TRUSTED_PROXIES=172.18.0.0/16, 10.0.0.0/8\nCLIENT_IP_HEADER=CF-Connecting-IP\n");
+    try std.testing.expectEqual(@as(usize, 2), cfg.trusted_proxies.len);
+    try std.testing.expect(proxy.isTrusted(cfg.trusted_proxies, try proxy.parseAddr("172.18.3.4")));
+    try std.testing.expect(!proxy.isTrusted(cfg.trusted_proxies, try proxy.parseAddr("127.0.0.1")));
+    try std.testing.expectEqualStrings("CF-Connecting-IP", cfg.client_ip_header);
+    // empty list: nobody is trusted
+    try std.testing.expectEqual(@as(usize, 0), (try loadWith(arena, "TRUSTED_PROXIES=\n")).trusted_proxies.len);
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "TRUSTED_PROXIES=10.0.0.0/8,nope\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "CLIENT_IP_HEADER=\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "CLIENT_IP_HEADER=X Bad\n"));
 }
 
 test "SENDFILE_METHOD=null means none; trailing slashes are normalised" {

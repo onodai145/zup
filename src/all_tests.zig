@@ -9,6 +9,7 @@ comptime {
     _ = @import("listen.zig");
     _ = @import("multipart.zig");
     _ = @import("names.zig");
+    _ = @import("proxy.zig");
     _ = @import("server.zig");
     _ = @import("slug.zig");
     _ = @import("storage.zig");

@@ -12,7 +12,8 @@ U="http://127.0.0.1:$PORT"
 WORK="$(mktemp -d)"
 ST="$WORK/storage"
 PID=""
-cleanup() { [ -n "$PID" ] && kill "$PID" 2>/dev/null; rm -rf "$WORK"; }
+EXTRA_PID=""
+cleanup() { [ -n "$PID" ] && kill "$PID" 2>/dev/null; [ -n "$EXTRA_PID" ] && kill "$EXTRA_PID" 2>/dev/null; rm -rf "$WORK"; }
 trap cleanup EXIT
 sql() { "$HERE/test-db.sh" sql "$1" 2>&1 | grep -v 'Using a password'; }
 md5() { printf '%s' "$1" | md5sum | cut -d' ' -f1; }
@@ -88,6 +89,48 @@ check "re-upload after the file vanished is a 201" "201" "${R##* }"
 NAME2=$(json_name "${R% *}")
 check "orphan row is not reused" "different" "$([ "$NAME2" != "$NAME" ] && echo different || echo same)"
 check "the new url serves the content" "same" "$(curl -s -m 10 -H "$H" "$U/$NAME2" | cmp -s - "$WORK/rand.bin" && echo same || echo different)"
+
+# Client address (spec docker-design 4.2): who counts as a distinct viewer depends on TRUSTED_PROXIES.
+start_extra() { # port, then VAR=value pairs for the extra instance
+  p="$1"; shift
+  env DB_CONNECTION=mysql DB_HOST=127.0.0.1 DB_PORT=13306 DB_DATABASE=upste DB_USERNAME=zup DB_PASSWORD=zup-test-pw \
+      UPLOAD_URL="http://files.localhost:$p" STORAGE_PATH="$ST" LISTEN="127.0.0.1:$p" PER_UPLOAD_LIMIT=1 "$@" \
+      "$BIN" > "$WORK/server-$p.log" 2>&1 &
+  EXTRA_PID=$!
+  wait_for_port "$p" || { cat "$WORK/server-$p.log"; exit 1; }
+}
+stop_extra() { kill "$EXTRA_PID" 2>/dev/null; wait "$EXTRA_PID" 2>/dev/null; EXTRA_PID=""; }
+views() { sql "SELECT views FROM uploads WHERE name='old.txt'" | tail -1; }
+# view_delta port header-name value1 value2 value3: three requests, each with another header value
+view_delta() {
+  b=$(views)
+  for v in "$3" "$4" "$5"; do curl -s -m 5 -o /dev/null -H "$H" -H "$2: $v" "http://127.0.0.1:$1/old.txt"; done
+  a=$(views)
+  echo $((a - b))
+}
+check "default (loopback trusted): three clients behind the proxy count three times" "3" "$(view_delta "$PORT" X-Forwarded-For 9.8.0.1 9.8.0.2 9.8.0.3)"
+# Two X-Forwarded-For lines are one list: the client is the right-most untrusted element (loopback is trusted here).
+b=$(views)
+for v in 9.8.4.1 9.8.4.2 9.8.4.3; do curl -s -m 5 -o /dev/null -H "$H" -H "X-Forwarded-For: $v" -H "X-Forwarded-For: 127.0.0.1" "$U/old.txt"; done
+check "default: a header split over two lines is read as one list" "3" "$(($(views) - b))"
+# X-Forwarded-Proto only counts from a trusted peer (it decides the scheme of delete_url).
+echo hello > "$WORK/proto.txt"
+check "trusted peer: X-Forwarded-Proto https is used" "https" "$(curl -s -m 5 -H 'X-Forwarded-Proto: https' -F key=E2EKEY -F "file=@$WORK/proto.txt" "$U/api/upload" | sed 's/.*"delete_url":"\([a-z]*\):.*/\1/')"
+start_extra 18081 TRUSTED_PROXIES=10.255.255.255/32
+check "peer not trusted: forged X-Forwarded-For does not create extra viewers" "1" "$(view_delta 18081 X-Forwarded-For 9.8.1.1 9.8.1.2 9.8.1.3)"
+check "peer not trusted: X-Forwarded-Proto is ignored" "http" "$(curl -s -m 5 -H 'X-Forwarded-Proto: https' -F key=E2EKEY -F "file=@$WORK/proto.txt" "http://127.0.0.1:18081/api/upload" | sed 's/.*"delete_url":"\([a-z]*\):.*/\1/')"
+stop_extra
+start_extra 18082 TRUSTED_PROXIES=127.0.0.0/8 CLIENT_IP_HEADER=CF-Connecting-IP
+check "CLIENT_IP_HEADER: three CF-Connecting-IP values count three times" "3" "$(view_delta 18082 CF-Connecting-IP 9.8.2.1 9.8.2.2 9.8.2.3)"
+check "CLIENT_IP_HEADER: X-Forwarded-For is ignored then" "1" "$(view_delta 18082 X-Forwarded-For 9.8.3.1 9.8.3.2 9.8.3.3)"
+stop_extra
+start_extra 18083 LISTEN=0.0.0.0:18083
+check "non-loopback LISTEN starts" "yes" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "http://127.0.0.1:18083/old.txt" | grep -q 200 && echo yes || echo no)"
+check "non-loopback LISTEN is warned about" "1" "$(grep -c 'non-loopback' "$WORK/server-18083.log")"
+stop_extra
+# LISTEN is checked before the database is touched; the message proves it was LISTEN that stopped the start
+# (without DB settings a start would fail anyway).
+check "a name instead of an IP in LISTEN is refused for that reason" "1" "$(env DB_CONNECTION=mysql DB_DATABASE=upste DB_USERNAME=zup STORAGE_PATH="$ST" LISTEN=example.com:18084 "$BIN" 2>&1 | grep -c 'LISTEN must be an IP address')"
 
 # Outage: the database goes away, zup answers 503 (not 500, not a hang), and recovers by itself.
 printf 'z' > "$WORK/three"

@@ -39,12 +39,14 @@ pub fn main(init: std.process.Init) !void {
         log.err("invalid configuration: {s}", .{@errorName(err)});
         return err;
     };
-    // The app trusts X-Forwarded-* from its peer, so the peer must be the local proxy.
     // Checked first: nothing is opened or swept for a configuration that cannot run.
-    const addr = listen.loopbackAddress(cfg.listen_host, cfg.listen_port) catch {
-        log.err("LISTEN must be a loopback address (got {s}); put nginx in front", .{cfg.listen_host});
-        return error.ListenNotLoopback;
+    const addr = listen.parse(cfg.listen_host, cfg.listen_port) catch {
+        log.err("LISTEN must be an IP address or localhost (got {s})", .{cfg.listen_host});
+        return error.InvalidListenAddress;
     };
+    if (!listen.isLoopback(addr)) {
+        log.warn("listening on a non-loopback address ({s}): put a reverse proxy in front and do not expose zup to the internet directly", .{cfg.listen_host});
+    }
 
     var db = try mysql.Db.init(init.gpa, io, .{
         .host = cfg.db_host,

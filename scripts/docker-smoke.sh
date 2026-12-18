@@ -1,0 +1,71 @@
+#!/bin/sh
+# The container image against the throwaway MySQL, run the way deploy/docker/compose.example.yml runs it
+# (non-root, read-only root, no capabilities, init, a user-defined network).
+#   scripts/test-db.sh start && scripts/docker-smoke.sh
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib.sh"
+IMAGE="${ZUP_IMAGE:-zup:smoke}"
+NET=zup-smoke-net
+APP=zup-smoke-app
+DB=zup-test-mysql
+PORT=18090
+U="http://127.0.0.1:$PORT"
+H='Host: files.localhost'
+WORK="$(mktemp -d)"
+ST="$WORK/storage"
+cleanup() {
+  docker rm -f "$APP" >/dev/null 2>&1
+  docker network disconnect "$NET" "$DB" >/dev/null 2>&1
+  docker network rm "$NET" >/dev/null 2>&1
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+sql() { "$HERE/test-db.sh" sql "$1" 2>&1 | grep -v 'Using a password'; }
+mkdir -p "$ST"
+
+[ -z "${ZUP_IMAGE:-}" ] && docker build -q -t "$IMAGE" "$HERE/.." >/dev/null
+docker network create "$NET" >/dev/null && docker network connect "$NET" "$DB"
+sql "DELETE FROM uploads; DELETE FROM users;
+INSERT INTO users (id,name,email,apikey,password,admin,enabled,banned,confirmed) VALUES (1,'me','me@example.com','DKEY','x',1,1,0,1);" >/dev/null
+
+# run_app [extra docker run args...] [-- VAR=value ...]
+run_app() {
+  docker rm -f "$APP" >/dev/null 2>&1
+  docker run -d --name "$APP" --network "$NET" -p "127.0.0.1:$PORT:8080" \
+    --init --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+    --user "$(id -u):$(id -g)" -v "$ST:/data" \
+    -e DB_CONNECTION=mysql -e DB_HOST="$DB" -e DB_PORT=3306 -e DB_DATABASE=upste -e DB_USERNAME=zup -e DB_PASSWORD=zup-test-pw \
+    -e UPLOAD_URL="http://files.localhost:$PORT" -e STORAGE_PATH=/data -e LISTEN=0.0.0.0:8080 -e SENDFILE_METHOD=null \
+    "$@" "$IMAGE" >/dev/null
+  wait_for_port "$PORT" || { docker logs "$APP"; return 1; }
+}
+views() { sql "SELECT views FROM uploads WHERE name='$NAME'" | tail -1; }
+view_delta() { # three requests, each with a different X-Forwarded-For
+  b=$(views)
+  for ip in 9.9.0.1 9.9.0.2 9.9.0.3; do curl -s -m 5 -o /dev/null -H "$H" -H "X-Forwarded-For: $ip" "$U/$NAME"; done
+  echo $(($(views) - b))
+}
+
+run_app || exit 1
+check "the container runs as the requested non-root user" "$(id -u)" "$(docker exec "$APP" id -u)"
+check "non-loopback LISTEN is warned about" "1" "$(docker logs "$APP" 2>&1 | grep -c 'non-loopback')"
+head -c 300000 /dev/urandom > "$WORK/rand.bin"
+R=$(curl -s -m 10 -w ' %{http_code}' -F key=DKEY -F "file=@$WORK/rand.bin;filename=rand.bin" "$U/api/upload")
+check "upload through the published port" "201" "${R##* }"
+NAME=$(json_name "${R% *}")
+check "the file is served from the mounted storage" "same" "$(curl -s -m 10 -H "$H" "$U/$NAME" | cmp -s - "$WORK/rand.bin" && echo same || echo different)"
+check "no temp files left" "0" "$(ls "$ST/tmp" 2>/dev/null | wc -l | tr -d ' ')"
+# The download above already counted the gateway address as a viewer (60 minute debounce), so forged
+# X-Forwarded-For values from this untrusted peer must add nothing.
+check "default TRUSTED_PROXIES: forged X-Forwarded-For from the gateway adds no viewers" "0" "$(view_delta)"
+
+run_app -e TRUSTED_PROXIES=172.16.0.0/12,192.168.0.0/16,10.0.0.0/8 || exit 1
+check "gateway in TRUSTED_PROXIES: X-Forwarded-For is honoured" "3" "$(view_delta)"
+
+t0=$(date +%s)
+docker stop "$APP" >/dev/null
+t1=$(date +%s)
+check "docker stop with init finishes within 5 seconds (SIGTERM is delivered)" "fast" "$([ $((t1 - t0)) -le 5 ] && echo fast || echo slow)"
+check "exit status after docker stop is not an error from a crash" "no-panic" "$(docker logs "$APP" 2>&1 | grep -q panic && echo panic || echo no-panic)"
+summary

@@ -51,6 +51,8 @@ jobs:
         run: mise exec -- zig build --release=safe
       - name: End-to-end test against MySQL
         run: scripts/e2e.sh
+      - name: Container image smoke test
+        run: scripts/docker-smoke.sh
       - name: Remove the test MySQL
         if: always()
         run: scripts/test-db.sh stop

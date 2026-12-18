@@ -30,9 +30,11 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
 `deploy/zup.env.example` を `/etc/zup/zup.env`(0640、root:zup)として置く。変数名は uPste の `.env` と同じ。
 `DB_CONNECTION` は `mysql` のみ。
 
-- `LISTEN` は **ループバックの IP リテラル**(`127.0.0.0/8`、`::1`、または `localhost`)の `host:port` のみ受け付ける(`X-Forwarded-*` を信頼するため)。
-  IPv6 は `[::1]:8080` と書く。ホスト名(`localhost` 以外)や `0.0.0.0` は起動時に拒否される。
+- `LISTEN` は IP リテラル(`127.0.0.1`、`[::1]`、`0.0.0.0`、`[::]` など)か `localhost` の `host:port`。IPv6 は `[::1]:8080` と書く。
+  ホスト名(`localhost` 以外)は起動時に拒否される。ループバック以外では、起動時に警告が出る(リバースプロキシの背後に置き、直接公開しない)。
   **nginx の `upstream zup` のポートは `LISTEN` のポートと同じにする**(`deploy/nginx.conf.example` は 8080)。
+- `TRUSTED_PROXIES`(CIDR のカンマ区切り。既定 `127.0.0.0/8,::1`)は、`X-Forwarded-Proto` と `CLIENT_IP_HEADER` を信じる接続元。ここにない接続元のヘッダは無視する。
+  `CLIENT_IP_HEADER` の既定は `X-Forwarded-For`(右から見て、信頼リストにない最初の要素を使う)。Docker と Cloudflare の構成は `docs/docker.md`。
 - zup は**作業ディレクトリの `.env`** も読む(実環境の変数が優先)。`deploy/zup.service` は `WorkingDirectory=/` を指定するので、
   systemd で動かすときに効くのは `EnvironmentFile`(`/etc/zup/zup.env`)だけ。手元で動かすときは、起動するディレクトリに `.env` を置ける。
 - 次の 2 組は手で揃える(自動では検査されない)。
@@ -43,6 +45,8 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
 - unit は `LimitNOFILE=65536` を指定している。同時接続が多いと fd が尽きて `accept` が失敗する(zup は 100 ms 待って再試行する)ので、この値を下げない。
 
 ## DB ユーザー
+
+zup を別のホスト(Docker のコンテナを含む)から接続させるときは、下の `'zup'@'127.0.0.1'` を、MariaDB から見た接続元のアドレスに読み替える(`docs/docker.md`)。
 
 zup は専用ユーザーで動かす(スキーマは変更しない)。
 
