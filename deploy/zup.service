@@ -2,6 +2,8 @@
 Description=zup - uPste-compatible file host
 After=network-online.target mysql.service mariadb.service
 Wants=network-online.target
+# zup exits at startup if the DB is unreachable; keep retrying instead of hitting the default start limit.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -11,7 +13,7 @@ Group=upste
 EnvironmentFile=/etc/zup/zup.env
 ExecStart=/usr/local/bin/zup
 Restart=always
-RestartSec=2
+RestartSec=5
 
 # Files and directories zup creates must stay readable/writable by the PHP
 # app (UI deletes) and readable by nginx (x-accel): shared group `upste`.
