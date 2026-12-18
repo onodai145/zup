@@ -61,6 +61,8 @@ DB 層、HTTP 層、本番バイナリの end-to-end のテストは、`docs/ops
 
 ## ライセンス
 
+Copyright (C) 2026 onodai145
+
 [GNU Affero General Public License v3.0 のみ](LICENSE)(`AGPL-3.0-only`)。
 
 zup は、uPste(同じく AGPL-3.0)の挙動と DB スキーマに依拠して書き直したものです。クリーンルーム設計ではありません。AGPL は、zup を改変してネットワーク越しに提供する場合にも、改変したソースを利用者へ公開することを求めます(第 13 条)。
