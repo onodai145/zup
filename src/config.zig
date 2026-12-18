@@ -79,9 +79,9 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
         .db_password = try arena.dupe(u8, lookup.get("DB_PASSWORD") orelse ""),
         .upload_url = upload_url,
         .upload_host = try arena.dupe(u8, upload_host),
-        .slug_length = try parseInt(usize, lookup.get("UPLOAD_SLUG_LENGTH"), 3),
-        .per_upload_limit = (try parseInt(u64, lookup.get("PER_UPLOAD_LIMIT"), 20)) * 1_000_000,
-        .user_storage_quota = (try parseInt(u64, lookup.get("USER_STORAGE_QUOTA"), 0)) * 1_000_000,
+        .slug_length = try parseSlugLength(lookup.get("UPLOAD_SLUG_LENGTH")),
+        .per_upload_limit = try parseMegabytes(lookup.get("PER_UPLOAD_LIMIT"), 20),
+        .user_storage_quota = try parseMegabytes(lookup.get("USER_STORAGE_QUOTA"), 0),
         .require_user_approval = try parseFlag(lookup.get("REQUIRE_USER_APPROVAL"), true),
         .require_email_verification = try parseFlag(lookup.get("REQUIRE_EMAIL_VERIFICATION"), false),
         .sendfile = sendfile,
@@ -94,6 +94,22 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
 fn parseInt(comptime T: type, v: ?[]const u8, default: T) Error!T {
     const s = v orelse return default;
     return std.fmt.parseInt(T, s, 10) catch error.InvalidSetting;
+}
+
+/// `uploads.name` is varchar(32) and holds `<slug>.<ext>`: the slug needs room
+/// for the dot and at least a one character extension.
+pub const max_slug_length = 31;
+
+fn parseSlugLength(v: ?[]const u8) Error!usize {
+    const n = try parseInt(usize, v, 3);
+    if (n < 1 or n > max_slug_length) return error.InvalidSetting;
+    return n;
+}
+
+/// Megabytes (10^6 bytes, as in uPste) to bytes; overflow is a configuration error.
+fn parseMegabytes(v: ?[]const u8, default: u64) Error!u64 {
+    const mb = try parseInt(u64, v, default);
+    return std.math.mul(u64, mb, 1_000_000) catch error.InvalidSetting;
 }
 
 fn parseFlag(v: ?[]const u8, default: bool) Error!bool {
@@ -194,6 +210,37 @@ test "invalid and unsupported settings are rejected" {
     var m4: std.StringHashMapUnmanaged([]const u8) = .empty;
     try parseDotenv(arena, "DB_CONNECTION=mysql\nDB_DATABASE=d\n", &m4);
     try std.testing.expectError(error.MissingSetting, load(arena, MapLookup{ .map = &m4 }));
+}
+
+fn loadWith(arena: std.mem.Allocator, extra: []const u8) Error!Config {
+    var map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    try parseDotenv(arena, "DB_CONNECTION=mysql\nDB_DATABASE=d\nDB_USERNAME=u\nSTORAGE_PATH=/s\n", &map);
+    try parseDotenv(arena, extra, &map);
+    return load(arena, MapLookup{ .map = &map });
+}
+
+test "UPLOAD_SLUG_LENGTH must be 1..31" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "UPLOAD_SLUG_LENGTH=0\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "UPLOAD_SLUG_LENGTH=32\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "UPLOAD_SLUG_LENGTH=18446744073709551615\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "UPLOAD_SLUG_LENGTH=-1\n"));
+    try std.testing.expectEqual(@as(usize, 1), (try loadWith(arena, "UPLOAD_SLUG_LENGTH=1\n")).slug_length);
+    try std.testing.expectEqual(@as(usize, 31), (try loadWith(arena, "UPLOAD_SLUG_LENGTH=31\n")).slug_length);
+}
+
+test "PER_UPLOAD_LIMIT and USER_STORAGE_QUOTA overflow is a configuration error" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "PER_UPLOAD_LIMIT=18446744073709551615\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "USER_STORAGE_QUOTA=18446744073710\n")); // *10^6 > 2^64
+    // the largest value that still fits
+    const cfg = try loadWith(arena, "PER_UPLOAD_LIMIT=18446744073709\nUSER_STORAGE_QUOTA=2\n");
+    try std.testing.expectEqual(@as(u64, 18_446_744_073_709_000_000), cfg.per_upload_limit);
+    try std.testing.expectEqual(@as(u64, 2_000_000), cfg.user_storage_quota);
 }
 
 test "existing keys win over .env contents" {

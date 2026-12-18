@@ -116,7 +116,7 @@ pub fn handle(
     const original_name = try names.replaceNonBmp(arena, stored.original_name);
     if (cfg.user_storage_quota > 0 and !user.isPrivileged()) {
         const used = try db.sumUserUploadSize(user.id);
-        if (used + stored.size >= cfg.user_storage_quota) {
+        if (used +| stored.size >= cfg.user_storage_quota) {
             return errReply(arena, 403, try limitMessage(arena, "You have reached the per-user storage quota of ", cfg.user_storage_quota, "."));
         }
     }

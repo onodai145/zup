@@ -124,7 +124,7 @@ pub fn App(comptime Db: type) type {
             }
             const boundary_copy = try arena.dupe(u8, boundary.?);
 
-            const max_body = self.cfg.per_upload_limit + body_overhead;
+            const max_body = self.cfg.per_upload_limit +| body_overhead;
             if (req.head.content_length) |len| if (len > max_body) {
                 try req.respond(try json.errorArray(arena, try upload.limitMessage(arena, "This file exceeds the max upload size of ", self.cfg.per_upload_limit, ".")), .{ .status = .payload_too_large, .extra_headers = &json_header, .keep_alive = false });
                 return false;

@@ -25,7 +25,8 @@ pub const NameError = error{NameTooLong};
 
 /// Builds `<slug>.<ext>` into `buf`. `ext` must come from names.sanitizeExt.
 pub fn makeName(buf: *[names.max_name_len]u8, rng: anytype, slug_len: usize, ext: []const u8) NameError![]u8 {
-    if (slug_len == 0 or slug_len + 1 + ext.len > names.max_name_len) return error.NameTooLong;
+    // Written so that no value of slug_len can overflow.
+    if (slug_len == 0 or ext.len + 1 >= names.max_name_len or slug_len > names.max_name_len - 1 - ext.len) return error.NameTooLong;
     fill(rng, buf[0..slug_len]);
     buf[slug_len] = '.';
     @memcpy(buf[slug_len + 1 ..][0..ext.len], ext);
@@ -65,6 +66,11 @@ test "makeName refuses names longer than the column" {
     try std.testing.expectError(error.NameTooLong, makeName(&buf, &rng, 30, "png"));
     try std.testing.expectError(error.NameTooLong, makeName(&buf, &rng, 0, "png"));
     _ = try makeName(&buf, &rng, 28, "png"); // 28 + 1 + 3 = 32
+    try std.testing.expectError(error.NameTooLong, makeName(&buf, &rng, std.math.maxInt(usize), "png"));
+    try std.testing.expectError(error.NameTooLong, makeName(&buf, &rng, std.math.maxInt(usize) - 1, ""));
+    // every slug length that passes config validation is safe, with the longest extension too
+    for (1..32) |n| _ = makeName(&buf, &rng, n, "abcdefghij") catch continue;
+    _ = try makeName(&buf, &rng, 31, "");
 }
 
 test "fill works with a real std.Io" {
