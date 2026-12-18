@@ -10,6 +10,8 @@ pub const FakeDb = struct {
     views: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     /// When set, insertUpload fails with this error once (e.g. error.Boom).
     fail_insert_once: ?anyerror = null,
+    /// Emulates a case-insensitive PAD SPACE collation for findDownloadTarget.
+    loose_name_match: bool = false,
 
     pub const Entry = struct { api_key: []const u8, user: model.User, banned_owner: bool = false };
     pub const Row = struct {
@@ -124,7 +126,7 @@ pub const FakeDb = struct {
     }
 
     pub fn findDownloadTarget(self: *FakeDb, arena: std.mem.Allocator, name: []const u8) !?model.DownloadTarget {
-        for (self.uploads.items) |r| if (std.mem.eql(u8, r.name, name)) {
+        for (self.uploads.items) |r| if (self.nameMatches(r.name, name)) {
             var banned = false;
             for (self.users.items) |e| if (e.user.id == r.user_id) {
                 banned = e.user.banned;
@@ -138,6 +140,11 @@ pub const FakeDb = struct {
             };
         };
         return null;
+    }
+
+    fn nameMatches(self: *const FakeDb, stored: []const u8, wanted: []const u8) bool {
+        if (!self.loose_name_match) return std.mem.eql(u8, stored, wanted);
+        return std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, stored, " "), std.mem.trimEnd(u8, wanted, " "));
     }
 
     pub fn incrementViews(self: *FakeDb, upload_id: u64) !void {

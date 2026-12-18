@@ -46,6 +46,37 @@ check "size == limit - 1 is accepted" "201" "$(curl -s -m 10 -o /dev/null -w '%{
 check "body far over the limit" "413" "$(curl -s -m 10 -o /dev/null -w '%{http_code}' -F key=devkey -F "file=@$WORK/big.bin" "$U/api/upload")"
 check_contains "413 message names the limit" "max upload size of 1 MB" "$(curl -s -m 10 -F key=devkey -F "file=@$WORK/big.bin" "$U/api/upload")"
 
+# Keep-alive desync regression: bytes after the closing multipart boundary (inside
+# Content-Length) must never be parsed as a second request. Each case sends one upload
+# followed by `epilogue` filler bytes and a smuggled GET; the server must answer exactly
+# ONE response and close. (needs bash for /dev/tcp)
+desync_case() { # label epilogue_bytes
+  {
+    printf -- '--XB\r\nContent-Disposition: form-data; name="key"\r\n\r\ndevkey\r\n'
+    printf -- '--XB\r\nContent-Disposition: form-data; name="file"; filename="ka.txt"\r\n\r\nka-data\r\n--XB--\r\n'
+    [ "$2" -gt 0 ] && head -c "$2" /dev/zero | tr '\0' 'A' && printf '\r\n'
+    printf 'GET /nonexistent HTTP/1.1\r\nHost: files.localhost\r\n\r\n'
+  } > "$WORK/desync.body"
+  {
+    printf 'POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nContent-Type: multipart/form-data; boundary=XB\r\nContent-Length: %s\r\n\r\n' "$PORT" "$(wc -c < "$WORK/desync.body" | tr -d ' ')"
+    cat "$WORK/desync.body"
+  } > "$WORK/desync.req"
+  timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/$1; cat "$2" >&3; timeout 4 cat <&3' _ "$PORT" "$WORK/desync.req" > "$WORK/desync.resp" 2>/dev/null
+  RC=$?
+  # 124 = the client had to give up waiting; any other status means the server ended the
+  # connection (an RST because of the unread epilogue is fine, the response still arrived).
+  check "desync ($1): connection closed by the server (no hang)" "closed" "$([ "$RC" -ne 124 ] && echo closed || echo hung)"
+  check "desync ($1): exactly one response" "1" "$(grep -c -a '^HTTP/1.1 ' "$WORK/desync.resp")"
+  check_contains "desync ($1): upload response says 201" "HTTP/1.1 201" "$(head -c 200 "$WORK/desync.resp")"
+  check_contains "desync ($1): 201 carries connection: close" "connection: close" "$(head -c 400 "$WORK/desync.resp" | tr -d '\r' | tr 'A-Z' 'a-z')"
+}
+if command -v bash >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+  desync_case "smuggled request right after the closing boundary" 0
+  desync_case "40000 byte epilogue then smuggled request" 40000
+else
+  echo "skip - desync regression test needs bash and timeout"
+fi
+
 check "download body" "hello zup" "$(curl -s -m 5 -H "$H" "$U/$NAME")"
 HEADERS=$(curl -s -m 5 -D - -o /dev/null -H "$H" "$U/$NAME" | tr -d '\r')
 check_contains "content-disposition keeps the latest original name" 'content-disposition: inline; filename="c.txt"' "$HEADERS"

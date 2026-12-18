@@ -19,6 +19,8 @@ const log = std.log.scoped(.zup);
 pub const body_overhead: u64 = 64 * 1024;
 const read_buffer_len = 16 * 1024;
 const write_buffer_len = 8 * 1024;
+/// Pause after an accept error other than cancellation.
+const accept_backoff: Io.Duration = .fromMilliseconds(100);
 
 pub fn App(comptime Db: type) type {
     return struct {
@@ -39,7 +41,13 @@ pub fn App(comptime Db: type) type {
             while (true) {
                 const stream = listener.accept(self.io) catch |err| switch (err) {
                     error.Canceled, error.SocketNotListening => return,
-                    else => continue,
+                    else => {
+                        // EMFILE/ENFILE/ENOMEM persist until something is released:
+                        // back off instead of spinning at 100% CPU.
+                        log.warn("accept failed: {s}", .{@errorName(err)});
+                        self.io.sleep(accept_backoff, .awake) catch return;
+                        continue;
+                    },
                 };
                 group.concurrent(self.io, connection, .{ self, stream }) catch stream.close(self.io);
             }
@@ -54,13 +62,15 @@ pub fn App(comptime Db: type) type {
             var server = http.Server.init(&sr.interface, &sw.interface);
             while (true) {
                 var req = server.receiveHead() catch return;
+                // Read before the body reader is created (it invalidates req.head).
+                const client_keep_alive = req.head.keep_alive;
                 var arena_state = std.heap.ArenaAllocator.init(self.gpa);
                 defer arena_state.deinit();
                 const keep = self.handle(arena_state.allocator(), &req) catch |err| {
                     log.err("request failed: {s}", .{@errorName(err)});
                     return;
                 };
-                if (!keep) return;
+                if (!keep or !client_keep_alive) return;
             }
         }
 
@@ -108,7 +118,8 @@ pub fn App(comptime Db: type) type {
             const json_header = [_]http.Header{.{ .name = "content-type", .value = "application/json" }};
             const boundary = if (req.head.content_type) |ct| multipart.boundaryFromContentType(ct) else null;
             if (boundary == null) {
-                try req.respond(try json.errorArray(arena, "You didn't supply a file to upload."), .{ .status = .bad_request, .extra_headers = &json_header });
+                // keep_alive = false: respond() would otherwise drain an unbounded body.
+                try req.respond(try json.errorArray(arena, "You didn't supply a file to upload."), .{ .status = .bad_request, .extra_headers = &json_header, .keep_alive = false });
                 return false;
             }
             const boundary_copy = try arena.dupe(u8, boundary.?);
@@ -150,14 +161,17 @@ pub fn App(comptime Db: type) type {
                 log.err("upload failed: {s}", .{@errorName(err)});
                 break :blk upload.Reply{ .status = 500, .body = try json.errorArray(arena, "Internal Server Error") };
             };
-            // After an error the body may be half-read: do not reuse the connection.
-            const reusable = reply.status < 400;
+            // Never reuse the connection after an upload, success included: the
+            // multipart parser stops at the closing boundary and any epilogue or
+            // trailing bytes are still unread. std's discardBody does not drain
+            // them, so the next receiveHead would parse them as a new request
+            // (request smuggling behind a keep-alive proxy).
             try req.respond(reply.body, .{
                 .status = @fromBackingInt(@intCast(reply.status)),
                 .extra_headers = &json_header,
-                .keep_alive = reusable,
+                .keep_alive = false,
             });
-            return reusable;
+            return false;
         }
 
         fn handleDownload(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, headers: Headers, name: []const u8) !bool {

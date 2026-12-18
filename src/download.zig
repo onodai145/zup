@@ -26,6 +26,9 @@ pub const Plan = union(enum) {
 pub fn resolve(arena: std.mem.Allocator, io: Io, db: anytype, root: Io.Dir, name: []const u8) !Plan {
     if (!names.isValidName(name)) return .not_found;
     const target = (try db.findDownloadTarget(arena, name)) orelse return .not_found;
+    // The DB collation may match loosely (PAD SPACE, case/accent folding). Only
+    // the exact requested name may reach the path and the response headers.
+    if (!std.mem.eql(u8, target.name, name) or !names.isValidName(target.name)) return .not_found;
     var buf: [160]u8 = undefined;
     const rel = try storage_path.relativePath(&buf, target.user_id, target.name);
     if (!storage.exists(io, root, rel)) return .not_found;
@@ -185,6 +188,24 @@ test "resolve refuses legacy names outside the allowlist" {
     try put(tmp.dir, 7, "abc.tar-gz", "x");
     try testing.expect((try resolve(arena_state.allocator(), testing.io, &db, tmp.dir, "abc.tar-gz")) == .not_found);
     try testing.expect((try resolve(arena_state.allocator(), testing.io, &db, tmp.dir, "abc.é")) == .not_found);
+}
+
+test "resolve ignores rows the collation matched loosely" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = FakeDb.init(testing.allocator);
+    defer db.deinit();
+    db.loose_name_match = true;
+    try db.addUser("k", .{ .id = 7, .admin = false, .enabled = true, .banned = false, .confirmed = true });
+    try db.seedUpload(7, "aB3.png", 3, "cat.png", "h1");
+    try put(tmp.dir, 7, "aB3.png", "png");
+    try testing.expect((try resolve(arena, testing.io, &db, tmp.dir, "aB3.png")) == .found);
+    // case-insensitive match from the DB must not be served under another spelling
+    try testing.expect((try resolve(arena, testing.io, &db, tmp.dir, "ab3.png")) == .not_found);
+    try testing.expect((try resolve(arena, testing.io, &db, tmp.dir, "AB3.PNG")) == .not_found);
 }
 
 test "prepare builds the three sendfile variants" {
