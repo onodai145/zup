@@ -128,7 +128,9 @@ start_extra 18083 LISTEN=0.0.0.0:18083
 check "non-loopback LISTEN starts" "yes" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "http://127.0.0.1:18083/old.txt" | grep -q 200 && echo yes || echo no)"
 check "non-loopback LISTEN is warned about" "1" "$(grep -c 'non-loopback' "$WORK/server-18083.log")"
 stop_extra
-check "a name instead of an IP in LISTEN is refused" "refused" "$(env DB_CONNECTION=mysql DB_DATABASE=upste DB_USERNAME=zup STORAGE_PATH="$ST" LISTEN=example.com:18084 "$BIN" >/dev/null 2>&1 && echo started || echo refused)"
+# LISTEN is checked before the database is touched; the message proves it was LISTEN that stopped the start
+# (without DB settings a start would fail anyway).
+check "a name instead of an IP in LISTEN is refused for that reason" "1" "$(env DB_CONNECTION=mysql DB_DATABASE=upste DB_USERNAME=zup STORAGE_PATH="$ST" LISTEN=example.com:18084 "$BIN" 2>&1 | grep -c 'LISTEN must be an IP address')"
 
 # Outage: the database goes away, zup answers 503 (not 500, not a hang), and recovers by itself.
 printf 'z' > "$WORK/three"
