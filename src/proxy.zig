@@ -257,6 +257,21 @@ test "X-Forwarded-For from a trusted peer: right-most untrusted element" {
     try testing.expectEqualStrings("2001:db8:0:0:0:0:0:1", try clientAddress(a, trusted, peer, "X-Forwarded-For", "[2001:db8::1]:80"));
 }
 
+test "an over-long element makes the whole header fall back to the peer" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const trusted = try parseCidrList(a, "10.0.0.0/8");
+    const peer = ip4(10, 0, 0, 2, 1000);
+    const long = try a.alloc(u8, 65);
+    @memset(long, '1');
+    try testing.expectEqualStrings("10.0.0.2", try clientAddress(a, trusted, peer, "X-Forwarded-For", long));
+    // the right-most element is the long one: the valid element to its left must not be used instead
+    const list = try std.fmt.allocPrint(a, "203.0.113.1, {s}", .{long});
+    try testing.expectEqualStrings("10.0.0.2", try clientAddress(a, trusted, peer, "X-Forwarded-For", list));
+    try testing.expectEqualStrings("10.0.0.2", try clientAddress(a, trusted, peer, "CF-Connecting-IP", long));
+}
+
 test "a single-value header from a trusted peer" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
