@@ -22,6 +22,7 @@ docker compose -f deploy/docker/compose.example.yml up -d --build
 - イメージは複数段。ビルド段が Zig を公式サイトから取得し、**SHA-256 を検証してから**使う(`Dockerfile` の `ZIG_SHA256_*`。
   値は https://ziglang.org/download/index.json のもの。Zig の版を上げるときは `ZIG_VERSION` と一緒に更新する)。
   linux/amd64 でビルドと動作を確認済み。linux/arm64 はチェックサムを載せているが、**未検証**。
+- ベースイメージ `debian:bookworm-slim` は、マルチアーキテクチャのインデックスの digest で固定している(`Dockerfile` の `DEBIAN_IMAGE`。更新手順は同じ場所のコメント)。
 - 実行段は `debian:bookworm-slim` + `libmariadb3`(`mysql_native_password` は組み込み。`MARIADB_PLUGIN_DIR` は不要)。
 - 既定のユーザーは `65534:65534`。compose の例は `user:` で、旧 PHP コンテナの `www-data` と同じ UID:GID にする
   (確認: `docker exec <php のコンテナ> id`)。NFS 上のファイルの所有者をそろえるのが目的。
