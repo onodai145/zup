@@ -99,9 +99,11 @@ docs/                 ops.md, cutover.md, superpowers/(specs, plans)
 | `REQUIRE_EMAIL_VERIFICATION` | `confirmed` でないユーザーを拒否する | false |
 | `SENDFILE_METHOD` | `x-accel` / `x-sendfile` / `null` | null |
 | `STORAGE_PATH` | `storage/app` の絶対パス(zup で追加) | — |
-| `LISTEN` | 待ち受け先(zup で追加)。ループバックの IP リテラル(`127.0.0.0/8`、`::1`)か `localhost` と、ポート。UNIX ソケットは実装していない | `127.0.0.1:8080` |
+| `LISTEN` | 待ち受け先(zup で追加)。IP リテラル(`127.0.0.1`、`[::1]`、`0.0.0.0`、`[::]` など)か `localhost` と、ポート。ループバック以外では、起動時に警告を出す。UNIX ソケットは実装していない | `127.0.0.1:8080` |
+| `TRUSTED_PROXIES` | 転送ヘッダ(`X-Forwarded-Proto`、`CLIENT_IP_HEADER`)を信じる接続元。CIDR のカンマ区切り(zup で追加。Docker 仕様 4.2) | `127.0.0.0/8,::1` |
+| `CLIENT_IP_HEADER` | 信頼する接続元からの、クライアント IP を渡すヘッダ名(zup で追加) | `X-Forwarded-For` |
 
-zup で追加する2つ(`STORAGE_PATH` と `LISTEN`)以外は現行と同じ意味にする。それ以外の現行変数は第1段階では読まず、存在しても無視する。
+zup で追加する4つ(`STORAGE_PATH`、`LISTEN`、`TRUSTED_PROXIES`、`CLIENT_IP_HEADER`)以外は現行と同じ意味にする。それ以外の現行変数は第1段階では読まず、存在しても無視する。
 
 ## 6. DB 互換
 
@@ -171,7 +173,7 @@ multipart の補足(2026-12-18 追記):
 {"url": "<UPLOAD_URL の末尾スラッシュ正規化後><name>", "delete_url": "<scheme>://<アプリのホスト>/u/uploads/<name>/delete"}
 ```
 
-- `delete_url` は、第1段階では**エンドポイントを提供しない**。旧 PHP の `/u/uploads/{name}/delete` が処理するため、並行運用中は nginx が `/u/` を PHP へ振る(第11節)。URL の生成に使う scheme は信頼するプロキシ(ループバック)からの `X-Forwarded-Proto`、ホストは `Host` ヘッダから取る。
+- `delete_url` は、第1段階では**エンドポイントを提供しない**。旧 PHP の `/u/uploads/{name}/delete` が処理するため、並行運用中は nginx が `/u/` を PHP へ振る(第11節)。URL の生成に使う scheme は、信頼する接続元(`TRUSTED_PROXIES`)からの `X-Forwarded-Proto` だけから取り、ホストは `Host` ヘッダから取る。
 
 ### 7.3 `GET /{name}`(配信ホストのみ)
 
@@ -187,7 +189,7 @@ multipart の補足(2026-12-18 追記):
 ### 7.4 ビューカウンタ
 
 - 現行は `cached_view:<IP>:<name>` を60秒キャッシュして、`uploads.views` を `UPDATE ... SET views = views + 1` で増やしている(**Laravel 5.2 の `Cache::put` の第3引数は分なので、実際の窓は60分**。仕様の初版は60秒と誤読していた)。zup は同じ意味を、プロセス内のメモリ(`std.Io.Mutex` 付きのハッシュマップ、60分の TTL、エントリ数に上限あり、掃除は窓ごとに1回)で実現する。再起動でデバウンスの状態が消えることは許容する。
-- クライアント IP は、信頼するプロキシ(ループバック)からの `X-Forwarded-For` の先頭要素のみから取る。それ以外のソースからのヘッダは無視する。
+- クライアント IP は、Docker 仕様 4.2 の規則で決める。接続元が `TRUSTED_PROXIES` にないときは接続元のアドレス。あるときは `CLIENT_IP_HEADER` の値(`X-Forwarded-For` なら、右から見て信頼リストにない最初の要素。先頭要素は、クライアントが送った値が残るので使わない)。ヘッダがない、または不正なら接続元。
 - **挙動の差**: 現行は「ログイン中の所有者の閲覧は数えない」が、第1段階にはセッションがないので、所有者の閲覧も数える。この処理は第2段階で入る。
 
 ### 7.5 ファイルの送出
@@ -227,8 +229,8 @@ multipart の補足(2026-12-18 追記):
 
 ## 10. セキュリティ
 
-1. **信頼境界は nginx とアプリの間**。zup はループバックでのみ待ち受ける(`LISTEN` がループバックの IP リテラルか `localhost` でなければ起動を拒否する)。
-2. 多層防御として、アプリ側にも**ヘッダ上限(読み取りバッファ 16 KiB)とボディ上限(`PER_UPLOAD_LIMIT` + 64 KiB)**を持つ。**読み取りタイムアウトと同時接続数の上限はアプリ側に実装しない**(`std.http.Server` にタイムアウトの仕組みがなく、接続ごとのタスクを数える仕組みもまだ作っていない)。これらは nginx(`client_header_timeout`、`client_body_timeout`、`proxy_request_buffering on`、`limit_conn`)が担う。**アップロードへの応答は常に接続を閉じる**(multipart パーサが本文の末尾を読み切らないので、接続を再利用すると、未読の本文が次のリクエストとして解釈される)。zup を nginx なしで公開してはならない(`LISTEN` がループバック以外だと起動を拒否するのはこのため)。
+1. **信頼境界は、リバースプロキシとアプリの間**。zup の既定の待ち受け先はループバックで、ループバック以外で待ち受けるときは、起動時に警告を出す。転送ヘッダ(`X-Forwarded-Proto`、`CLIENT_IP_HEADER`)は、接続元が `TRUSTED_PROXIES` にあるときだけ信じる。
+2. 多層防御として、アプリ側にも**ヘッダ上限(読み取りバッファ 16 KiB)とボディ上限(`PER_UPLOAD_LIMIT` + 64 KiB)**を持つ。**読み取りタイムアウトと同時接続数の上限はアプリ側に実装しない**(`std.http.Server` にタイムアウトの仕組みがなく、接続ごとのタスクを数える仕組みもまだ作っていない)。これらは nginx(`client_header_timeout`、`client_body_timeout`、`proxy_request_buffering on`、`limit_conn`)が担う。**アップロードへの応答は常に接続を閉じる**(multipart パーサが本文の末尾を読み切らないので、接続を再利用すると、未読の本文が次のリクエストとして解釈される)。zup をリバースプロキシなしでインターネットに公開してはならない(ループバック以外で待ち受けると起動時に警告するのはこのため)。
 3. **multipart パーサ**は、パート数、ヘッダ長、`file` パートは先頭のみ、という上限をかける。ボディはメモリに載せず、一時ファイルへストリームする。失敗時は一時ファイルを必ず削除する。
 4. **SQL は prepared statement のみ**(第6節)。
 5. **ビルドは本番も `ReleaseSafe`**(境界チェックと整数オーバーフロー検出を残す)。`zig build` だけでは Debug になるので、`zig build --release=safe` を使う。`ReleaseFast` は使わない。テストでは leak 検出つきのアロケータを使う。

@@ -44,6 +44,14 @@
 
    0 行ならそのまま進める。行があれば、名前を直す(ファイルの移動を伴う)か、許可リストを広げるかを、先に判断する。
 
+   なお、**ドットを含まない名前**は、単一ドメインの振り分け(`docs/docker.md`)で zup に届かず、PHP が配信し続ける:
+
+   ```sql
+   SELECT id, name FROM uploads WHERE name NOT LIKE '%.%';
+   ```
+
+   0 行であること。行があれば、zup だけに切り替える段階の前に、名前を直すか、振り分けの条件を広げるかを判断する。
+
 3. **MySQL の版と認証方式**: `SELECT VERSION();` と `SELECT plugin FROM mysql.user WHERE user = 'zup';`
    (`docs/ops.md` の認証プラグインの節を参照)。
 
@@ -54,6 +62,10 @@
 旧 PHP は `uploads_size:{id}` などの集計を `Cache::rememberForever` で保持し、zup はそれを無効化できない。
 画面の集計値が古くなるのを避けるため、並行運用の間は旧 PHP の `.env` を `CACHE_DRIVER=array` にして `php artisan config:cache` を再実行する。
 ファイルキャッシュを使っていた場合は、`php artisan cache:clear` も実行する。
+
+キャッシュに Redis を使っている場合(Docker 構成など)は、`CACHE_DRIVER=array` にしたうえで、Redis に残った古い集計(`uploads_size:{id}` など)も消す。
+`php artisan cache:clear` は、Redis のキャッシュストアの接続に対して `FLUSHDB` を実行する実装のはずだが、**手元では未確認**。
+セッションやキューを同じ Redis の DB に置いていると、それらも消える。実行する前に、Laravel 5.2 のソース(`Illuminate\Cache\RedisStore::flush`)と、`.env` の `REDIS_*` と `config/database.php` を確認する。
 
 ## 3. zup を起動する
 
