@@ -1,6 +1,7 @@
 //! Random upload names. See spec section 9.
 const std = @import("std");
 const names = @import("names.zig");
+const config = @import("config.zig");
 
 pub const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 comptime {
@@ -68,9 +69,9 @@ test "makeName refuses names longer than the column" {
     _ = try makeName(&buf, &rng, 28, "png"); // 28 + 1 + 3 = 32
     try std.testing.expectError(error.NameTooLong, makeName(&buf, &rng, std.math.maxInt(usize), "png"));
     try std.testing.expectError(error.NameTooLong, makeName(&buf, &rng, std.math.maxInt(usize) - 1, ""));
-    // every slug length that passes config validation is safe, with the longest extension too
-    for (1..32) |n| _ = makeName(&buf, &rng, n, "abcdefghij") catch continue;
-    _ = try makeName(&buf, &rng, 31, "");
+    // every slug length that passes config validation fits, with the longest extension too
+    for (1..config.max_slug_length + 1) |n| _ = try makeName(&buf, &rng, n, "abcdefghij");
+    try std.testing.expectError(error.NameTooLong, makeName(&buf, &rng, config.max_slug_length + 1, "abcdefghij"));
 }
 
 test "fill works with a real std.Io" {

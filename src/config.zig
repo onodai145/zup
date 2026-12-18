@@ -2,6 +2,7 @@
 //! See spec section 5. Pure: values come from a `lookup` callable so tests
 //! need no process environment.
 const std = @import("std");
+const names = @import("names.zig");
 
 pub const Sendfile = enum { none, x_accel, x_sendfile };
 
@@ -97,8 +98,8 @@ fn parseInt(comptime T: type, v: ?[]const u8, default: T) Error!T {
 }
 
 /// `uploads.name` is varchar(32) and holds `<slug>.<ext>`: the slug needs room
-/// for the dot and at least a one character extension.
-pub const max_slug_length = 31;
+/// for the dot and the longest extension, or uploads with that extension fail.
+pub const max_slug_length = names.max_name_len - 1 - names.max_ext_len;
 
 fn parseSlugLength(v: ?[]const u8) Error!usize {
     const n = try parseInt(usize, v, 3);
@@ -219,16 +220,17 @@ fn loadWith(arena: std.mem.Allocator, extra: []const u8) Error!Config {
     return load(arena, MapLookup{ .map = &map });
 }
 
-test "UPLOAD_SLUG_LENGTH must be 1..31" {
+test "UPLOAD_SLUG_LENGTH must be 1..21" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try std.testing.expectError(error.InvalidSetting, loadWith(arena, "UPLOAD_SLUG_LENGTH=0\n"));
-    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "UPLOAD_SLUG_LENGTH=32\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "UPLOAD_SLUG_LENGTH=22\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "UPLOAD_SLUG_LENGTH=31\n"));
     try std.testing.expectError(error.InvalidSetting, loadWith(arena, "UPLOAD_SLUG_LENGTH=18446744073709551615\n"));
     try std.testing.expectError(error.InvalidSetting, loadWith(arena, "UPLOAD_SLUG_LENGTH=-1\n"));
     try std.testing.expectEqual(@as(usize, 1), (try loadWith(arena, "UPLOAD_SLUG_LENGTH=1\n")).slug_length);
-    try std.testing.expectEqual(@as(usize, 31), (try loadWith(arena, "UPLOAD_SLUG_LENGTH=31\n")).slug_length);
+    try std.testing.expectEqual(@as(usize, 21), (try loadWith(arena, "UPLOAD_SLUG_LENGTH=21\n")).slug_length);
 }
 
 test "PER_UPLOAD_LIMIT and USER_STORAGE_QUOTA overflow is a configuration error" {
