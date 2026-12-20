@@ -15,14 +15,18 @@ pub const Hash = [hash_len]u8;
 pub fn verify(stored: []const u8, password: []const u8) bool {
     // PHP's crypt() reads the password as a C string: a NUL would end it there.
     if (std.mem.indexOfScalar(u8, password, 0) != null) return false;
-    if (stored.len != hash_len) return false;
+    if (!isHash(stored)) return false;
     var buf: Hash = undefined;
     @memcpy(&buf, stored);
-    const known = std.mem.startsWith(u8, &buf, "$2y$") or std.mem.startsWith(u8, &buf, "$2a$") or std.mem.startsWith(u8, &buf, "$2b$");
-    if (!known) return false;
     buf[2] = 'b';
     bcrypt.strVerify(&buf, password, .{ .silently_truncate_password = true }) catch return false;
     return true;
+}
+
+/// Is `stored` shaped like a bcrypt hash that `verify` can check at all?
+pub fn isHash(stored: []const u8) bool {
+    if (stored.len != hash_len) return false;
+    return std.mem.startsWith(u8, stored, "$2y$") or std.mem.startsWith(u8, stored, "$2a$") or std.mem.startsWith(u8, stored, "$2b$");
 }
 
 /// A new hash in the form PHP writes (`$2y$`), so the PHP application can still verify it.

@@ -349,13 +349,12 @@ pub fn Ui(comptime Db: type) type {
                     self.state.throttle.release(self.io, key);
                     return err;
                 };
-            var matched = false;
-            if (found) |u| {
-                matched = password.verify(u.password, pw);
-            } else {
-                _ = password.verify(&self.state.dummy_hash, pw);
-                _ = self.state.dummy_verifies.fetchAdd(1, .monotonic);
-            }
+            // Without a hash to check (no such account, or a stored value that is not one) the dummy
+            // is checked instead, so the time does not tell which it was.
+            const usable = if (found) |u| password.isHash(u.password) else false;
+            if (!usable) _ = self.state.dummy_verifies.fetchAdd(1, .monotonic);
+            const stored_hash: []const u8 = if (usable) found.?.password else &self.state.dummy_hash;
+            const matched = password.verify(stored_hash, pw) and usable;
             if (!matched) return self.loginAgain(arena, &anon.csrf, email, .unauthorized, msg_bad_credentials);
             const user = found.?;
             // Only now, with the right password in hand, is the state of the account told.
@@ -846,6 +845,27 @@ test "a right password for an account that may not sign in is not counted as an 
         try testing.expectEqual(http.Status.forbidden, r.status);
     }
     try testing.expectEqual(@as(usize, 0), fx.state.throttle.map.count());
+}
+
+test "an account whose stored password is not a bcrypt hash takes the dummy check as well" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const page = try fx.loginPage("/login", t0);
+    fx.db.logins.items[0].password = "x";
+    const r = try fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0);
+    try testing.expectEqual(http.Status.unauthorized, r.status);
+    // answering at once would tell that the account exists
+    try testing.expectEqual(@as(usize, 1), fx.state.dummy_verifies.load(.monotonic));
+}
+
+test "the dummy hash's own password signs nobody in" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const page = try fx.loginPage("/login", t0);
+    const r = try fx.post("/login", try fx.form(page.token, "nobody%40example.com", "zup+dummy+password"), page.cookie, t0);
+    try testing.expectEqual(http.Status.unauthorized, r.status);
 }
 
 test "a database failure while signing in is the caller's error, and nothing is recorded" {
