@@ -285,6 +285,9 @@ test "delete all: this user's rows in batches, nothing of others, nothing added 
     try fx.db.seedUploadAt(8, "oth.png", "theirs.png", 4, 1);
     try fx.putFile(7, "n0.txt");
     try fx.putFile(7, "n249.txt");
+    try fx.putFile(8, "oth.png");
+    var c: [160]u8 = undefined;
+    const theirs = try storage_path.relativePath(&c, 8, "oth.png");
     var a: [160]u8 = undefined;
     var b: [160]u8 = undefined;
     const first = try storage_path.relativePath(&a, 7, "n0.txt");
@@ -309,6 +312,35 @@ test "delete all: this user's rows in batches, nothing of others, nothing added 
     try testing.expect(try exists(&fx, "late.txt"));
     try testing.expect(fx.db.list_batches >= 3);
     try testing.expect(!fx.hasFile(first) and !fx.hasFile(last));
+    try testing.expect(fx.hasFile(theirs));
+}
+
+test "HEAD on the delete pages deletes nothing" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try fx.db.seedUploadAt(7, "abc.png", "one.png", 4, 1);
+    try fx.putFile(7, "abc.png");
+    const me = try fx.signIn(t0);
+    for ([_][]const u8{ "/u/uploads/abc.png/delete", "/u/uploads/delete" }) |path| {
+        const r = try fx.call(.{ .method = .HEAD, .path = path, .host = fixture.host, .cookie = me, .client_ip = "203.0.113.5" }, t0);
+        try testing.expectEqual(std.http.Status.ok, r.status);
+    }
+    try testing.expectEqual(@as(usize, 1), fx.db.uploads.items.len);
+    try testing.expect(try exists(&fx, "abc.png"));
+}
+
+test "an original name with markup comes out as text on the list and the confirm page" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try fx.db.seedUploadAt(7, "abc.png", "<script>\"x\"</script>.png", 4, 1);
+    const me = try fx.signIn(t0);
+    for ([_][]const u8{ "/u/uploads", "/u/uploads/abc.png/delete" }) |path| {
+        const body = (try fx.get(path, me, t0)).body;
+        try testing.expect(has(body, "&lt;script&gt;"));
+        try testing.expect(!has(body, "<script>\""));
+    }
 }
 
 test "delete all stopped by a database failure can be run again" {
