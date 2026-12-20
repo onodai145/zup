@@ -36,6 +36,8 @@ pub const Config = struct {
     password_hash_rounds: u6 = 10,
     /// Idle lifetime of a UI session in minutes (`SESSION_LIFETIME`).
     session_lifetime_min: u32 = 120,
+    /// Sign-in posts one source may send in a minute (`LOGIN_RATE_LIMIT`, spec 2a, section 6).
+    login_rate_limit: u32 = 20,
     site_name: []const u8 = "uPste",
     owner_name: []const u8 = "Me",
     owner_email: []const u8 = "me@example.com",
@@ -96,6 +98,7 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
     const ui_base_path = try parseUiBasePath(arena, lookup.get("UI_BASE_PATH"));
     const password_hash_rounds = try parseBounded(u6, lookup.get("PASSWORD_HASH_ROUNDS"), 10, 4, 31);
     const session_lifetime_min = try parseBounded(u32, lookup.get("SESSION_LIFETIME"), 120, 1, 1440);
+    const login_rate_limit = try parseBounded(u32, lookup.get("LOGIN_RATE_LIMIT"), 20, 1, 10000);
     const site_name = try parseText(arena, lookup.get("SITE_NAME"), "uPste", 1, 100);
     const owner_name = try parseText(arena, lookup.get("OWNER_NAME"), "Me", 1, 255);
     const owner_email = try parseText(arena, lookup.get("OWNER_EMAIL"), "me@example.com", 1, 255);
@@ -122,6 +125,7 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
         .ui_base_path = ui_base_path,
         .password_hash_rounds = password_hash_rounds,
         .session_lifetime_min = session_lifetime_min,
+        .login_rate_limit = login_rate_limit,
         .site_name = site_name,
         .owner_name = owner_name,
         .owner_email = owner_email,
@@ -267,6 +271,12 @@ test "UI settings: defaults, and bounds" {
     try std.testing.expectEqualStrings("", d.ui_base_path);
     try std.testing.expectEqual(@as(u6, 10), d.password_hash_rounds);
     try std.testing.expectEqual(@as(u32, 120), d.session_lifetime_min);
+    try std.testing.expectEqual(@as(u32, 20), d.login_rate_limit);
+    try std.testing.expectEqual(@as(u32, 5), (try loadWith(arena, "LOGIN_RATE_LIMIT=5\n")).login_rate_limit);
+    try std.testing.expectEqual(@as(u32, 10000), (try loadWith(arena, "LOGIN_RATE_LIMIT=10000\n")).login_rate_limit);
+    for ([_][]const u8{ "LOGIN_RATE_LIMIT=0\n", "LOGIN_RATE_LIMIT=10001\n", "LOGIN_RATE_LIMIT=many\n" }) |bad| {
+        try std.testing.expectError(error.InvalidSetting, loadWith(arena, bad));
+    }
     try std.testing.expectEqualStrings("uPste", d.site_name);
     try std.testing.expectEqualStrings("Me", d.owner_name);
     try std.testing.expectEqualStrings("me@example.com", d.owner_email);

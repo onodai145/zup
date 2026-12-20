@@ -39,6 +39,7 @@ INSERT INTO uploads (user_id,hash,name,size,original_name,original_hash) VALUES 
 
 env DB_CONNECTION=mysql DB_HOST=127.0.0.1 DB_PORT=13306 DB_DATABASE=upste DB_USERNAME=zup DB_PASSWORD=zup-test-pw \
     UPLOAD_URL="http://files.localhost:$PORT" STORAGE_PATH="$ST" LISTEN="127.0.0.1:$PORT" PER_UPLOAD_LIMIT=1 \
+    LOGIN_RATE_LIMIT=1000 \
     "$BIN" > "$WORK/server.log" 2>&1 &
 PID=$!
 wait_for_port "$PORT" || { cat "$WORK/server.log"; exit 1; }
@@ -194,6 +195,13 @@ curl -s -m 5 -o /dev/null -b "$JAR" -c "$JAR" -H "$H" --data-urlencode "csrf=$(c
 b=$(own_views)
 curl -s -m 5 -o /dev/null -b "$JAR" -H "$H" -H "X-Forwarded-For: 9.7.4.1" -H "Cookie: zup_session=$SES" "$U/$OWN"
 check "after logout the owner counts again" "1" "$(($(own_views) - b))"
+
+# One source may post the sign-in form only so often (spec 2a, section 6, step 4).
+start_extra 18086 LOGIN_RATE_LIMIT=2
+check "source limit: the first post is answered" "401 " "$(ui_login "$WORK/ui-jar-l" l1@example.com bad 18086)"
+check "source limit: so is the second" "401 " "$(ui_login "$WORK/ui-jar-l" l2@example.com bad 18086)"
+check "source limit: the third is refused, right password or not" "429 " "$(ui_login "$WORK/ui-jar-l" web@example.com 'correct horse' 18086)"
+stop_extra
 
 # Cookie flags follow the trust in the proxy; the prefix moves the UI.
 check_contains "trusted proxy, https: the cookie is Secure" "; Secure" "$(hdrs -H 'X-Forwarded-Proto: https' "$U/login")"

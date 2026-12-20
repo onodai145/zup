@@ -128,7 +128,10 @@ pub const Response = struct {
 /// What the UI keeps in memory. Created once at startup.
 pub const State = struct {
     sessions: session.Store,
+    /// Failed sign-ins per (email, source).
     throttle: throttle.Limiter,
+    /// Sign-in posts per source, whatever they name.
+    sources: throttle.Limiter,
     assets: assets.Table,
     /// Verified against when the email is unknown, so that the time does not tell whether it exists.
     dummy_hash: password.Hash,
@@ -147,6 +150,7 @@ pub const State = struct {
             .login_key = login_key,
             .sessions = session.Store.init(gpa, @as(i64, cfg.session_lifetime_min) * 60 * 1000),
             .throttle = throttle.Limiter.init(gpa),
+            .sources = .{ .gpa = gpa, .max = cfg.login_rate_limit },
             .assets = assets.Table.init(),
             .dummy_hash = try password.hash(io, "zup dummy password", cfg.password_hash_rounds),
             .verify_slots = .{ .permits = @max(2, std.Thread.getCpuCount() catch 2) },
@@ -156,6 +160,7 @@ pub const State = struct {
     pub fn deinit(self: *State) void {
         self.sessions.deinit();
         self.throttle.deinit();
+        self.sources.deinit();
     }
 
     /// Is the visitor with this `Cookie` header the signed-in owner of an upload? Used to not count
@@ -360,14 +365,14 @@ pub fn Ui(comptime Db: type) type {
 
             const email = (try forms.field(arena, req.body, "email")) orelse "";
             const pw = (try forms.field(arena, req.body, "password")) orelse "";
-            const key = throttle.keyFor(email, req.client_ip);
+            // First what the source may send at all: it never reaches the database, the password
+            // check or the table below (spec section 18).
+            const source = throttle.sourceKey(req.client_ip);
+            if (self.state.sources.tryAcquire(self.io, now_ms, source)) |seconds| return self.tooMany(arena, &token, email, seconds);
+            const key = throttle.keyFor(email, &source);
             // The attempt is counted here, before the password is checked: attempts still in flight
             // count against the limit too.
-            if (self.state.throttle.tryAcquire(self.io, now_ms, key)) |seconds| {
-                var r = try self.loginAgain(arena, &token, email, .too_many_requests, try std.fmt.allocPrint(arena, "Too many login attempts. Please try again in {d} seconds.", .{seconds}));
-                r.retry_after = try std.fmt.allocPrint(arena, "{d}", .{seconds});
-                return r;
-            }
+            if (self.state.throttle.tryAcquire(self.io, now_ms, key)) |seconds| return self.tooMany(arena, &token, email, seconds);
 
             const found: ?model.LoginUser = if (email.len == 0 or email.len > max_email_len or pw.len > max_password_len)
                 null
@@ -420,6 +425,12 @@ pub fn Ui(comptime Db: type) type {
             self.state.verify_slots.waitUncancelable(self.io);
             defer self.state.verify_slots.post(self.io);
             return password.verify(stored, pw);
+        }
+
+        fn tooMany(self: Self, arena: Allocator, token: *const session.Token, email: []const u8, seconds: u32) !Response {
+            var r = try self.loginAgain(arena, token, email, .too_many_requests, try std.fmt.allocPrint(arena, "Too many login attempts. Please try again in {d} seconds.", .{seconds}));
+            r.retry_after = try std.fmt.allocPrint(arena, "{d}", .{seconds});
+            return r;
         }
 
         fn loginAgain(self: Self, arena: Allocator, token: *const session.Token, email: []const u8, status: http.Status, text: []const u8) !Response {
@@ -813,6 +824,67 @@ test "five failures lock the key: 429 with Retry-After, even for the right passw
     try testing.expectEqual(http.Status.see_other, other.status);
     const later = try fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0 + 61_000);
     try testing.expectEqual(http.Status.see_other, later.status); // the same form still works
+}
+
+test "one source may post only LOGIN_RATE_LIMIT times a window, successes included" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    fx.cfg.login_rate_limit = 3;
+    fx.state.deinit();
+    fx.state = try State.init(testing.allocator, testing.io, &fx.cfg);
+    const page = try fx.loginPage("/login", t0);
+    const good = try fx.form(page.token, "me%40example.com", "correct+horse");
+    const bad = try fx.form(page.token, "me%40example.com", "wrong");
+    // refused before the password matters: not counted
+    try testing.expectEqual(http.Status.forbidden, (try fx.post("/login", "x=1", page.cookie, t0)).status);
+    try testing.expectEqual(http.Status.see_other, (try fx.post("/login", good, page.cookie, t0)).status);
+    try testing.expectEqual(http.Status.unauthorized, (try fx.post("/login", bad, page.cookie, t0)).status);
+    try testing.expectEqual(http.Status.unauthorized, (try fx.post("/login", bad, page.cookie, t0)).status);
+    const r = try fx.post("/login", good, page.cookie, t0 + 1000);
+    try testing.expectEqual(http.Status.too_many_requests, r.status);
+    try testing.expectEqualStrings("59", r.retry_after.?);
+    try testing.expect(has(r.body, "Too many login attempts. Please try again in 59 seconds."));
+    try testing.expect(has(r.body, "value=\"me@example.com\""));
+    try testing.expect(r.set_cookie == null);
+    // another source is not affected, and the window ends
+    const other = try fx.call(.{ .method = .POST, .path = "/login", .host = host, .cookie = page.cookie, .client_ip = "198.51.100.9", .body = good }, t0 + 1000);
+    try testing.expectEqual(http.Status.see_other, other.status);
+    try testing.expectEqual(http.Status.see_other, (try fx.post("/login", good, page.cookie, t0 + 61_000)).status);
+}
+
+test "a refused source leaves nothing in the table of emails" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    fx.state.sources.max = 1;
+    const page = try fx.loginPage("/login", t0);
+    try testing.expectEqual(http.Status.unauthorized, (try fx.post("/login", try fx.form(page.token, "a%40example.com", "x"), page.cookie, t0)).status);
+    try testing.expectEqual(http.Status.too_many_requests, (try fx.post("/login", try fx.form(page.token, "b%40example.com", "x"), page.cookie, t0)).status);
+    try testing.expectEqual(@as(usize, 1), fx.state.throttle.map.count());
+}
+
+test "an IPv6 source is its /64, for both limits" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const page = try fx.loginPage("/login", t0);
+    const bad = try fx.form(page.token, "me%40example.com", "wrong");
+    const From = struct {
+        fn post(f: *Fx, body: []const u8, cookie: []const u8, ip: []const u8) !http.Status {
+            return (try f.call(.{ .method = .POST, .path = "/login", .host = host, .cookie = cookie, .client_ip = ip, .body = body }, t0)).status;
+        }
+    };
+    // five failures from five addresses of one /64: the sixth is refused
+    for ([_][]const u8{ "2001:db8:1:2::1", "2001:db8:1:2::2", "2001:db8:1:2::3", "2001:db8:1:2::4", "2001:db8:1:2::5" }) |ip| {
+        try testing.expectEqual(http.Status.unauthorized, try From.post(&fx, bad, page.cookie, ip));
+    }
+    try testing.expectEqual(http.Status.too_many_requests, try From.post(&fx, bad, page.cookie, "2001:db8:1:2:ffff::9"));
+    try testing.expectEqual(http.Status.unauthorized, try From.post(&fx, bad, page.cookie, "2001:db8:1:3::1"));
+    // and the /64 is one source
+    fx.state.sources.max = 6;
+    const other = try fx.form(page.token, "nobody%40example.com", "wrong");
+    try testing.expectEqual(http.Status.too_many_requests, try From.post(&fx, other, page.cookie, "2001:db8:1:2::77"));
 }
 
 test "a right password for an account that may not sign in is told why (and a wrong one is not)" {
