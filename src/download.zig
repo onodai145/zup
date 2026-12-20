@@ -91,6 +91,15 @@ pub fn contentTypeFor(ext: []const u8) []const u8 {
     return "application/octet-stream";
 }
 
+/// Whether a served file gets `Content-Security-Policy: sandbox`: all of them but PDF, video and
+/// audio, which some browsers cannot show sandboxed (spec 2a, section 18). The web UI shares the
+/// origin of the files, so this does not depend on what stands in front of zup.
+pub fn sandboxed(name: []const u8) bool {
+    const ct = contentTypeFor(names.extensionOf(name));
+    if (std.mem.eql(u8, ct, "application/pdf")) return false;
+    return !std.mem.startsWith(u8, ct, "video/") and !std.mem.startsWith(u8, ct, "audio/");
+}
+
 pub const Range = struct { start: u64, end_inclusive: u64 };
 
 /// Single `bytes=a-b` / `bytes=a-` / `bytes=-n` range. Null means "serve the
@@ -240,6 +249,15 @@ test "contentTypeFor never lets markup through" {
     }
     try testing.expectEqualStrings("application/octet-stream", contentTypeFor("exe"));
     try testing.expectEqualStrings("application/octet-stream", contentTypeFor(""));
+}
+
+test "sandboxed: everything but PDF, video and audio" {
+    for ([_][]const u8{ "a.txt", "a.html", "a.SVG", "a.png", "a.zip", "a.exe", "a", "a.pdf.html" }) |name| {
+        try testing.expect(sandboxed(name));
+    }
+    for ([_][]const u8{ "a.pdf", "a.PDF", "a.mp4", "a.webm", "a.mp3", "a.ogg", "a.wav", "a.flac", "a.b.Mp4" }) |name| {
+        try testing.expect(!sandboxed(name));
+    }
 }
 
 test "parseRange" {

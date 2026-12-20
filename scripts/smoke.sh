@@ -167,6 +167,17 @@ check "the form opened before them still signs in" "303" "$(curl -s -m 5 -b "$WO
 STALE=$(printf 'A%.0s' $(seq 43))
 check "a stale session cookie is dropped and the form cookie set, in one answer" "2" "$(hdrs -H "Cookie: zup_session=$STALE" "$U/login" | grep -c '^set-cookie: ')"
 
+# Served files are sandboxed by zup itself (spec 2a, section 18), except PDF, video and audio.
+up() { printf '%s\n' "$1" > "$WORK/up"; curl -s -m 5 -F key=devkey -F "file=@$WORK/up;filename=$1" "$U/api/upload" | sed 's/.*"url":"[^"]*\/\([^"\/]*\)".*/\1/'; }
+sandboxed() { hdrs "$@" | grep -c -x 'content-security-policy: sandbox'; }
+PAGE=$(up page.html)
+check "an uploaded page is sandboxed" "1" "$(sandboxed "$U/$PAGE")"
+check "on a range request too" "1" "$(sandboxed -H 'Range: bytes=0-1' "$U/$PAGE")"
+check "and on HEAD" "1" "$(sandboxed -I "$U/$PAGE")"
+check "so is an image" "1" "$(sandboxed "$U/$(up pic.png)")"
+check "a PDF is not sandboxed" "0" "$(sandboxed "$U/$(up doc.pdf)")"
+check "nor is a video, whatever the case of its extension" "0" "$(sandboxed "$U/$(up clip.MP4)")"
+
 check "server survived everything" "alive" "$(kill -0 "$PID" 2>/dev/null && echo alive || echo dead)"
 check "no error lines in the server log" "0" "$(grep -c -E '\(err\)|panic' "$WORK/server.log")"
 summary

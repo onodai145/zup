@@ -292,27 +292,29 @@ pub fn App(comptime Db: type) type {
             }
 
             const prepared = download.prepare(arena, self.cfg, found) catch |err| return respondServerError(req, err);
-            const common = [_]http.Header{
+            const all = [_]http.Header{
                 .{ .name = "content-disposition", .value = prepared.content_disposition },
                 .{ .name = "x-content-type-options", .value = "nosniff" },
+                .{ .name = "content-security-policy", .value = "sandbox" },
             };
+            const common: []const http.Header = all[0..if (download.sandboxed(found.name)) all.len else all.len - 1];
             switch (prepared.body) {
                 .x_accel => |p| {
-                    var buf: [4]http.Header = undefined;
-                    try req.respond("", .{ .extra_headers = proxyHeaders(&buf, &common, "x-accel-redirect", p, found.name) });
+                    var buf: [5]http.Header = undefined;
+                    try req.respond("", .{ .extra_headers = proxyHeaders(&buf, common, "x-accel-redirect", p, found.name) });
                 },
                 .x_sendfile => |p| {
-                    var buf: [4]http.Header = undefined;
-                    try req.respond("", .{ .extra_headers = proxyHeaders(&buf, &common, "x-sendfile", p, found.name) });
+                    var buf: [5]http.Header = undefined;
+                    try req.respond("", .{ .extra_headers = proxyHeaders(&buf, common, "x-sendfile", p, found.name) });
                 },
-                .direct => |content_type| return self.sendDirect(req, found.rel_path, content_type, &common, headers.range),
+                .direct => |content_type| return self.sendDirect(req, found.rel_path, content_type, common, headers.range),
             }
             return true;
         }
 
         /// Headers for the proxy-served modes. Content-Type is sent only when
         /// the file must be forced to text/plain; otherwise the proxy decides.
-        fn proxyHeaders(buf: *[4]http.Header, common: []const http.Header, accel_name: []const u8, accel_value: []const u8, name: []const u8) []const http.Header {
+        fn proxyHeaders(buf: *[5]http.Header, common: []const http.Header, accel_name: []const u8, accel_value: []const u8, name: []const u8) []const http.Header {
             var n: usize = 0;
             for (common) |h| {
                 buf[n] = h;
@@ -358,7 +360,7 @@ pub fn App(comptime Db: type) type {
                 fr.seekTo(start) catch |err| return respondServerError(req, err);
             }
 
-            var hs: [6]http.Header = undefined;
+            var hs: [7]http.Header = undefined;
             var n: usize = 0;
             for (common) |h| {
                 hs[n] = h;
