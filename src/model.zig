@@ -55,3 +55,26 @@ pub const DownloadTarget = struct {
     original_name: []const u8,
     user_banned: bool,
 };
+
+/// A user's uploads in numbers, for the header of the signed-in pages.
+pub const UploadStats = struct { count: u64, bytes: u64 };
+
+/// One line of the upload list.
+pub const UploadRow = struct {
+    id: u64,
+    name: []const u8,
+    original_name: []const u8,
+    size: u64,
+    views: u64,
+    /// `created_at` as epoch seconds (the column holds UTC); null when the column is NULL.
+    created: ?i64,
+};
+
+/// The row of `preferences`, and uPste's defaults for a user without one.
+pub const Preferences = struct {
+    timezone: []const u8 = "UTC",
+    pagination_items: i64 = 6,
+
+    pub const min_items = 4;
+    pub const max_items = 50;
+};

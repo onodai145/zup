@@ -20,6 +20,17 @@ pub const FakeDb = struct {
     during_find_login: ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } = null,
     /// When set, the next updatePassword fails with this error.
     fail_update_password_once: ?anyerror = null,
+    prefs: std.ArrayList(PrefRow) = .empty,
+    /// This many `updateApiKey` calls fail with DuplicateName first.
+    duplicate_api_keys: u32 = 0,
+    /// When set, `deleteUpload` fails with ConnectionLost after this many more deletions.
+    fail_delete_after: ?u32 = null,
+    /// Runs inside `deleteUpload`, so a test can add a row while a deletion is under way.
+    during_delete: ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } = null,
+    /// How often `listUploadsBetween` was asked.
+    list_batches: u32 = 0,
+
+    pub const PrefRow = struct { user_id: u64, timezone: []const u8, pagination_items: i64 };
 
     pub const Entry = struct { api_key: []const u8, user: model.User, banned_owner: bool = false };
     /// A user as the web UI sees it (all slices are borrowed from the test).
@@ -35,6 +46,8 @@ pub const FakeDb = struct {
         confirmed: bool = true,
         /// `password` was allocated by updatePassword and is freed by deinit.
         owns_password: bool = false,
+        /// `apikey` was allocated by updateApiKey and is freed by deinit.
+        owns_apikey: bool = false,
     };
     pub const Row = struct {
         id: u64,
@@ -44,6 +57,7 @@ pub const FakeDb = struct {
         size: u64,
         original_name: []const u8,
         original_hash: []const u8,
+        created: ?i64 = null,
     };
 
     pub fn init(gpa: std.mem.Allocator) FakeDb {
@@ -58,8 +72,13 @@ pub const FakeDb = struct {
             self.gpa.free(r.original_hash);
         }
         self.uploads.deinit(self.gpa);
-        for (self.logins.items) |r| if (r.owns_password) self.gpa.free(r.password);
+        for (self.logins.items) |r| {
+            if (r.owns_password) self.gpa.free(r.password);
+            if (r.owns_apikey) self.gpa.free(r.apikey);
+        }
         self.logins.deinit(self.gpa);
+        for (self.prefs.items) |p| self.gpa.free(p.timezone);
+        self.prefs.deinit(self.gpa);
         self.users.deinit(self.gpa);
         self.views.deinit(self.gpa);
     }
@@ -236,6 +255,130 @@ pub const FakeDb = struct {
         if (!g.found_existing) g.value_ptr.* = 0;
         g.value_ptr.* += 1;
     }
+
+    pub fn seedUploadAt(self: *FakeDb, user_id: u64, name: []const u8, original_name: []const u8, size: u64, created: ?i64) !void {
+        try self.seedUpload(user_id, name, size, original_name, "seeded");
+        self.uploads.items[self.uploads.items.len - 1].created = created;
+    }
+
+    pub fn seedPreferences(self: *FakeDb, user_id: u64, timezone: []const u8, pagination_items: i64) !void {
+        try self.prefs.append(self.gpa, .{ .user_id = user_id, .timezone = try self.gpa.dupe(u8, timezone), .pagination_items = pagination_items });
+    }
+
+    pub fn userUploadStats(self: *FakeDb, user_id: u64) !model.UploadStats {
+        var out: model.UploadStats = .{ .count = 0, .bytes = 0 };
+        for (self.uploads.items) |r| if (r.user_id == user_id) {
+            out.count += 1;
+            out.bytes += r.size;
+        };
+        return out;
+    }
+
+    pub fn listUploads(self: *FakeDb, arena: std.mem.Allocator, user_id: u64, limit: u64, offset: u64) ![]const model.UploadRow {
+        var all: std.ArrayList(model.UploadRow) = .empty;
+        for (self.uploads.items) |r| if (r.user_id == user_id) try all.append(arena, .{
+            .id = r.id,
+            .name = try arena.dupe(u8, r.name),
+            .original_name = try arena.dupe(u8, r.original_name),
+            .size = r.size,
+            .views = self.views.get(r.id) orelse 0,
+            .created = r.created,
+        });
+        std.mem.sort(model.UploadRow, all.items, {}, newerFirst);
+        const start: usize = @intCast(@min(offset, all.items.len));
+        const end: usize = @intCast(@min(start +| limit, all.items.len));
+        return all.items[start..end];
+    }
+
+    /// `ORDER BY created_at DESC, id DESC`: a NULL date sorts last.
+    fn newerFirst(_: void, a: model.UploadRow, b: model.UploadRow) bool {
+        const at = a.created orelse std.math.minInt(i64);
+        const bt = b.created orelse std.math.minInt(i64);
+        if (at != bt) return at > bt;
+        return a.id > b.id;
+    }
+
+    fn uploadOf(arena: std.mem.Allocator, r: Row) !model.Upload {
+        return .{ .id = r.id, .user_id = r.user_id, .name = try arena.dupe(u8, r.name), .original_name = try arena.dupe(u8, r.original_name) };
+    }
+
+    pub fn findUploadByName(self: *FakeDb, arena: std.mem.Allocator, user_id: u64, name: []const u8) !?model.Upload {
+        for (self.uploads.items) |r| if (r.user_id == user_id and std.mem.eql(u8, r.name, name)) return try uploadOf(arena, r);
+        return null;
+    }
+
+    pub fn deleteUpload(self: *FakeDb, id: u64, user_id: u64) !void {
+        if (self.fail_delete_after) |left| {
+            if (left == 0) {
+                self.fail_delete_after = null;
+                return error.ConnectionLost;
+            }
+            self.fail_delete_after = left - 1;
+        }
+        if (self.during_delete) |hook| hook.run(hook.ctx);
+        for (self.uploads.items, 0..) |r, i| if (r.id == id and r.user_id == user_id) {
+            self.gpa.free(r.name);
+            self.gpa.free(r.hash);
+            self.gpa.free(r.original_name);
+            self.gpa.free(r.original_hash);
+            _ = self.uploads.orderedRemove(i);
+            return;
+        };
+    }
+
+    pub fn maxUploadId(self: *FakeDb, user_id: u64) !u64 {
+        var max: u64 = 0;
+        for (self.uploads.items) |r| if (r.user_id == user_id) {
+            max = @max(max, r.id);
+        };
+        return max;
+    }
+
+    pub fn listUploadsBetween(self: *FakeDb, arena: std.mem.Allocator, user_id: u64, after_id: u64, max_id: u64, limit: u64) ![]const model.Upload {
+        self.list_batches += 1;
+        var out: std.ArrayList(model.Upload) = .empty;
+        // Rows are kept in insertion order, which is id order.
+        for (self.uploads.items) |r| {
+            if (out.items.len >= limit) break;
+            if (r.user_id == user_id and r.id > after_id and r.id <= max_id) try out.append(arena, try uploadOf(arena, r));
+        }
+        return out.items;
+    }
+
+    pub fn findPreferences(self: *FakeDb, arena: std.mem.Allocator, user_id: u64) !?model.Preferences {
+        for (self.prefs.items) |p| if (p.user_id == user_id) {
+            return .{ .timezone = try arena.dupe(u8, p.timezone), .pagination_items = p.pagination_items };
+        };
+        return null;
+    }
+
+    pub fn savePreferences(self: *FakeDb, user_id: u64, timezone: []const u8, pagination_items: i64, now: []const u8) !void {
+        _ = now;
+        var found = false;
+        for (self.prefs.items) |*p| if (p.user_id == user_id) {
+            const copy = try self.gpa.dupe(u8, timezone);
+            self.gpa.free(p.timezone);
+            p.timezone = copy;
+            p.pagination_items = pagination_items;
+            found = true;
+        };
+        if (!found) try self.seedPreferences(user_id, timezone, pagination_items);
+    }
+
+    pub fn updateApiKey(self: *FakeDb, id: u64, key: []const u8, now: []const u8) !void {
+        _ = now;
+        if (self.duplicate_api_keys > 0) {
+            self.duplicate_api_keys -= 1;
+            return error.DuplicateName;
+        }
+        for (self.logins.items) |r| if (r.id != id and std.mem.eql(u8, r.apikey, key)) return error.DuplicateName;
+        for (self.logins.items) |*r| if (r.id == id) {
+            const copy = try self.gpa.dupe(u8, key);
+            if (r.owns_apikey) self.gpa.free(r.apikey);
+            r.apikey = copy;
+            r.owns_apikey = true;
+        };
+    }
 };
 
 test "login lookups and password updates" {
@@ -254,4 +397,62 @@ test "login lookups and password updates" {
     db.fail_find_login_once = error.ConnectionLost;
     try std.testing.expectError(error.ConnectionLost, db.findUserById(a, 1));
     try std.testing.expect((try db.findUserById(a, 1)) != null); // once
+}
+
+test "upload list, stats, ownership and batches" {
+    var db = FakeDb.init(std.testing.allocator);
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try db.seedUploadAt(1, "old.png", "old.png", 10, 100);
+    try db.seedUploadAt(1, "nul.png", "nul.png", 30, null);
+    try db.seedUploadAt(1, "new.png", "new.png", 20, 200);
+    try db.seedUploadAt(2, "oth.png", "oth.png", 40, 300);
+
+    try std.testing.expectEqual(model.UploadStats{ .count = 3, .bytes = 60 }, try db.userUploadStats(1));
+    const rows = try db.listUploads(a, 1, 10, 0);
+    try std.testing.expectEqualStrings("new.png", rows[0].name);
+    try std.testing.expectEqualStrings("old.png", rows[1].name);
+    try std.testing.expectEqualStrings("nul.png", rows[2].name); // a NULL date sorts last
+    try std.testing.expectEqualStrings("old.png", (try db.listUploads(a, 1, 1, 1))[0].name);
+    try std.testing.expectEqual(@as(usize, 0), (try db.listUploads(a, 1, 6, 30)).len);
+
+    try std.testing.expect((try db.findUploadByName(a, 1, "oth.png")) == null);
+    const new = (try db.findUploadByName(a, 1, "new.png")).?;
+    const max = try db.maxUploadId(1);
+    try std.testing.expectEqual(new.id, max);
+    const first = try db.listUploadsBetween(a, 1, 0, max, 2);
+    try std.testing.expectEqual(@as(usize, 2), first.len);
+    try std.testing.expectEqualStrings("old.png", first[0].name);
+    const rest = try db.listUploadsBetween(a, 1, first[1].id, max, 2);
+    try std.testing.expectEqualStrings("new.png", rest[0].name);
+
+    try db.deleteUpload(new.id, 2); // not the owner: nothing happens
+    try std.testing.expect((try db.findUploadByName(a, 1, "new.png")) != null);
+    try db.deleteUpload(new.id, 1);
+    try std.testing.expect((try db.findUploadByName(a, 1, "new.png")) == null);
+}
+
+test "preferences and the API key" {
+    var db = FakeDb.init(std.testing.allocator);
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expect((try db.findPreferences(a, 1)) == null);
+    try db.savePreferences(1, "Asia/Tokyo", 9, "now");
+    try db.savePreferences(1, "UTC", 4, "now");
+    try std.testing.expectEqual(@as(usize, 1), db.prefs.items.len);
+    try std.testing.expectEqualStrings("UTC", (try db.findPreferences(a, 1)).?.timezone);
+
+    try db.addLogin(.{ .id = 1, .name = "me", .email = "me@example.com", .apikey = "OLD", .password = "x" });
+    try db.addLogin(.{ .id = 2, .name = "you", .email = "you@example.com", .apikey = "YOURS", .password = "x" });
+    try db.updateApiKey(1, "NEW1", "now");
+    try db.updateApiKey(1, "NEW2", "now"); // frees the first copy
+    try std.testing.expectEqualStrings("NEW2", (try db.findUserById(a, 1)).?.apikey);
+    try std.testing.expectError(error.DuplicateName, db.updateApiKey(1, "YOURS", "now"));
+    db.duplicate_api_keys = 1;
+    try std.testing.expectError(error.DuplicateName, db.updateApiKey(1, "NEW3", "now"));
+    try db.updateApiKey(1, "NEW3", "now");
 }
