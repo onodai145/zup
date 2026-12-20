@@ -273,7 +273,10 @@ check "delete: no longer served" "404" "$(public "$P2")"
 check "delete: the file is gone" "no" "$([ -f "$ST/uploads/$(dir_of "$P2")/$P2" ] && echo yes || echo no)"
 check "delete: another user's upload is a 404" "404 " "$(upost /u/uploads/old.txt/delete)"
 check "delete: ... and still there" "200" "$(public old.txt)"
+# A row whose name zup does not open: the row goes, the file cannot be found by it, and that is logged.
+sql "INSERT INTO uploads (user_id,hash,name,size,original_name,original_hash) VALUES (4,'h','bad\\nname.txt',1,'x','xh');" >/dev/null
 check "delete all" "303 /u/uploads?done=deleted_all" "$(upost /u/uploads/delete)"
+check "delete all: a file left behind is logged, on one line" "1" "$(grep -c 'left the file of a deleted upload: user 4, name "bad\\nname.txt"' "$WORK/server.log")"
 check "delete all: no rows left" "0" "$(sql "SELECT COUNT(*) FROM uploads WHERE user_id = 4" | tail -1)"
 check "delete all: files and PHP's thumbnail are gone" "0" "$(ls "$ST/uploads/$(dir_of "$P1")/$P1" "$ST/uploads/$(dir_of "$P3")/$P3" "$ST/thumbnails/$(dir_of "$P3")/$P3" 2>/dev/null | wc -l | tr -d ' ')"
 check "delete all: others keep theirs" "200" "$(public old.txt)"

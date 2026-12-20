@@ -70,7 +70,11 @@ fn unlink(io: Io, root: Io.Dir, rel: []const u8) void {
 /// The upload's file and the thumbnail PHP may have made. Directories stay: removing an empty
 /// one could make a concurrent upload into it fail (2b spec, section 5).
 fn removeFiles(io: Io, root: Io.Dir, user_id: u64, name: []const u8) void {
-    if (!names.isValidName(name)) return;
+    if (!names.isValidName(name)) {
+        // The name comes from the database as it is: escaped, so that it stays on one line.
+        log.warn("left the file of a deleted upload: user {d}, name \"{f}\"", .{ user_id, std.zig.fmtString(name) });
+        return;
+    }
     var a: [160]u8 = undefined;
     var b: [160]u8 = undefined;
     if (storage_path.relativePath(&a, user_id, name)) |rel| unlink(io, root, rel) else |_| {}

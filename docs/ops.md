@@ -94,7 +94,7 @@ GRANT SELECT, INSERT, UPDATE ON upste.preferences TO 'zup'@'127.0.0.1';
   セッション Cookie は `HttpOnly; SameSite=Lax`。信頼する接続元が `X-Forwarded-Proto: https` を付けるときは `Secure` も付く。
 - 画面の応答には、`Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; ...` などを付ける。画面は外部のスクリプトや CDN を使わない。
 - **前段のプロキシで、画面の応答の `Referrer-Policy` を `no-referrer` に書き換えない。** ブラウザがフォーム送信に `Origin: null` を付け、zup が 403 で断るので、ログインもログアウトもできなくなる。
-- 削除は、行を消してから、ファイルと旧 PHP のサムネイルを消す。空になったディレクトリは残す。ファイルを消せなくても応答は成功になり、ログに `could not delete` の警告が出る。
+- 削除は、行を消してから、ファイルと旧 PHP のサムネイルを消す。空になったディレクトリは残す。ファイルを消せなくても応答は成功になり、ログに `could not delete` の警告が出る。zup が開かない形の名前の行は、全件削除で行だけが消え、`left the file of a deleted upload` の警告(利用者の ID と名前)が出る。
 - アップロードの日時は、システムの tzdata(`/usr/share/zoneinfo`)で変換する。将来の切り替えを列挙しない形式(`zic -b slim`)の tzdata では、夏時間のある地域の日時が UTC で表示される(Debian 系と、配布している Docker イメージは、列挙する形式)。
 
 ## ファイルの権限(旧 PHP と共存するために必須)
