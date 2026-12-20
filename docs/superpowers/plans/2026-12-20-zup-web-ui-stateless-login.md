@@ -1,14 +1,14 @@
-# zup 第2a段階の修正(ログイン前のセッションをなくす)実装計画
+# zup 第2a段階の修正(ログイン前のセッションをなくし、前段に頼る守りを zup に持たせる)実装計画
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** `GET /login` を大量に送られても他の人のログインフォームが 403 にならないようにし、1アカウントが持てるセッションを 16 件にする。
+**Goal:** `GET /login` を大量に送られても他の人のログインフォームが 403 にならないようにし、1アカウントのセッション、`POST /login` の大量送信、配信ファイルの sandbox を、前段の設定に頼らず zup が守る。
 
-**Architecture:** ログイン前はサーバーに何も残さない。ログインフォームは専用の Cookie(乱数)を出し、フォームのトークンは `HMAC-SHA256(起動時の鍵, その Cookie の値)` にする。セッションはログインの成功でだけ作り、1ユーザー 16 件、全体で 4096 件に抑える。
+**Architecture:** ログイン前はサーバーに何も残さない。ログインフォームは専用の Cookie(乱数)を出し、フォームのトークンは `HMAC-SHA256(起動時の鍵, その Cookie の値)` にする。セッションはログインの成功でだけ作り、1ユーザー 16 件、全体で 4096 件に抑える。`POST /login` は、接続元ごとの回数と、検証の順番待ちの数で抑える。配信ファイルの `Content-Security-Policy: sandbox` は zup が付ける。
 
 **Tech Stack:** Zig 0.17.1、`std.crypto.auth.hmac.sha2.HmacSha256`、`io.randomSecure`、POSIX sh + curl、Traefik v3.7(確認用)。
 
-**Spec:** `docs/superpowers/specs/2026-12-18-zup-web-ui-2a-design.md`(以下「2a 仕様」)。今回の改訂は第3〜6、8、14、15、17節。
+**Spec:** `docs/superpowers/specs/2026-12-18-zup-web-ui-2a-design.md`(以下「2a 仕様」)。今回の改訂は第3〜6、8、10、12、14、15、17、18節。
 
 ## この計画書の読み方
 
@@ -16,7 +16,7 @@
 - 変更は `diff -u` 形式(`a/` が現状、`b/` が変更後)。リポジトリの直下で `patch -p1` でも適用できる。行番号がずれていたら、文脈の行で位置を決める。
 - ビルドには `mysql.h` と `libmariadb` が要る。システムの既定の場所にない環境では `-Dmariadb-include=<dir>` と `-Dmariadb-libdir=<dir>` を付ける。以下では `"${OPT[@]}"` と書く(bash の配列。このセッションの環境では `source <scratchpad>/env.sh`)。
 - `scripts/e2e.sh` と `zig build test-db` は、先に `scripts/test-db.sh start`、終わったら `scripts/test-db.sh stop`(自分で起動した場合だけ止める)。
-- 件数の目安(着手前: 単体 160、`smoke.sh` 77、`e2e.sh` 75): 単体はタスク1 の後 **162** → タスク2 **164** → タスク3 **169** → タスク4 **167**(匿名セッションのテスト2件を消すため)。最後は `smoke.sh` **80**、`e2e.sh` **77**、`test-db` **19**、`docker-smoke.sh` **14**。
+- 件数の目安(着手前: 単体 160、`smoke.sh` 77、`e2e.sh` 75): 単体はタスク1 の後 **162** → 2 **164** → 3 **169** → 4 **167**(匿名セッションのテスト2件を消すため)→ 5 **169** → 6 **172** → 7 **174** → 8 **175**。最後は `smoke.sh` **86**、`e2e.sh` **80**、`test-db` **19**、`docker-smoke.sh` **14**。
 
 ## Global Constraints
 
@@ -28,8 +28,11 @@
 - セッションは、**ログインに成功したときだけ**作る。アイドル `SESSION_LIFETIME` 分、絶対 24 時間。1ユーザー 16 件(超える分は、そのユーザーの最も長く使っていないもの)、全体で 4096 件(期限切れを掃いてから、最も古いもの)。
 - ログイン前のトークン: `base64url(HMAC-SHA256(K, ログイン前の Cookie の値))`。`K` は起動時に `io.randomSecure` で作る 32 バイトで、メモリだけ。期限なし。比較は定数時間。
 - `POST /login` は、ログイン前の Cookie が**ちょうど1つ**、正しい形で、`csrf` が一致しなければ 403。403 は試行の制限に数えない。`Origin` の確認、試行の制限、ダミーのハッシュ、同時検証数の上限は変えない。
+- `POST /login` の判定の順は、(1) 本文と `Origin` と CSRF、(2) 接続元ごとに 60 秒で `LOGIN_RATE_LIMIT` 回(既定 20、1〜10000。成功も数え、戻さない)、(3) 順番待ち(同時に検証する数 + 32。満杯なら 503、`Retry-After: 5`、`The server is busy. Please try again in a few seconds.`)、(4) メールと接続元の組で 60 秒に 5 回。断るときは、入力されたメールを入れてフォームを再表示する。
+- 接続元は、IPv4 ならそのアドレス(IPv6 形式の IPv4 を含む)、IPv6 なら /64。記録の表は、満杯なら記録せずに通す。
+- 配信の応答には `Content-Security-Policy: sandbox` を常に付ける(206 と `HEAD` も)。zup が決める種類が `application/pdf`、`video/*`、`audio/*` のものは除く。設定は設けない。
 - ログアウトは変えない(セッションの Cookie と、セッションごとのトークン)。
-- CSP などの応答ヘッダ、アップロードと配信の挙動、DB の権限は変えない。CI のジョブ名も変えない。
+- 画面の応答ヘッダ、アップロードの挙動、DB の権限は変えない。CI のジョブ名も変えない。
 - 検証していないことは、文書に「未検証」と書く。
 
 ## Review Focus
@@ -37,9 +40,9 @@
 仕様が暗黙に求めていて、人が踏みやすいもの。各行のテストは、担当のタスクに入れてある。
 
 1. **初回に、2つのタブで同時にログイン画面を開く**(どちらも Cookie なし): ブラウザに残るのは後の Cookie。先のタブの送信は 403 で、「ログイン画面に戻る」案内が出て、読み込み直せば通る。タスク3の `two first visits at once…`。
-2. **`HEAD /login`**(監視やリンクの確認): 200 で、サーバーに何も残らない。タスク3の `HEAD on the login page stores nothing`。
-3. **ログインしたまま再起動した(または期限が切れた)ブラウザがログイン画面を開く**: 古いセッションの Cookie を消し、同じ応答でフォーム用の Cookie を出す(`Set-Cookie` が2つ)。タスク3の単体テストと smoke。
-4. **壊れた形、長さ違い、2回届くログイン前の Cookie**: 使わずに 403。次の `GET /login` が作り直す。タスク3の `a form without the right token, cookie or origin is refused`。
+2. **IPv6 の形で届く IPv4(`::ffff:…`)と、アドレスでないクライアント IP**: /64 に切ると IPv4 全体が1つの接続元になる。切らずに扱う。タスク5の `sourceKey…`。
+3. **大文字や二重の拡張子**(`clip.MP4`、`a.pdf.html`): 最後の拡張子を、大小を区別せずに見る。タスク8の `sandboxed…` と smoke。
+4. **DB の障害などでログインが途中で終わる**: 順番待ちの枠を返す。返し忘れると、しばらくして全員が 503 になる。タスク7の `a place in the line is given back however the sign-in ends`。
 5. **上限に数える中に、まだ掃かれていない期限切れがある**: 生きているセッションを押し出さない。タスク1の `an expired session does not count against the per-user cap`。
 
 ---
@@ -1311,46 +1314,814 @@ git commit -m "refactor: drop the anonymous sessions from the store" -m "Co-Auth
 
 ---
 
-### Task 5: 文書、前段のレート制限、全体の確認
+### Task 5: 接続元のキー
 
 **Files:**
-- Modify: `docs/ops.md`, `docs/docker.md`, `deploy/docker/compose.example.yml`
+- Modify: `src/web/throttle.zig`
 
 **Interfaces:**
-- Consumes: タスク3の Cookie 名、タスク1の上限。
-- Produces: なし。
+- Consumes: `proxy.parseAddr(text) !proxy.Addr`(`[16]u8`。IPv4 は `::ffff:a.b.c.d`)。
+- Produces: `throttle.sourceKey(client_ip: []const u8) throttle.Key`、`throttle.Limiter.max: u32`(既定 `max_attempts`)。
 
-2a 仕様の第17節は「`POST /login` の前段のレート制限を、外部に公開する条件にする」「運用文書に書く」とし、ASVS 5.0 7.1.2 に沿って同時セッション数の上限も文書に書く。compose の例へのラベルの追加は、仕様が求める文書化を、例でも満たすためのもの。
+- [ ] **Step 1: 失敗するテストを書く**
 
-- [ ] **Step 1: 文書と compose の例を変える**
+```diff
+--- a/src/web/throttle.zig
++++ b/src/web/throttle.zig
+@@ -92,6 +92,36 @@
+     }
+ };
+ 
++test "sourceKey: an IPv4 address is itself, IPv6 is grouped by /64" {
++    const eq = struct {
++        fn f(a: []const u8, b: []const u8) bool {
++            return std.mem.eql(u8, &sourceKey(a), &sourceKey(b));
++        }
++    }.f;
++    try std.testing.expect(eq("203.0.113.7", "203.0.113.7"));
++    try std.testing.expect(!eq("203.0.113.7", "203.0.113.8"));
++    // eight hex groups is how `proxy.format` writes an IPv6 address
++    try std.testing.expect(eq("2001:db8:1:2:3:4:5:6", "2001:db8:1:2:ffff:ffff:ffff:ffff"));
++    try std.testing.expect(eq("2001:db8:1:2:3:4:5:6", "2001:db8:1:2::1"));
++    try std.testing.expect(!eq("2001:db8:1:2:3:4:5:6", "2001:db8:1:3:3:4:5:6"));
++    // IPv4 written as IPv6 is that IPv4 address: cut to 64 bits, all of IPv4 would be one source
++    try std.testing.expect(eq("::ffff:203.0.113.7", "203.0.113.7"));
++    try std.testing.expect(!eq("::ffff:203.0.113.8", "::ffff:203.0.113.7"));
++    // what is not an address stands for itself
++    try std.testing.expect(eq("unknown", "unknown"));
++    try std.testing.expect(!eq("unknown", "unknowm"));
++}
++
++test "a limiter can allow another number of attempts" {
++    var l = Limiter.init(std.testing.allocator);
++    defer l.deinit();
++    l.max = 2;
++    const key = sourceKey("203.0.113.7");
++    try std.testing.expect(l.tryAcquire(std.testing.io, 0, key) == null);
++    try std.testing.expect(l.tryAcquire(std.testing.io, 0, key) == null);
++    try std.testing.expectEqual(@as(?u32, 60), l.tryAcquire(std.testing.io, 0, key));
++}
++
+ fn failTimes(l: *Limiter, n: u32, now_ms: i64, key: Key) void {
+     var i: u32 = 0;
+     while (i < n) : (i += 1) _ = l.tryAcquire(std.testing.io, now_ms, key);
+```
+
+- [ ] **Step 2: 失敗を確認する**
+
+Run: `zig build test --summary all "${OPT[@]}" 2>&1 | grep -E "^src/.*error|Build Summary"`
+Expected: コンパイルエラー(`use of undeclared identifier 'sourceKey'`)
+
+- [ ] **Step 3: 実装する**
+
+```diff
+--- a/src/web/throttle.zig
++++ b/src/web/throttle.zig
+@@ -5,6 +5,7 @@
+ const std = @import("std");
+ const Io = std.Io;
+ const Sha256 = std.crypto.hash.sha2.Sha256;
++const proxy = @import("../proxy.zig");
+ 
+ pub const max_attempts: u32 = 5;
+ pub const window_ms: i64 = 60 * 1000;
+@@ -25,8 +26,27 @@
+     return out;
+ }
+ 
++/// Where a request comes from, as a limiter key: an IPv4 address as it is, an IPv6 address cut to
++/// its /64 (one user may use any address inside it), and text that is not an address as it is.
++pub fn sourceKey(client_ip: []const u8) Key {
++    var h = Sha256.init(.{});
++    if (proxy.parseAddr(client_ip)) |a| {
++        const v4 = std.mem.allEqual(u8, a[0..10], 0) and a[10] == 0xff and a[11] == 0xff;
++        h.update("address");
++        h.update(a[0..if (v4) a.len else 8]);
++    } else |_| {
++        h.update("text");
++        h.update(client_ip);
++    }
++    var out: Key = undefined;
++    h.final(&out);
++    return out;
++}
++
+ pub const Limiter = struct {
+     gpa: std.mem.Allocator,
++    /// Attempts one key may make in a window.
++    max: u32 = max_attempts,
+     mutex: Io.Mutex = .init,
+     map: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
+ 
+@@ -52,7 +72,7 @@
+                 e.* = .{ .count = 1, .start_ms = now_ms };
+                 return null;
+             }
+-            if (e.count < max_attempts) {
++            if (e.count < self.max) {
+                 e.count += 1;
+                 return null;
+             }
+```
+
+- [ ] **Step 4: 通ることを確認する**
+
+Run: `zig fmt --check src build.zig && zig build test --summary all "${OPT[@]}" 2>&1 | grep -E "^error: '|Build Summary"`
+Expected: `169/169 tests passed`
+
+- [ ] **Step 5: コミットする**
+
+```sh
+git add src/web/throttle.zig
+git commit -m "feat: key a sign-in source by its IPv4 address or IPv6 /64" -m "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 6: 接続元ごとの `POST /login` の制限
+
+**Files:**
+- Modify: `src/config.zig`, `src/web/ui.zig`, `scripts/e2e.sh`, `deploy/zup.env.example`, `deploy/docker/zup.env.example`
+
+**Interfaces:**
+- Consumes: タスク5の `throttle.sourceKey`、`Limiter.max`。
+- Produces: `Config.login_rate_limit: u32`(`LOGIN_RATE_LIMIT`)、`State.sources: throttle.Limiter`、`Ui(Db).tooMany(arena, token, email, seconds)`。`throttle.keyFor` の第2引数には、クライアント IP の文字列ではなく `&sourceKey(...)` を渡す。
+
+- [ ] **Step 1: 実サーバーのテストを書く**
+
+`e2e.sh` の本体のサーバーは、同じ接続元から 60 秒に 20 回前後の `POST /login` を送るので、上限を大きくする。上限の確認は、小さい値で起動した別のサーバーで行う。
+
+```diff
+--- a/scripts/e2e.sh
++++ b/scripts/e2e.sh
+@@ -39,6 +39,7 @@
+ 
+ env DB_CONNECTION=mysql DB_HOST=127.0.0.1 DB_PORT=13306 DB_DATABASE=upste DB_USERNAME=zup DB_PASSWORD=zup-test-pw \
+     UPLOAD_URL="http://files.localhost:$PORT" STORAGE_PATH="$ST" LISTEN="127.0.0.1:$PORT" PER_UPLOAD_LIMIT=1 \
++    LOGIN_RATE_LIMIT=1000 \
+     "$BIN" > "$WORK/server.log" 2>&1 &
+ PID=$!
+ wait_for_port "$PORT" || { cat "$WORK/server.log"; exit 1; }
+@@ -195,6 +196,13 @@
+ curl -s -m 5 -o /dev/null -b "$JAR" -H "$H" -H "X-Forwarded-For: 9.7.4.1" -H "Cookie: zup_session=$SES" "$U/$OWN"
+ check "after logout the owner counts again" "1" "$(($(own_views) - b))"
+ 
++# One source may post the sign-in form only so often (spec 2a, section 6, step 4).
++start_extra 18086 LOGIN_RATE_LIMIT=2
++check "source limit: the first post is answered" "401 " "$(ui_login "$WORK/ui-jar-l" l1@example.com bad 18086)"
++check "source limit: so is the second" "401 " "$(ui_login "$WORK/ui-jar-l" l2@example.com bad 18086)"
++check "source limit: the third is refused, right password or not" "429 " "$(ui_login "$WORK/ui-jar-l" web@example.com 'correct horse' 18086)"
++stop_extra
++
+ # Cookie flags follow the trust in the proxy; the prefix moves the UI.
+ check_contains "trusted proxy, https: the cookie is Secure" "; Secure" "$(hdrs -H 'X-Forwarded-Proto: https' "$U/login")"
+ # Over https the cookie is "__Host-"; curl's jar is not used (the test connection itself is http).
+```
+
+- [ ] **Step 2: 失敗を確認する**
+
+Run: `scripts/test-db.sh start && zig build --release=safe "${OPT[@]}" && scripts/e2e.sh 2>&1 | grep -E "^FAIL|expected|actual|passed"`
+Expected: `79 passed, 1 failed`。`source limit: the third is refused…`(expected `429 ` / actual `303 /`)
+
+- [ ] **Step 3: 単体テストを書く**
+
+```diff
+--- a/src/config.zig
++++ b/src/config.zig
+@@ -267,6 +267,12 @@
+     try std.testing.expectEqualStrings("", d.ui_base_path);
+     try std.testing.expectEqual(@as(u6, 10), d.password_hash_rounds);
+     try std.testing.expectEqual(@as(u32, 120), d.session_lifetime_min);
++    try std.testing.expectEqual(@as(u32, 20), d.login_rate_limit);
++    try std.testing.expectEqual(@as(u32, 5), (try loadWith(arena, "LOGIN_RATE_LIMIT=5\n")).login_rate_limit);
++    try std.testing.expectEqual(@as(u32, 10000), (try loadWith(arena, "LOGIN_RATE_LIMIT=10000\n")).login_rate_limit);
++    for ([_][]const u8{ "LOGIN_RATE_LIMIT=0\n", "LOGIN_RATE_LIMIT=10001\n", "LOGIN_RATE_LIMIT=many\n" }) |bad| {
++        try std.testing.expectError(error.InvalidSetting, loadWith(arena, bad));
++    }
+     try std.testing.expectEqualStrings("uPste", d.site_name);
+     try std.testing.expectEqualStrings("Me", d.owner_name);
+     try std.testing.expectEqualStrings("me@example.com", d.owner_email);
+```
+
+```diff
+--- a/src/web/ui.zig
++++ b/src/web/ui.zig
+@@ -815,6 +815,67 @@
+     try testing.expectEqual(http.Status.see_other, later.status); // the same form still works
+ }
+ 
++test "one source may post only LOGIN_RATE_LIMIT times a window, successes included" {
++    var fx: Fx = undefined;
++    try fx.setup("");
++    defer fx.deinit();
++    fx.cfg.login_rate_limit = 3;
++    fx.state.deinit();
++    fx.state = try State.init(testing.allocator, testing.io, &fx.cfg);
++    const page = try fx.loginPage("/login", t0);
++    const good = try fx.form(page.token, "me%40example.com", "correct+horse");
++    const bad = try fx.form(page.token, "me%40example.com", "wrong");
++    // refused before the password matters: not counted
++    try testing.expectEqual(http.Status.forbidden, (try fx.post("/login", "x=1", page.cookie, t0)).status);
++    try testing.expectEqual(http.Status.see_other, (try fx.post("/login", good, page.cookie, t0)).status);
++    try testing.expectEqual(http.Status.unauthorized, (try fx.post("/login", bad, page.cookie, t0)).status);
++    try testing.expectEqual(http.Status.unauthorized, (try fx.post("/login", bad, page.cookie, t0)).status);
++    const r = try fx.post("/login", good, page.cookie, t0 + 1000);
++    try testing.expectEqual(http.Status.too_many_requests, r.status);
++    try testing.expectEqualStrings("59", r.retry_after.?);
++    try testing.expect(has(r.body, "Too many login attempts. Please try again in 59 seconds."));
++    try testing.expect(has(r.body, "value=\"me@example.com\""));
++    try testing.expect(r.set_cookie == null);
++    // another source is not affected, and the window ends
++    const other = try fx.call(.{ .method = .POST, .path = "/login", .host = host, .cookie = page.cookie, .client_ip = "198.51.100.9", .body = good }, t0 + 1000);
++    try testing.expectEqual(http.Status.see_other, other.status);
++    try testing.expectEqual(http.Status.see_other, (try fx.post("/login", good, page.cookie, t0 + 61_000)).status);
++}
++
++test "a refused source leaves nothing in the table of emails" {
++    var fx: Fx = undefined;
++    try fx.setup("");
++    defer fx.deinit();
++    fx.state.sources.max = 1;
++    const page = try fx.loginPage("/login", t0);
++    try testing.expectEqual(http.Status.unauthorized, (try fx.post("/login", try fx.form(page.token, "a%40example.com", "x"), page.cookie, t0)).status);
++    try testing.expectEqual(http.Status.too_many_requests, (try fx.post("/login", try fx.form(page.token, "b%40example.com", "x"), page.cookie, t0)).status);
++    try testing.expectEqual(@as(usize, 1), fx.state.throttle.map.count());
++}
++
++test "an IPv6 source is its /64, for both limits" {
++    var fx: Fx = undefined;
++    try fx.setup("");
++    defer fx.deinit();
++    const page = try fx.loginPage("/login", t0);
++    const bad = try fx.form(page.token, "me%40example.com", "wrong");
++    const From = struct {
++        fn post(f: *Fx, body: []const u8, cookie: []const u8, ip: []const u8) !http.Status {
++            return (try f.call(.{ .method = .POST, .path = "/login", .host = host, .cookie = cookie, .client_ip = ip, .body = body }, t0)).status;
++        }
++    };
++    // five failures from five addresses of one /64: the sixth is refused
++    for ([_][]const u8{ "2001:db8:1:2::1", "2001:db8:1:2::2", "2001:db8:1:2::3", "2001:db8:1:2::4", "2001:db8:1:2::5" }) |ip| {
++        try testing.expectEqual(http.Status.unauthorized, try From.post(&fx, bad, page.cookie, ip));
++    }
++    try testing.expectEqual(http.Status.too_many_requests, try From.post(&fx, bad, page.cookie, "2001:db8:1:2:ffff::9"));
++    try testing.expectEqual(http.Status.unauthorized, try From.post(&fx, bad, page.cookie, "2001:db8:1:3::1"));
++    // and the /64 is one source
++    fx.state.sources.max = 6;
++    const other = try fx.form(page.token, "nobody%40example.com", "wrong");
++    try testing.expectEqual(http.Status.too_many_requests, try From.post(&fx, other, page.cookie, "2001:db8:1:2::77"));
++}
++
+ test "a right password for an account that may not sign in is told why (and a wrong one is not)" {
+     var fx: Fx = undefined;
+     try fx.setup("");
+```
+
+- [ ] **Step 4: 失敗を確認する**
+
+Run: `zig build test --summary all "${OPT[@]}" 2>&1 | grep -E "^src/.*error|Build Summary"`
+Expected: コンパイルエラー(`no field named 'login_rate_limit'` と `'sources'`)
+
+- [ ] **Step 5: 実装し、設定の例に足す**
+
+```diff
+--- a/src/config.zig
++++ b/src/config.zig
+@@ -36,6 +36,8 @@
+     password_hash_rounds: u6 = 10,
+     /// Idle lifetime of a UI session in minutes (`SESSION_LIFETIME`).
+     session_lifetime_min: u32 = 120,
++    /// Sign-in posts one source may send in a minute (`LOGIN_RATE_LIMIT`, spec 2a, section 6).
++    login_rate_limit: u32 = 20,
+     site_name: []const u8 = "uPste",
+     owner_name: []const u8 = "Me",
+     owner_email: []const u8 = "me@example.com",
+@@ -96,6 +98,7 @@
+     const ui_base_path = try parseUiBasePath(arena, lookup.get("UI_BASE_PATH"));
+     const password_hash_rounds = try parseBounded(u6, lookup.get("PASSWORD_HASH_ROUNDS"), 10, 4, 31);
+     const session_lifetime_min = try parseBounded(u32, lookup.get("SESSION_LIFETIME"), 120, 1, 1440);
++    const login_rate_limit = try parseBounded(u32, lookup.get("LOGIN_RATE_LIMIT"), 20, 1, 10000);
+     const site_name = try parseText(arena, lookup.get("SITE_NAME"), "uPste", 1, 100);
+     const owner_name = try parseText(arena, lookup.get("OWNER_NAME"), "Me", 1, 255);
+     const owner_email = try parseText(arena, lookup.get("OWNER_EMAIL"), "me@example.com", 1, 255);
+@@ -122,6 +125,7 @@
+         .ui_base_path = ui_base_path,
+         .password_hash_rounds = password_hash_rounds,
+         .session_lifetime_min = session_lifetime_min,
++        .login_rate_limit = login_rate_limit,
+         .site_name = site_name,
+         .owner_name = owner_name,
+         .owner_email = owner_email,
+```
+
+```diff
+--- a/src/web/ui.zig
++++ b/src/web/ui.zig
+@@ -128,7 +128,10 @@
+ /// What the UI keeps in memory. Created once at startup.
+ pub const State = struct {
+     sessions: session.Store,
++    /// Failed sign-ins per (email, source).
+     throttle: throttle.Limiter,
++    /// Sign-in posts per source, whatever they name.
++    sources: throttle.Limiter,
+     assets: assets.Table,
+     /// Verified against when the email is unknown, so that the time does not tell whether it exists.
+     dummy_hash: password.Hash,
+@@ -147,6 +150,7 @@
+             .login_key = login_key,
+             .sessions = session.Store.init(gpa, @as(i64, cfg.session_lifetime_min) * 60 * 1000),
+             .throttle = throttle.Limiter.init(gpa),
++            .sources = .{ .gpa = gpa, .max = cfg.login_rate_limit },
+             .assets = assets.Table.init(),
+             .dummy_hash = try password.hash(io, "zup dummy password", cfg.password_hash_rounds),
+             .verify_slots = .{ .permits = @max(2, std.Thread.getCpuCount() catch 2) },
+@@ -156,6 +160,7 @@
+     pub fn deinit(self: *State) void {
+         self.sessions.deinit();
+         self.throttle.deinit();
++        self.sources.deinit();
+     }
+ 
+     /// Is the visitor with this `Cookie` header the signed-in owner of an upload? Used to not count
+@@ -360,14 +365,14 @@
+ 
+             const email = (try forms.field(arena, req.body, "email")) orelse "";
+             const pw = (try forms.field(arena, req.body, "password")) orelse "";
+-            const key = throttle.keyFor(email, req.client_ip);
++            // First what the source may send at all: it never reaches the database, the password
++            // check or the table below (spec section 18).
++            const source = throttle.sourceKey(req.client_ip);
++            if (self.state.sources.tryAcquire(self.io, now_ms, source)) |seconds| return self.tooMany(arena, &token, email, seconds);
++            const key = throttle.keyFor(email, &source);
+             // The attempt is counted here, before the password is checked: attempts still in flight
+             // count against the limit too.
+-            if (self.state.throttle.tryAcquire(self.io, now_ms, key)) |seconds| {
+-                var r = try self.loginAgain(arena, &token, email, .too_many_requests, try std.fmt.allocPrint(arena, "Too many login attempts. Please try again in {d} seconds.", .{seconds}));
+-                r.retry_after = try std.fmt.allocPrint(arena, "{d}", .{seconds});
+-                return r;
+-            }
++            if (self.state.throttle.tryAcquire(self.io, now_ms, key)) |seconds| return self.tooMany(arena, &token, email, seconds);
+ 
+             const found: ?model.LoginUser = if (email.len == 0 or email.len > max_email_len or pw.len > max_password_len)
+                 null
+@@ -422,6 +427,12 @@
+             return password.verify(stored, pw);
+         }
+ 
++        fn tooMany(self: Self, arena: Allocator, token: *const session.Token, email: []const u8, seconds: u32) !Response {
++            var r = try self.loginAgain(arena, token, email, .too_many_requests, try std.fmt.allocPrint(arena, "Too many login attempts. Please try again in {d} seconds.", .{seconds}));
++            r.retry_after = try std.fmt.allocPrint(arena, "{d}", .{seconds});
++            return r;
++        }
++
+         fn loginAgain(self: Self, arena: Allocator, token: *const session.Token, email: []const u8, status: http.Status, text: []const u8) !Response {
+             return .{ .status = status, .body = try pages.login(arena, self.ctx(), .{
+                 .csrf = token,
+```
+
+```diff
+--- a/deploy/zup.env.example
++++ b/deploy/zup.env.example
+@@ -29,6 +29,9 @@
+ #PASSWORD_HASH_ROUNDS=10
+ # Idle lifetime of a UI session, minutes (1-1440). Sessions live in memory: a restart signs everybody out.
+ #SESSION_LIFETIME=120
++# Sign-in posts one source (IPv4 address or IPv6 /64) may send per minute. Behind a proxy TRUSTED_PROXIES
++# must be right, or every visitor counts as the same source.
++#LOGIN_RATE_LIMIT=20
+ #SITE_NAME=uPste
+ #OWNER_NAME=Me
+ #OWNER_EMAIL=me@example.com
+```
+
+```diff
+--- a/deploy/docker/zup.env.example
++++ b/deploy/docker/zup.env.example
+@@ -25,6 +25,9 @@
+ UI_BASE_PATH=/z
+ #PASSWORD_HASH_ROUNDS=10
+ #SESSION_LIFETIME=120
++# Sign-in posts one source (IPv4 address or IPv6 /64) may send per minute. Behind a proxy TRUSTED_PROXIES
++# must be right, or every visitor counts as the same source.
++#LOGIN_RATE_LIMIT=20
+ #SITE_NAME=uPste
+ #OWNER_NAME=Me
+ #OWNER_EMAIL=me@example.com
+```
+
+- [ ] **Step 6: 通ることを確認する**
+
+Run: `zig fmt --check src build.zig && zig build test --summary all "${OPT[@]}" 2>&1 | grep -E "^error: '|Build Summary"`
+Expected: `172/172 tests passed`
+
+Run: `zig build --release=safe "${OPT[@]}" && scripts/e2e.sh 2>&1 | grep -E "^FAIL|passed"`
+Expected: `80 passed, 0 failed`
+
+Run: `zig build dev-build "${OPT[@]}" && scripts/smoke.sh 2>&1 | grep -E "^FAIL|passed"`
+Expected: `80 passed, 0 failed`
+
+- [ ] **Step 7: コミットする**
+
+```sh
+git add src/config.zig src/web/ui.zig scripts/e2e.sh deploy/zup.env.example deploy/docker/zup.env.example
+git commit -m "fix: limit how often one source may post the sign-in form" -m "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 7: パスワード検証の順番待ちの上限
+
+**Files:**
+- Modify: `src/web/ui.zig`
+
+**Interfaces:**
+- Consumes: タスク6の `loginSubmit`、既存の `State.verify_slots`。
+- Produces: `State.max_places: u32`(同時に検証する数 + 32)、`State.verify_places: std.atomic.Value(u32)`。
+
+枠は、接続元の制限の後、メールの表の前に取り、リクエストが終わるまで持つ(成功時の再ハッシュも bcrypt なので、その分も数える)。
+
+- [ ] **Step 1: 失敗するテストを書く**
+
+```diff
+--- a/src/web/ui.zig
++++ b/src/web/ui.zig
+@@ -1097,6 +1097,59 @@
+     try testing.expectEqual(@as(usize, 1), fx.state.verify_slots.permits);
+ }
+ 
++test "the line for a password check has an end: 503, and the email is not counted" {
++    var fx: Fx = undefined;
++    try fx.setup("");
++    defer fx.deinit();
++    // one place for each check that may run, and 32 to wait in
++    try testing.expectEqual(@as(u32, @intCast(fx.state.verify_slots.permits)) + 32, fx.state.max_places);
++    fx.state.max_places = 1;
++    const page = try fx.loginPage("/login", t0);
++    const Second = struct {
++        fx: *Fx,
++        body: []const u8,
++        cookie: []const u8,
++        answer: ?Response = null,
++
++        // Runs while the first request looks up its user, so that one holds the only place.
++        fn send(ctx: *anyopaque) void {
++            const s: *@This() = @ptrCast(@alignCast(ctx));
++            s.answer = s.fx.post("/login", s.body, s.cookie, t0) catch unreachable;
++        }
++    };
++    var second: Second = .{ .fx = &fx, .body = try fx.form(page.token, "other%40example.com", "x"), .cookie = page.cookie };
++    fx.db.during_find_login = .{ .ctx = &second, .run = Second.send };
++    const first = try fx.post("/login", try fx.form(page.token, "me%40example.com", "bad"), page.cookie, t0);
++    try testing.expectEqual(http.Status.unauthorized, first.status);
++    const r = second.answer.?;
++    try testing.expectEqual(http.Status.service_unavailable, r.status);
++    try testing.expectEqualStrings("5", r.retry_after.?);
++    try testing.expect(has(r.body, "The server is busy. Please try again in a few seconds."));
++    try testing.expect(has(r.body, "value=\"other@example.com\""));
++    try testing.expectEqual(@as(usize, 1), fx.state.throttle.map.count()); // the first one only
++}
++
++test "a place in the line is given back however the sign-in ends" {
++    var fx: Fx = undefined;
++    try fx.setup("");
++    defer fx.deinit();
++    fx.state.max_places = 1;
++    const page = try fx.loginPage("/login", t0);
++    const good = try fx.form(page.token, "me%40example.com", "correct+horse");
++    const bad = try fx.form(page.token, "me%40example.com", "bad");
++
++    fx.db.fail_find_login_once = error.ConnectionLost;
++    try testing.expectError(error.ConnectionLost, fx.post("/login", good, page.cookie, t0));
++    fx.db.logins.items[0].banned = true;
++    try testing.expectEqual(http.Status.forbidden, (try fx.post("/login", good, page.cookie, t0)).status);
++    fx.db.logins.items[0].banned = false;
++    try testing.expectEqual(http.Status.see_other, (try fx.post("/login", good, page.cookie, t0)).status);
++    // five wrong passwords, then the refusal by the table of emails
++    for (0..5) |_| try testing.expectEqual(http.Status.unauthorized, (try fx.post("/login", bad, page.cookie, t0)).status);
++    try testing.expectEqual(http.Status.too_many_requests, (try fx.post("/login", bad, page.cookie, t0)).status);
++    try testing.expectEqual(@as(u32, 0), fx.state.verify_places.load(.monotonic));
++}
++
+ test "a database failure while signing in is the caller's error, and nothing is recorded" {
+     var fx: Fx = undefined;
+     try fx.setup("");
+```
+
+- [ ] **Step 2: 失敗を確認する**
+
+Run: `zig build test --summary all "${OPT[@]}" 2>&1 | grep -E "^src/.*error|Build Summary"`
+Expected: コンパイルエラー(`no field named 'max_places'`)
+
+- [ ] **Step 3: 実装する**
+
+```diff
+--- a/src/web/ui.zig
++++ b/src/web/ui.zig
+@@ -54,6 +54,9 @@
+ const msg_not_activated = "Your account has not been approved yet. You will be notified via email when your account status changes.";
+ const msg_banned = "You have been banned. Contact an admin if you believe that this is an error.";
+ const msg_logged_out = "You have been logged out.";
++/// Password checks that may wait for a slot; past them a sign-in is turned away (spec section 6).
++const max_verify_queue: u32 = 32;
++const msg_busy = "The server is busy. Please try again in a few seconds.";
+ const msg_form_expired = "The form could not be verified. Your session may have expired: go back to the login page and try again.";
+ 
+ const max_email_len = 255;
+@@ -140,12 +143,16 @@
+     /// One permit per password check that may run at the same time. Anyone can ask for a check,
+     /// and bcrypt is costly on purpose: without a bound they would starve the file serving.
+     verify_slots: Io.Semaphore,
++    /// Sign-ins being checked or waiting for a slot, and how many there may be.
++    verify_places: std.atomic.Value(u32) = .init(0),
++    max_places: u32,
+     /// Makes the login forms' tokens (spec section 8). New at every start.
+     login_key: csrf.LoginKey,
+ 
+     pub fn init(gpa: Allocator, io: Io, cfg: *const Config) !State {
+         var login_key: csrf.LoginKey = undefined;
+         try io.randomSecure(&login_key);
++        const slots = @max(2, std.Thread.getCpuCount() catch 2);
+         return .{
+             .login_key = login_key,
+             .sessions = session.Store.init(gpa, @as(i64, cfg.session_lifetime_min) * 60 * 1000),
+@@ -153,7 +160,8 @@
+             .sources = .{ .gpa = gpa, .max = cfg.login_rate_limit },
+             .assets = assets.Table.init(),
+             .dummy_hash = try password.hash(io, "zup dummy password", cfg.password_hash_rounds),
+-            .verify_slots = .{ .permits = @max(2, std.Thread.getCpuCount() catch 2) },
++            .verify_slots = .{ .permits = slots },
++            .max_places = @as(u32, @intCast(slots)) + max_verify_queue,
+         };
+     }
+ 
+@@ -163,6 +171,17 @@
+         self.sources.deinit();
+     }
+ 
++    /// Takes a place in the line for a password check; false when it is full.
++    fn takePlace(self: *State) bool {
++        if (self.verify_places.fetchAdd(1, .monotonic) < self.max_places) return true;
++        self.leavePlace();
++        return false;
++    }
++
++    fn leavePlace(self: *State) void {
++        _ = self.verify_places.fetchSub(1, .monotonic);
++    }
++
+     /// Is the visitor with this `Cookie` header the signed-in owner of an upload? Used to not count
+     /// the owner's own views (spec section 11). Reads only: the idle timer is not renewed and the
+     /// database is not asked.
+@@ -369,6 +388,14 @@
+             // check or the table below (spec section 18).
+             const source = throttle.sourceKey(req.client_ip);
+             if (self.state.sources.tryAcquire(self.io, now_ms, source)) |seconds| return self.tooMany(arena, &token, email, seconds);
++            // Then a place in the line for the password check. Waiting has an end: a flood from
++            // many sources is turned away instead of piling up.
++            if (!self.state.takePlace()) {
++                var r = try self.loginAgain(arena, &token, email, .service_unavailable, msg_busy);
++                r.retry_after = "5";
++                return r;
++            }
++            defer self.state.leavePlace();
+             const key = throttle.keyFor(email, &source);
+             // The attempt is counted here, before the password is checked: attempts still in flight
+             // count against the limit too.
+```
+
+- [ ] **Step 4: 通ることを確認する**
+
+Run: `zig fmt --check src build.zig && zig build test --summary all "${OPT[@]}" 2>&1 | grep -E "^error: '|Build Summary"`
+Expected: `174/174 tests passed`
+
+- [ ] **Step 5: 変異で、テストが落ちることを確認する**
+
+次を1つずつ入れて単体テストを実行し、**失敗することを確認して、手で戻す**。
+
+| 変異 | 落ちるテスト |
+|---|---|
+| `ui.zig`: `defer self.state.leavePlace();` を消す | `a place in the line is given back however the sign-in ends` |
+| `ui.zig`: `takePlace` の `< self.max_places` を `< 1000` にする | `the line for a password check has an end…` |
+| `ui.zig`: `self.state.sources.tryAcquire(...)` の行を消す | `one source may post only…`、`a refused source…`、`an IPv6 source is its /64…` |
+| `throttle.zig`: `if (v4) a.len else 8` を `if (v4) a.len else a.len` にする | `sourceKey…`、`an IPv6 source is its /64…` |
+
+戻した後の Run: `zig fmt --check src build.zig && zig build test --summary all "${OPT[@]}" 2>&1 | grep -E "^error: '|Build Summary"`
+Expected: `174/174 tests passed`
+
+- [ ] **Step 6: コミットする**
+
+```sh
+git add src/web/ui.zig
+git commit -m "fix: turn a sign-in away when too many password checks are waiting" -m "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 8: 配信ファイルの sandbox を zup が付ける
+
+**Files:**
+- Modify: `src/download.zig`, `src/server.zig`, `scripts/smoke.sh`, `deploy/docker/compose.example.yml`
+
+**Interfaces:**
+- Consumes: `download.contentTypeFor(ext)`、`names.extensionOf(name)`。
+- Produces: `download.sandboxed(name: []const u8) bool`。
+
+- [ ] **Step 1: 実サーバーのテストを書く**
+
+```diff
+--- a/scripts/smoke.sh
++++ b/scripts/smoke.sh
+@@ -167,6 +167,17 @@
+ STALE=$(printf 'A%.0s' $(seq 43))
+ check "a stale session cookie is dropped and the form cookie set, in one answer" "2" "$(hdrs -H "Cookie: zup_session=$STALE" "$U/login" | grep -c '^set-cookie: ')"
+ 
++# Served files are sandboxed by zup itself (spec 2a, section 18), except PDF, video and audio.
++up() { printf '%s\n' "$1" > "$WORK/up"; curl -s -m 5 -F key=devkey -F "file=@$WORK/up;filename=$1" "$U/api/upload" | sed 's/.*"url":"[^"]*\/\([^"\/]*\)".*/\1/'; }
++sandboxed() { hdrs "$@" | grep -c -x 'content-security-policy: sandbox'; }
++PAGE=$(up page.html)
++check "an uploaded page is sandboxed" "1" "$(sandboxed "$U/$PAGE")"
++check "on a range request too" "1" "$(sandboxed -H 'Range: bytes=0-1' "$U/$PAGE")"
++check "and on HEAD" "1" "$(sandboxed -I "$U/$PAGE")"
++check "so is an image" "1" "$(sandboxed "$U/$(up pic.png)")"
++check "a PDF is not sandboxed" "0" "$(sandboxed "$U/$(up doc.pdf)")"
++check "nor is a video, whatever the case of its extension" "0" "$(sandboxed "$U/$(up clip.MP4)")"
++
+ check "server survived everything" "alive" "$(kill -0 "$PID" 2>/dev/null && echo alive || echo dead)"
+ check "no error lines in the server log" "0" "$(grep -c -E '\(err\)|panic' "$WORK/server.log")"
+ summary
+```
+
+- [ ] **Step 2: 失敗を確認する**
+
+Run: `zig build dev-build "${OPT[@]}" && scripts/smoke.sh 2>&1 | grep -E "^FAIL|passed"`
+Expected: `82 passed, 4 failed`。失敗は `an uploaded page is sandboxed`、`on a range request too`、`and on HEAD`、`so is an image`
+
+- [ ] **Step 3: 単体テストを書き、失敗を確認する**
+
+```diff
+--- a/src/download.zig
++++ b/src/download.zig
+@@ -242,6 +242,15 @@
+     try testing.expectEqualStrings("application/octet-stream", contentTypeFor(""));
+ }
+ 
++test "sandboxed: everything but PDF, video and audio" {
++    for ([_][]const u8{ "a.txt", "a.html", "a.SVG", "a.png", "a.zip", "a.exe", "a", "a.pdf.html" }) |name| {
++        try testing.expect(sandboxed(name));
++    }
++    for ([_][]const u8{ "a.pdf", "a.PDF", "a.mp4", "a.webm", "a.mp3", "a.ogg", "a.wav", "a.flac", "a.b.Mp4" }) |name| {
++        try testing.expect(!sandboxed(name));
++    }
++}
++
+ test "parseRange" {
+     try testing.expect((try parseRange(null, 100)) == null);
+     try testing.expect((try parseRange("items=0-5", 100)) == null);
+```
+
+Run: `zig build test --summary all "${OPT[@]}" 2>&1 | grep -E "^src/.*error|Build Summary"`
+Expected: コンパイルエラー(`use of undeclared identifier 'sandboxed'`)
+
+- [ ] **Step 4: 実装し、compose の例から Traefik のミドルウェアを消す**
+
+`zup-sandbox` ミドルウェアと `zup-media` ルーターは要らなくなる(この例は `SENDFILE_METHOD=null` なので、zup のヘッダがそのまま届く)。
+
+```diff
+--- a/src/download.zig
++++ b/src/download.zig
+@@ -91,6 +91,15 @@
+     return "application/octet-stream";
+ }
+ 
++/// Whether a served file gets `Content-Security-Policy: sandbox`: all of them but PDF, video and
++/// audio, which some browsers cannot show sandboxed (spec 2a, section 18). The web UI shares the
++/// origin of the files, so this does not depend on what stands in front of zup.
++pub fn sandboxed(name: []const u8) bool {
++    const ct = contentTypeFor(names.extensionOf(name));
++    if (std.mem.eql(u8, ct, "application/pdf")) return false;
++    return !std.mem.startsWith(u8, ct, "video/") and !std.mem.startsWith(u8, ct, "audio/");
++}
++
+ pub const Range = struct { start: u64, end_inclusive: u64 };
+ 
+ /// Single `bytes=a-b` / `bytes=a-` / `bytes=-n` range. Null means "serve the
+```
+
+```diff
+--- a/src/server.zig
++++ b/src/server.zig
+@@ -292,27 +292,29 @@
+             }
+ 
+             const prepared = download.prepare(arena, self.cfg, found) catch |err| return respondServerError(req, err);
+-            const common = [_]http.Header{
++            const all = [_]http.Header{
+                 .{ .name = "content-disposition", .value = prepared.content_disposition },
+                 .{ .name = "x-content-type-options", .value = "nosniff" },
++                .{ .name = "content-security-policy", .value = "sandbox" },
+             };
++            const common: []const http.Header = all[0..if (download.sandboxed(found.name)) all.len else all.len - 1];
+             switch (prepared.body) {
+                 .x_accel => |p| {
+-                    var buf: [4]http.Header = undefined;
+-                    try req.respond("", .{ .extra_headers = proxyHeaders(&buf, &common, "x-accel-redirect", p, found.name) });
++                    var buf: [5]http.Header = undefined;
++                    try req.respond("", .{ .extra_headers = proxyHeaders(&buf, common, "x-accel-redirect", p, found.name) });
+                 },
+                 .x_sendfile => |p| {
+-                    var buf: [4]http.Header = undefined;
+-                    try req.respond("", .{ .extra_headers = proxyHeaders(&buf, &common, "x-sendfile", p, found.name) });
++                    var buf: [5]http.Header = undefined;
++                    try req.respond("", .{ .extra_headers = proxyHeaders(&buf, common, "x-sendfile", p, found.name) });
+                 },
+-                .direct => |content_type| return self.sendDirect(req, found.rel_path, content_type, &common, headers.range),
++                .direct => |content_type| return self.sendDirect(req, found.rel_path, content_type, common, headers.range),
+             }
+             return true;
+         }
+ 
+         /// Headers for the proxy-served modes. Content-Type is sent only when
+         /// the file must be forced to text/plain; otherwise the proxy decides.
+-        fn proxyHeaders(buf: *[4]http.Header, common: []const http.Header, accel_name: []const u8, accel_value: []const u8, name: []const u8) []const http.Header {
++        fn proxyHeaders(buf: *[5]http.Header, common: []const http.Header, accel_name: []const u8, accel_value: []const u8, name: []const u8) []const http.Header {
+             var n: usize = 0;
+             for (common) |h| {
+                 buf[n] = h;
+@@ -358,7 +360,7 @@
+                 fr.seekTo(start) catch |err| return respondServerError(req, err);
+             }
+ 
+-            var hs: [6]http.Header = undefined;
++            var hs: [7]http.Header = undefined;
+             var n: usize = 0;
+             for (common) |h| {
+                 hs[n] = h;
+```
 
 ```diff
 --- a/deploy/docker/compose.example.yml
 +++ b/deploy/docker/compose.example.yml
-@@ -49,6 +49,17 @@
-       - traefik.http.routers.zup-ui.entrypoints=websecure
-       - traefik.http.routers.zup-ui.tls=true
-       - traefik.http.routers.zup-ui.service=zup
-+      # Required where the UI is reachable from outside (2a spec, section 17): limit sign-in posts.
-+      # The limit is per source address as Traefik sees it (behind Cloudflare that is an edge address).
-+      - traefik.http.routers.zup-login.rule=Host(`files.example.com`) && Method(`POST`) && Path(`/z/login`)
-+      - traefik.http.routers.zup-login.priority=110
-+      - traefik.http.routers.zup-login.entrypoints=websecure
-+      - traefik.http.routers.zup-login.tls=true
-+      - traefik.http.routers.zup-login.service=zup
-+      - traefik.http.routers.zup-login.middlewares=zup-login-limit
-+      - traefik.http.middlewares.zup-login-limit.ratelimit.average=20
-+      - traefik.http.middlewares.zup-login-limit.ratelimit.period=1m
-+      - traefik.http.middlewares.zup-login-limit.ratelimit.burst=10
- 
- networks:
-   traefik:
+@@ -32,17 +32,6 @@
+       - traefik.http.routers.zup.tls=true
+       - traefik.http.routers.zup.service=zup
+       - traefik.http.services.zup.loadbalancer.server.port=8080
+-      # Required where the web UI is exposed: uploads share its origin, so served files are sandboxed.
+-      # Only the file router gets this; on the UI it would block its scripts and forms.
+-      - traefik.http.middlewares.zup-sandbox.headers.customresponseheaders.Content-Security-Policy=sandbox
+-      - traefik.http.routers.zup.middlewares=zup-sandbox
+-      # PDF, video and audio go without it (some browsers cannot show them sandboxed): the same files,
+-      # matched first. The list is zup's application/pdf, video/* and audio/* extensions.
+-      - traefik.http.routers.zup-media.rule=Host(`files.example.com`) && PathRegexp(`^/[A-Za-z0-9]+\.([A-Za-z0-9.]*\.)?(?i:pdf|mp4|webm|mp3|ogg|wav|flac)$$`)
+-      - traefik.http.routers.zup-media.priority=110
+-      - traefik.http.routers.zup-media.entrypoints=websecure
+-      - traefik.http.routers.zup-media.tls=true
+-      - traefik.http.routers.zup-media.service=zup
+       # Web UI (2a), while UI_BASE_PATH=/z: /z/... and /z go to zup, everything else of the UI stays with PHP.
+       - traefik.http.routers.zup-ui.rule=Host(`files.example.com`) && (PathPrefix(`/z/`) || Path(`/z`))
+       - traefik.http.routers.zup-ui.priority=100
 ```
+
+- [ ] **Step 5: 通ることを確認する**
+
+Run: `zig fmt --check src build.zig && zig build test --summary all "${OPT[@]}" 2>&1 | grep -E "^error: '|Build Summary"`
+Expected: `175/175 tests passed`
+
+Run: `zig build dev-build "${OPT[@]}" && scripts/smoke.sh 2>&1 | grep -E "^FAIL|passed"`
+Expected: `86 passed, 0 failed`
+
+- [ ] **Step 6: コミットする**
+
+```sh
+git add src/download.zig src/server.zig scripts/smoke.sh deploy/docker/compose.example.yml
+git commit -m "fix: sandbox the served files in zup itself" -m "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 9: 文書と、全体の確認
+
+**Files:**
+- Modify: `docs/ops.md`, `docs/docker.md`, `README.md`, `deploy/nginx.conf.example`
+
+**Interfaces:**
+- Consumes: タスク1〜8の挙動。
+- Produces: なし。
+
+- [ ] **Step 1: 文書を変える**
 
 ```diff
 --- a/docs/ops.md
 +++ b/docs/ops.md
-@@ -71,10 +71,12 @@
+@@ -36,7 +36,7 @@
+ - `TRUSTED_PROXIES`(CIDR のカンマ区切り。既定 `127.0.0.0/8,::1`)は、`X-Forwarded-Proto` と `CLIENT_IP_HEADER` を信じる接続元。ここにない接続元のヘッダは無視する。
+   `CLIENT_IP_HEADER` の既定は `X-Forwarded-For`(右から見て、信頼リストにない最初の要素を使う)。Docker と Cloudflare の構成は `docs/docker.md`。
+ - Web UI(第2段階の 2a。`docs/ops.md` の「Web UI」の節)の設定: `UI_BASE_PATH`(既定は空。共存の間は `/z`)、`PASSWORD_HASH_ROUNDS`(bcrypt のコスト。既定 10、4〜31)、
+-  `SESSION_LIFETIME`(セッションのアイドル期限、分。既定 120、1〜1440)、`SITE_NAME`(既定 `uPste`)、`OWNER_NAME` / `OWNER_EMAIL`(アカウントのトップのサポート連絡先)。
++  `SESSION_LIFETIME`(セッションのアイドル期限、分。既定 120、1〜1440)、`LOGIN_RATE_LIMIT`(1つの接続元が 60 秒に送れる `POST /login` の回数。既定 20、1〜10000)、`SITE_NAME`(既定 `uPste`)、`OWNER_NAME` / `OWNER_EMAIL`(アカウントのトップのサポート連絡先)。
+ - zup は**作業ディレクトリの `.env`** も読む(実環境の変数が優先)。`deploy/zup.service` は `WorkingDirectory=/` を指定するので、
+   systemd で動かすときに効くのは `EnvironmentFile`(`/etc/zup/zup.env`)だけ。手元で動かすときは、起動するディレクトリに `.env` を置ける。
+ - 次の 2 組は手で揃える(自動では検査されない)。
+@@ -71,16 +71,21 @@
  - **共存の間は `UI_BASE_PATH=/z`** にする。画面は `/z/`、`/z/login`、`/z/assets/...` に出る。ルートの `/`、`/login`、`/u/...`、`/a/...` は PHP のまま。
    ログインの入口を zup に切り替えると、PHP のままの画面(アップロードの一覧、管理画面)に、PHP のセッションなしで入れなくなるため。
    Traefik は `PathPrefix(`/z/`)` と `Path(`/z`)` を zup に振る(`docs/docker.md`)。最終の切り替え(2d の後)で `UI_BASE_PATH` を空にする。
@@ -1360,39 +2131,108 @@ git commit -m "refactor: drop the anonymous sessions from the store" -m "Co-Auth
    期限はアイドル `SESSION_LIFETIME` 分と、絶対 24 時間。旧 PHP のセッション(`upste_session`)とは共有しない(Cookie 名は、HTTPS では `__Host-zup_session`、HTTP では `zup_session`)。
  - ログインは、メールと接続元の組ごとに、60 秒に 5 回まで失敗できる(超えると 429 と `Retry-After`)。接続元は `TRUSTED_PROXIES` の規則で決まる(`docs/docker.md`)。
 -  これはプロセスのメモリ上の制限なので、前段のレート制限(Traefik、Cloudflare)も併用する。
-+- **画面を外部に公開するなら、前段で `POST /login`(接頭辞つきなら `POST /z/login`)に、必ずレート制限をかける。** zup の制限はメモリ上の 10000 件までで、違うメールで大量に送ると満杯になり、その間は記録のない相手への推測に制限がかからない。パスワードの検証も順番待ちになる(待つ要求の数に上限はなく、要求ごとにスレッドを1つ持つ)。
-+  `deploy/docker/compose.example.yml` に Traefik の例(`zup-login-limit`)がある。最終の切り替えで `UI_BASE_PATH` を空にするときは、このルールの `Path` も `/login` に変える。
++- **`POST /login` は、接続元ごとに 60 秒に `LOGIN_RATE_LIMIT` 回(既定 20)まで**(成功も数える。超えると 429)。接続元は IPv4 アドレスか IPv6 の /64。
++  パスワードの検証の順番待ちが 32 を超えると、503 で断る。
++- **前段にプロキシを置くときは、`TRUSTED_PROXIES` を必ず正しく設定する。** 漏れると全員が同じ接続元になり、誰か1人の大量送信で全員がログインできなくなる。
++- これらはメモリ上の制限で、数百以上の接続元に分散した総当たりは止めきれない。前段のレート制限(Traefik、Cloudflare など)は、あれば併用する(必須ではない)。
  - パスワードは bcrypt。旧 PHP の `$2y$` をそのまま検証し、`PASSWORD_HASH_ROUNDS` と違うコストのハッシュは、ログイン時に `$2y$` で書き直す(PHP に戻しても検証できる)。
  - **PHP と zup の `PASSWORD_HASH_ROUNDS` は、同じ値にする**(どちらも既定は 10)。違うと、片方でログインするたびに、もう片方がハッシュを書き直す。zup のセッションは保存されたハッシュに結び付くので、そのたびに、そのユーザーの zup の他のセッションが失効する。
    両方の値を変えたときも、次のログインで1回失効する。コストが設定と違うアカウントは、応答時間の差で、存在を推測されうる(ログインすると解消する)。
+-- パスワードの検証を同時に実行するのは、CPU の数(最低2)まで。超える分は順番を待つ。
++- パスワードの検証を同時に実行するのは、CPU の数(最低2)まで。超える分は順番を待つ(待てるのは 32 まで)。
+ - 画面は、配信するファイルと**同じホスト**にある(`UPLOAD_URL` のホスト)。同じオリジンのため、配信するファイルが画面の Cookie を読めないことが前提になる:
+-  配信ファイルを `text/plain` に固定する、`nosniff`、プロキシで `Content-Security-Policy: sandbox` を付ける(`deploy/nginx.conf.example`、`docs/docker.md`)を、**画面を出す環境では必須**とする。
++  配信ファイルを `text/plain` に固定する、`nosniff`、`Content-Security-Policy: sandbox`(PDF・動画・音声を除く)の3つが、**画面を出す環境では必須**。zup が付けるので、前段の設定は要らない。
++  ただし **`SENDFILE_METHOD=x-accel` では、nginx が応答を作り直して zup のヘッダを落とす**ので、`deploy/nginx.conf.example` の `add_header` が必要(`x-sendfile` は未検証)。
+   セッション Cookie は `HttpOnly; SameSite=Lax`。信頼する接続元が `X-Forwarded-Proto: https` を付けるときは `Secure` も付く。
+ - 画面の応答には、`Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; ...` などを付ける。画面は外部のスクリプトや CDN を使わない。
+ - **前段のプロキシで、画面の応答の `Referrer-Policy` を `no-referrer` に書き換えない。** ブラウザがフォーム送信に `Origin: null` を付け、zup が 403 で断るので、ログインもログアウトもできなくなる。
+@@ -116,5 +121,5 @@
+ 
+ - `Content-Type` が `text/plain` に固定される拡張子は、zup(`src/download.zig` の `contentTypeFor`)と nginx の `types`(`deploy/nginx.conf.example`)の**両方**に同じ一覧がある。片方に足したら、もう片方にも足す。
+ - nginx は、`X-Accel-Redirect` への応答の `Content-Type` を、バックエンド(zup)の値のまま採用する(zup が付けた場合)。zup が付けない拡張子は、nginx の `types` で決まる。`mime.types` と `types` の重複は、nginx の警告(`duplicate extension`)が出るだけで、後の定義が優先される。
+-- `Content-Security-Policy: sandbox` は、PDF・動画・音声以外に付く(`map $zup_csp`)。Chrome 159 では、`.html` `.xhtml` `.svg` のスクリプトは実行されず、`.png` `.pdf` `.mp4` `.mp3` は表示・再生できた(PDF と動画に付けても同様。除外は他のブラウザへの保険)。Firefox と Safari は未検証。確認:
++- `Content-Security-Policy: sandbox` は、PDF・動画・音声以外に付く(zup の `src/download.zig` の `sandboxed` と、nginx の `map $zup_csp`)。`X-Accel-Redirect` を使わない構成で nginx を前段に置くと、同じヘッダが2つ付くが、害はない。Chrome 159 では、`.html` `.xhtml` `.svg` のスクリプトは実行されず、`.png` `.pdf` `.mp4` `.mp3` は表示・再生できた(PDF と動画に付けても同様。除外は他のブラウザへの保険)。Firefox と Safari は未検証。確認:
+   `curl -k -sD - -o /dev/null --resolve a.example.com:443:127.0.0.1 https://a.example.com/<name>.xhtml | grep -i -E 'content-type|content-security'`
 ```
 
 ```diff
 --- a/docs/docker.md
 +++ b/docs/docker.md
-@@ -73,7 +73,7 @@
-   **Web UI を出す環境では、このヘッダは必須**(2a 仕様 第10節)。画面のルーター(`zup-ui`)には付けない(画面のスクリプトとフォームが動かなくなる)。
+@@ -62,22 +62,24 @@
+ 
+ ## Traefik 側で補うもの(nginx が担っていた守り)
+ 
+-zup は、タイムアウト、同時接続数、レート制限を持たない(コア仕様 第10節)。nginx がなくなるので、Traefik 側で補う。
++zup は、タイムアウトと同時接続数の上限を持たない(コア仕様 第10節)。nginx がなくなるので、Traefik 側で補う。
+ 
+ - エントリポイントの読み取り・書き込みのタイムアウト(スロークライアント対策)。
+ - リクエスト本文のバッファリング(`buffering` ミドルウェア)と、本文の上限(`PER_UPLOAD_LIMIT` に合わせる)。
+-- 同時接続数の制限(`inFlightReq`)とレート制限(`rateLimit`)。
+-- 配信レスポンスの `Content-Security-Policy: sandbox`(nginx の例では PDF・動画・音声を除いて付けていた)。
+-  zup は、HTML、SVG、JS などを `text/plain` に固定し、`X-Content-Type-Options: nosniff` を付ける。CSP はその上の多層防御。
+-  Traefik の `headers` ミドルウェアは、Content-Type で出し分けられないので、`compose.example.yml` は、PDF・動画・音声の拡張子を別のルーター(`zup-media`)に分けて、CSP なしにしている。
+-  **Web UI を出す環境では、このヘッダは必須**(2a 仕様 第10節)。画面のルーター(`zup-ui`)には付けない(画面のスクリプトとフォームが動かなくなる)。
++- 同時接続数の制限(`inFlightReq`)。
++- `/api/upload` のレート制限(`rateLimit`)。
++
++次の2つは **zup が行うので、Traefik の設定は要らない**。
++
++- 配信レスポンスの `Content-Security-Policy: sandbox`(PDF・動画・音声を除く)。zup は、あわせて HTML、SVG、JS などを `text/plain` に固定し、`X-Content-Type-Options: nosniff` を付ける。
++- ログインのレート制限(接続元ごと。`docs/ops.md` の「Web UI」)。**`TRUSTED_PROXIES` に Traefik のネットワークを正しく指定する**こと。漏れると全員が同じ接続元になる。
  
  **ミドルウェアの名前、オプション、既定値は、Traefik の版で異なる。** 版を確認して、公式ドキュメントから設定する。
 -確認済みなのは、`compose.example.yml` のルーターと `zup-sandbox` ミドルウェアだけ(Traefik v3.7。ラベルと同じ内容をファイルプロバイダで読ませ、ヘッダの有無と `__Host-` の Cookie を確認した。Docker プロバイダでのラベルの読み込み、他の版、上の他のミドルウェアは未検証)。
-+確認済みなのは、`compose.example.yml` のルーターと `zup-sandbox`、`zup-login-limit` ミドルウェアだけ(Traefik v3.7。ラベルと同じ内容をファイルプロバイダで読ませ、ヘッダの有無、`__Host-` の Cookie、ログインの 429 を確認した。Docker プロバイダでのラベルの読み込み、他の版、上の他のミドルウェアは未検証)。
++確認済みなのは、`compose.example.yml` のルーターだけ(Traefik v3.7。ラベルと同じ内容をファイルプロバイダで読ませ、振り分けと、zup が付けるヘッダ、`__Host-` の Cookie を確認した。Docker プロバイダでのラベルの読み込み、他の版、上のミドルウェアは未検証)。
  
  ## Cloudflare とクライアント IP
  
-@@ -126,7 +126,7 @@
+-クライアント IP は、ビューカウンタの重複排除(同じ IP から同じファイルを60分に1回だけ数える)、Web UI のログイン試行の制限(メールと IP の組ごと)、ログに使う。
++クライアント IP は、ビューカウンタの重複排除(同じ IP から同じファイルを60分に1回だけ数える)、Web UI のログインの制限(接続元ごとと、メールと接続元の組ごと)、ログに使う。
+ 偽装されると、閲覧数が増減するだけでなく、**ログイン試行の制限を回避して、パスワードを何度も試せる**。Web UI を出すときは、下の条件を守る。
+ 
+ Cloudflare のドキュメント(https://developers.cloudflare.com/fundamentals/reference/http-headers/ )で確認した点:
+@@ -126,7 +128,7 @@
  - 画面の `/z/...` は、2階層以上のパス(と、拡張子を持たない `/z`)なので、ファイルの URL(拡張子を含む1階層)とは衝突しない。
  - セッションの Cookie は `Path=/` で、ファイルの URL にも付く(所有者の閲覧を数えないため)。
  - 画面は、ファイルと同じホストにある。配信ファイルを画面と同じオリジンで実行されないように、`docs/ops.md` の「Web UI」の守りを必ず入れる。
 -- ログイン試行の制限は、zup のメモリ上のもの(メールと接続元の組ごと)。Cloudflare の前段のレート制限(ルール)も、`/z/login` に掛けることを勧める(**未検証**)。
-+- ログイン試行の制限は、zup のメモリ上のもの(メールと接続元の組ごと)。**外部に公開するなら、`POST /z/login` の前段のレート制限は必須**(`docs/ops.md`)。`compose.example.yml` の `zup-login-limit` は、Traefik から見た接続元ごとに 1 分あたり 20 回(瞬間は 10 回)。Cloudflare の背後ではエッジの IP ごとになるので、Cloudflare 側のレート制限(ルール)も掛けることを勧める(**未検証**)。
++- ログインの制限は、zup が持つ(接続元ごとと、メールと接続元の組ごと。`docs/ops.md`)。Cloudflare の背後では、`CLIENT_IP_HEADER` の設定がないと接続元がエッジの IP になる(下の「Cloudflare とクライアント IP」)。Cloudflare のレート制限(ルール)の併用は任意(**未検証**)。
  
  ## Redis(旧 PHP のキャッシュ)
  
 ```
 
-- [ ] **Step 2: Traefik で、振り分け、sandbox、レート制限を確認する**
+```diff
+--- a/README.md
++++ b/README.md
+@@ -52,7 +52,7 @@
+ ## セキュリティ
+ 
+ - **zup を、nginx なしで、インターネットに直接公開しないでください。** タイムアウトや接続数の上限は、nginx に任せています。
+-- 配信ホストは、アプリ本体と別のドメインにすることを推奨します。配信レスポンスには、`X-Content-Type-Options: nosniff` を付けます。`deploy/nginx.conf.example` では、`Content-Security-Policy: sandbox` も付けます(PDF・動画・音声を除く)。
++- 配信ホストは、アプリ本体と別のドメインにすることを推奨します。配信レスポンスには、zup が `X-Content-Type-Options: nosniff` と `Content-Security-Policy: sandbox` を付けます(sandbox は PDF・動画・音声を除く)。
+ 
+ ## 未検証の点
+ 
+```
 
-接頭辞 `/z` の開発用サーバーは、使い捨ての場所で作る(`$T` は空の一時ディレクトリ。リポジトリは変えない)。
+```diff
+--- a/deploy/nginx.conf.example
++++ b/deploy/nginx.conf.example
+@@ -9,6 +9,7 @@
+ # PDFs, video and audio are left out (Chrome's PDF viewer does not work in a sandbox);
+ # $sent_http_content_type is the type of the final response, also after X-Accel-Redirect.
+ # An empty value makes add_header skip the header.
++# zup sends the same header itself, but nginx drops it after X-Accel-Redirect: keep this.
+ map $sent_http_content_type $zup_csp {
+     default                "sandbox";
+     ~^application/pdf      "";
+```
+
+- [ ] **Step 2: Traefik で、振り分けと配信のヘッダを確認する**
+
+ミドルウェアなしで、zup のヘッダがそのまま届くことを確かめる。接頭辞 `/z` の開発用サーバーは、使い捨ての場所で作る(`$T` は空の一時ディレクトリ。リポジトリは変えない)。
 
 ```sh
 mkdir -p $T/src $T/dyn $T/store
@@ -1418,36 +2258,18 @@ for line in open(sys.argv[1]):
         node = node.setdefault(p, {})
     node[parts[-1]] = value
 http = tree["http"]
+assert "middlewares" not in http, "the example is expected to need no middleware"
 for r in http["routers"].values():
     r["priority"] = int(r["priority"])
     r["entryPoints"] = [r.pop("entrypoints")]
     if r.pop("tls", None) == "true":
         r["tls"] = {}
-    if "middlewares" in r:
-        r["middlewares"] = [r["middlewares"]]
-for m in http["middlewares"].values():
-    if "headers" in m:
-        m["headers"] = {"customResponseHeaders": m["headers"]["customresponseheaders"]}
-    if "ratelimit" in m:
-        limit = m.pop("ratelimit")
-        m["rateLimit"] = {"average": int(limit["average"]), "period": limit["period"], "burst": int(limit["burst"])}
 for name in list(http["services"]):
     http["services"][name] = {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:18080"}]}}
 json.dump({"http": http}, open(sys.argv[2], "w"), indent=1)
 ```
 
-`$T/limit.sh`(Cookie なしの `POST` に zup は 403 を返すので、429 はすべて Traefik のもの):
-
-```sh
-#!/bin/sh
-c() { curl -sk -m 5 --resolve files.localhost:18443:127.0.0.1 -o /dev/null -w '%{http_code} ' "$@"; }
-U=https://files.localhost:18443/z/login
-for i in $(seq 16); do c "$U"; done; echo
-for i in $(seq 16); do c -d x=1 "$U"; done; echo
-for i in $(seq 3); do c "$U"; done; echo
-```
-
-起動(ポート 18080 と 18443 が空いていることを先に確認する。止めるのは、ここで起動したものだけ):
+起動して確認する(ポート 18080 と 18443 が空いていることを先に確認する。止めるのは、ここで起動したものだけ):
 
 ```sh
 python3 -I $T/labels2traefik.py deploy/docker/compose.example.yml $T/dyn/dyn.yml
@@ -1455,39 +2277,27 @@ $T/src/zig-out/bin/zup-dev $T/store > $T/dev.log 2>&1 & DEV=$!
 docker run -d --rm --name zup-traefik-check --network host -v $T/dyn:/dyn:ro traefik:v3.7 \
   --providers.file.filename=/dyn/dyn.yml --entrypoints.websecure.address=127.0.0.1:18443 \
   --global.checknewversion=false --global.sendanonymoususage=false
-sleep 3; sh $T/limit.sh
-```
-
-Expected:
-```
-200 200 200 200 200 200 200 200 200 200 200 200 200 200 200 200
-403 403 403 403 403 403 403 403 403 403 429 429 429 429 429 429
-200 200 200
-```
-
-続けて、配信ファイルの sandbox を確認する(`txt`・`html`・`svg` に `content-security-policy: sandbox`、`pdf` に付かない):
-
-```sh
+sleep 3
 cd $T
 for n in a.txt b.pdf d.html f.svg; do
   printf '%s\n' "$n" > up.bin   # 内容が同じだと、重複排除で同じ名前が返る
   F=$(curl -sk -m 5 --resolve files.localhost:18443:127.0.0.1 -F key=devkey -F "file=@up.bin;filename=$n" https://files.localhost:18443/api/upload | sed 's/.*"url":"[^"]*\/\([^"\/]*\)".*/\1/')
   printf '%s: ' "$n"; curl -sk -m 5 --resolve files.localhost:18443:127.0.0.1 -D - -o /dev/null "https://files.localhost:18443/$F" | tr -d '\r' | grep -ci '^content-security-policy: sandbox'
-done; cd - >/dev/null
+done
+printf 'ui: '; curl -sk -m 5 --resolve files.localhost:18443:127.0.0.1 -D - -o /dev/null https://files.localhost:18443/z/login | tr -d '\r' | grep -i '^content-security-policy' | cut -c1-44
+cd - >/dev/null
 ```
 
-Expected: `a.txt: 1`、`b.pdf: 0`、`d.html: 1`、`f.svg: 1`
+Expected: `a.txt: 1`、`b.pdf: 0`、`d.html: 1`、`f.svg: 1`、`ui: content-security-policy: default-src 'none'`
 
 - [ ] **Step 3: 実ブラウザで確認する(HTTP と、Traefik 経由の HTTPS)**
 
 応答ヘッダとブラウザの扱いは curl では分からない(第2a段階で、`Referrer-Policy` の誤りを実ブラウザだけが見つけた)。ヘッドレスの Chromium で、ログイン(誤り → 正しい)、アップロード、ログアウトを通す。このセッションの操作用スクリプトは `<scratchpad>/ui-check.mjs`(HTTP)と `ui-check-https.mjs`(HTTPS)。なければ、同じ操作をブラウザで行う。
 
-- HTTPS: Step 2 のサーバーと Traefik を使う。`node <scratchpad>/ui-check-https.mjs <出力先> https://files.localhost:18443/z`。`/z/login` は Step 2 の制限の対象なので、Step 2 の後、60 秒以上あける。
-- HTTP: 接頭辞なしの `./zig-out/bin/zup-dev <保管先>` を 18080 で起動し(HTTPS のサーバーは先に止める)、`node <scratchpad>/ui-check.mjs <出力先>`。
+- HTTPS: Step 2 のサーバーと Traefik を使う。`node <scratchpad>/ui-check-https.mjs <出力先> https://files.localhost:18443/z`。
+- HTTP: Step 2 のサーバーと Traefik を止めてから(`kill $DEV; docker stop zup-traefik-check`)、接頭辞なしの `./zig-out/bin/zup-dev <保管先>` を 18080 で起動し、`node <scratchpad>/ui-check.mjs <出力先>`。終わったら、そのサーバーも止める。
 
 Expected: どちらもログインからログアウトまで通り、`problems:` に CSP の違反がない(誤ったパスワードの 401 の読み込みエラーは出る)。HTTPS の `cookies` は `__Host-zup_session` と `__Host-zup_login`(どちらも `secure`、`httpOnly`)。
-
-終わったら、起動したものを止める: `kill $DEV; docker stop zup-traefik-check`
 
 - [ ] **Step 4: 全体を実行する**
 
@@ -1502,11 +2312,11 @@ scripts/docker-smoke.sh
 scripts/test-db.sh stop
 ```
 
-Expected: 単体 `167/167`、`smoke.sh` `80 passed, 0 failed`、`test-db` `19/19`、`e2e.sh` `77 passed, 0 failed`、`docker-smoke.sh` `14 passed, 0 failed`
+Expected: 単体 `175/175`、`smoke.sh` `86 passed, 0 failed`、`test-db` `19/19`、`e2e.sh` `80 passed, 0 failed`、`docker-smoke.sh` `14 passed, 0 failed`
 
 - [ ] **Step 5: コミットする**
 
 ```sh
-git add docs/ops.md docs/docker.md deploy/docker/compose.example.yml
-git commit -m "docs: require a rate limit on POST /login and state the session limits" -m "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
+git add docs/ops.md docs/docker.md README.md deploy/nginx.conf.example
+git commit -m "docs: describe the limits and headers zup now applies itself" -m "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 ```
