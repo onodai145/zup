@@ -8,10 +8,12 @@ const clock = @import("clock.zig");
 const Config = @import("config.zig").Config;
 const debounce_mod = @import("debounce.zig");
 const download = @import("download.zig");
+const forms = @import("web/forms.zig");
 const json = @import("json.zig");
 const multipart = @import("multipart.zig");
 const names = @import("names.zig");
 const proxy = @import("proxy.zig");
+const ui = @import("web/ui.zig");
 const upload = @import("upload.zig");
 
 const log = std.log.scoped(.zup);
@@ -33,6 +35,8 @@ pub fn App(comptime Db: type) type {
         db: *Db,
         root: Io.Dir,
         debounce: *debounce_mod.ViewDebounce,
+        /// Sessions and login limits of the web UI.
+        ui: *ui.State,
 
         /// Accepts connections until cancelled. Each connection runs in its
         /// own `Io.Group` task (a thread under the default Threaded backend).
@@ -83,6 +87,9 @@ pub fn App(comptime Db: type) type {
             /// The client address (view counter, logs), see proxy.clientAddress.
             client_ip: []const u8 = proxy.unknown,
             range: ?[]const u8 = null,
+            cookie: ?[]const u8 = null,
+            origin: ?[]const u8 = null,
+            if_none_match: ?[]const u8 = null,
         };
 
         fn copyHeaders(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, peer: ?Io.net.IpAddress) !Headers {
@@ -102,6 +109,9 @@ pub fn App(comptime Db: type) type {
                     ip_seen = true;
                 }
                 if (std.ascii.eqlIgnoreCase(hd.name, "range")) h.range = try arena.dupe(u8, hd.value);
+                if (std.ascii.eqlIgnoreCase(hd.name, "cookie") and h.cookie == null) h.cookie = try arena.dupe(u8, hd.value);
+                if (std.ascii.eqlIgnoreCase(hd.name, "origin")) h.origin = try arena.dupe(u8, hd.value);
+                if (std.ascii.eqlIgnoreCase(hd.name, "if-none-match")) h.if_none_match = try arena.dupe(u8, hd.value);
             }
             h.client_ip = try proxy.clientAddress(arena, self.cfg.trusted_proxies, peer, self.cfg.client_ip_header, if (ip_seen) ip_lines.items else null);
             return h;
@@ -119,6 +129,9 @@ pub fn App(comptime Db: type) type {
             if (req.head.method == .POST and std.mem.eql(u8, path, "/api/upload")) {
                 return self.handleUpload(arena, req, headers, query);
             }
+            if (ui.matches(self.cfg, path) and std.ascii.eqlIgnoreCase(host, self.cfg.upload_host)) {
+                return self.handleUi(arena, req, headers, path, query);
+            }
             if ((req.head.method == .GET or req.head.method == .HEAD) and
                 path.len > 1 and path[0] == '/' and std.ascii.eqlIgnoreCase(host, self.cfg.upload_host))
             {
@@ -126,6 +139,54 @@ pub fn App(comptime Db: type) type {
             }
             try req.respond("Not Found\n", .{ .status = .not_found });
             return true;
+        }
+
+        /// The web UI (spec 2a). The POST body is read here, bounded; the decisions are `ui.Ui.handle`'s.
+        fn handleUi(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, headers: Headers, path: []const u8, query: []const u8) !bool {
+            const method = req.head.method;
+            // Read what is needed from `head` first: creating the body reader invalidates its strings.
+            const content_length = req.head.content_length;
+            const has_body = (content_length orelse 0) > 0 or req.head.transfer_encoding != .none;
+            const expect_continue = req.head.expect != null;
+
+            var body: []const u8 = "";
+            if (method == .POST) {
+                if (content_length) |len| if (len > forms.max_body) return uiRefuse(req, .payload_too_large, "Payload Too Large\n");
+                var buf: [4096]u8 = undefined;
+                const reader = if (expect_continue) try req.readerExpectContinue(&buf) else req.readerExpectNone(&buf);
+                body = reader.allocRemaining(arena, .limited(forms.max_body)) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.StreamTooLong => return uiRefuse(req, .payload_too_large, "Payload Too Large\n"),
+                    error.ReadFailed => return uiRefuse(req, .bad_request, "Bad Request\n"),
+                };
+            }
+            // An unread body (a GET that carries one) must not be taken for the next request.
+            const body_consumed = method == .POST or !has_body;
+
+            const handler: ui.Ui(Db) = .{ .cfg = self.cfg, .db = self.db, .io = self.io, .state = self.ui };
+            const now_ms: i64 = Io.Timestamp.now(self.io, .real).toMilliseconds();
+            const resp = handler.handle(arena, .{
+                .method = method,
+                .path = path,
+                .query = query,
+                .host = headers.host,
+                .origin = headers.origin,
+                .cookie = headers.cookie,
+                .if_none_match = headers.if_none_match,
+                .body = body,
+                .client_ip = headers.client_ip,
+                .secure = if (headers.forwarded_proto) |p| std.ascii.eqlIgnoreCase(p, "https") else false,
+            }, now_ms) catch |err| {
+                if (isDbUnavailable(err)) {
+                    log.err("ui request failed, database unavailable: {s}", .{@errorName(err)});
+                    return uiRefuse(req, .service_unavailable, "Service Unavailable\n");
+                }
+                log.err("ui request failed: {s}", .{@errorName(err)});
+                return uiRefuse(req, .internal_server_error, "Internal Server Error\n");
+            };
+            var hbuf: [ui.Response.max_headers]http.Header = undefined;
+            try req.respond(resp.body, .{ .status = resp.status, .extra_headers = resp.headers(&hbuf), .keep_alive = body_consumed });
+            return body_consumed;
         }
 
         fn handleUpload(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, headers: Headers, query: []const u8) !bool {
@@ -205,7 +266,9 @@ pub fn App(comptime Db: type) type {
 
             const ip = headers.client_ip;
             const now_ms: i64 = Io.Timestamp.now(self.io, .real).toMilliseconds();
-            if (self.debounce.shouldCount(self.io, now_ms, ip, found.name)) {
+            // Not the owner looking at their own file (spec 2a, section 11).
+            const owner_viewing = self.ui.ownerIsViewing(self.io, now_ms, headers.cookie, found.user_id);
+            if (!owner_viewing and self.debounce.shouldCount(self.io, now_ms, ip, found.name)) {
                 self.db.incrementViews(found.upload_id) catch |err| log.warn("view counter failed: {s}", .{@errorName(err)});
             }
 
@@ -318,6 +381,17 @@ pub fn App(comptime Db: type) type {
             return true;
         }
     };
+}
+
+/// A plain-text refusal of a UI request whose body may be unread: the connection is closed.
+fn uiRefuse(req: *http.Server.Request, status: http.Status, text: []const u8) !bool {
+    const hs = [_]http.Header{
+        .{ .name = "content-type", .value = "text/plain; charset=utf-8" },
+        .{ .name = "x-content-type-options", .value = "nosniff" },
+        .{ .name = "cache-control", .value = "no-store" },
+    };
+    try req.respond(text, .{ .status = status, .extra_headers = &hs, .keep_alive = false });
+    return false;
 }
 
 /// Generic 500 for faults hit before any response header was sent. Only the

@@ -23,4 +23,5 @@ comptime {
     _ = @import("web/password.zig");
     _ = @import("web/session.zig");
     _ = @import("web/throttle.zig");
+    _ = @import("web/ui.zig");
 }

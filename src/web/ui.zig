@@ -1,0 +1,945 @@
+//! Request handling of the web UI (2a spec, sections 5, 6, 8, 9, 10): login, logout, the account
+//! page and the embedded assets. `Ui(Db).handle` is a pure function of a `Request` value and the
+//! database, so it is tested without sockets; `server.zig` reads the request and writes the answer.
+const std = @import("std");
+const Io = std.Io;
+const http = std.http;
+const Allocator = std.mem.Allocator;
+const assets = @import("assets.zig");
+const clock = @import("../clock.zig");
+const Config = @import("../config.zig").Config;
+const csrf = @import("csrf.zig");
+const forms = @import("forms.zig");
+const model = @import("../model.zig");
+const pages = @import("pages.zig");
+const password = @import("password.zig");
+const session = @import("session.zig");
+const throttle = @import("throttle.zig");
+
+const log = std.log.scoped(.ui);
+
+pub const cookie_name = "zup_session";
+
+/// Spec section 10. `img-src data:` is for the icons Pico CSS draws with data: URIs.
+pub const csp = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+const cookie_attrs = "; Path=/; HttpOnly; SameSite=Lax";
+const clear_cookie_plain = cookie_name ++ "=" ++ cookie_attrs ++ "; Max-Age=0";
+const clear_cookie_secure = clear_cookie_plain ++ "; Secure";
+
+const msg_bad_credentials = "These credentials do not match our records.";
+const msg_not_confirmed = "Your account has not been confirmed. Please check your email for a confirmation code.";
+const msg_not_activated = "Your account has not been approved yet. You will be notified via email when your account status changes.";
+const msg_banned = "You have been banned. Contact an admin if you believe that this is an error.";
+const msg_logged_out = "You have been logged out.";
+const msg_form_expired = "The form could not be verified. Your session may have expired: go back to the login page and try again.";
+
+const max_email_len = 255;
+const max_password_len = 1024;
+
+pub const Request = struct {
+    method: http.Method,
+    /// The path without the query string.
+    path: []const u8,
+    query: []const u8 = "",
+    /// The `Host` header, port included.
+    host: []const u8,
+    origin: ?[]const u8 = null,
+    cookie: ?[]const u8 = null,
+    if_none_match: ?[]const u8 = null,
+    /// The POST body, read by the caller (at most `forms.max_body` bytes).
+    body: []const u8 = "",
+    client_ip: []const u8,
+    /// The browser reached the proxy over https (a trusted `X-Forwarded-Proto`): the cookie gets `Secure`.
+    secure: bool = false,
+};
+
+pub const Response = struct {
+    status: http.Status = .ok,
+    body: []const u8 = "",
+    content_type: []const u8 = "text/html; charset=utf-8",
+    location: ?[]const u8 = null,
+    set_cookie: ?[]const u8 = null,
+    etag: ?[]const u8 = null,
+    cache_control: []const u8 = "no-store",
+    allow: ?[]const u8 = null,
+    retry_after: ?[]const u8 = null,
+
+    pub const max_headers = 12;
+
+    /// Every header of the answer, security headers included (spec section 10).
+    pub fn headers(self: Response, buf: *[max_headers]http.Header) []const http.Header {
+        var n: usize = 0;
+        const fixed = [_]http.Header{
+            .{ .name = "content-type", .value = self.content_type },
+            .{ .name = "content-security-policy", .value = csp },
+            .{ .name = "x-content-type-options", .value = "nosniff" },
+            .{ .name = "referrer-policy", .value = "no-referrer" },
+            .{ .name = "x-frame-options", .value = "DENY" },
+            .{ .name = "cache-control", .value = self.cache_control },
+        };
+        for (fixed) |h| {
+            buf[n] = h;
+            n += 1;
+        }
+        const optional = [_]struct { []const u8, ?[]const u8 }{
+            .{ "location", self.location },
+            .{ "set-cookie", self.set_cookie },
+            .{ "etag", self.etag },
+            .{ "allow", self.allow },
+            .{ "retry-after", self.retry_after },
+        };
+        for (optional) |o| {
+            if (o[1]) |v| {
+                buf[n] = .{ .name = o[0], .value = v };
+                n += 1;
+            }
+        }
+        return buf[0..n];
+    }
+};
+
+/// What the UI keeps in memory. Created once at startup.
+pub const State = struct {
+    sessions: session.Store,
+    throttle: throttle.Limiter,
+    assets: assets.Table,
+    /// Verified against when the email is unknown, so that the time does not tell whether it exists.
+    dummy_hash: password.Hash,
+    /// How often that happened (tests watch it; nothing else reads it).
+    dummy_verifies: std.atomic.Value(usize) = .init(0),
+
+    pub fn init(gpa: Allocator, io: Io, cfg: *const Config) !State {
+        return .{
+            .sessions = session.Store.init(gpa, @as(i64, cfg.session_lifetime_min) * 60 * 1000),
+            .throttle = throttle.Limiter.init(gpa),
+            .assets = assets.Table.init(),
+            .dummy_hash = try password.hash(io, "zup dummy password", cfg.password_hash_rounds),
+        };
+    }
+
+    pub fn deinit(self: *State) void {
+        self.sessions.deinit();
+        self.throttle.deinit();
+    }
+
+    /// Is the visitor with this `Cookie` header the signed-in owner of an upload? Used to not count
+    /// the owner's own views (spec section 11). Reads only: the idle timer is not renewed and the
+    /// database is not asked.
+    pub fn ownerIsViewing(self: *State, io: Io, now_ms: i64, cookie_header: ?[]const u8, owner_id: u64) bool {
+        const id = forms.cookie(cookie_header, cookie_name) orelse return false;
+        const s = self.sessions.lookup(io, now_ms, id, false) orelse return false;
+        return s.isAuthenticated() and s.user_id == owner_id;
+    }
+};
+
+/// The path below the prefix: "" for the bare prefix, "/..." otherwise; null when outside it.
+fn relative(base: []const u8, path: []const u8) ?[]const u8 {
+    if (base.len == 0) return path;
+    if (!std.mem.startsWith(u8, path, base)) return null;
+    const rest = path[base.len..];
+    if (rest.len == 0 or rest[0] == '/') return rest;
+    return null;
+}
+
+/// Does this path belong to the UI? With a prefix, everything under it does; without one, only
+/// the UI's own paths (the rest of the root is the files).
+pub fn matches(cfg: *const Config, path: []const u8) bool {
+    const rel = relative(cfg.ui_base_path, path) orelse return false;
+    if (cfg.ui_base_path.len > 0) return true;
+    return std.mem.eql(u8, rel, "/") or std.mem.eql(u8, rel, "/login") or std.mem.eql(u8, rel, "/logout") or
+        std.mem.startsWith(u8, rel, "/assets/");
+}
+
+fn sessionCookie(arena: Allocator, id: []const u8, secure: bool) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}={s}{s}{s}", .{ cookie_name, id, cookie_attrs, if (secure) "; Secure" else "" });
+}
+
+fn clearCookie(secure: bool) []const u8 {
+    return if (secure) clear_cookie_secure else clear_cookie_plain;
+}
+
+fn etagMatches(if_none_match: []const u8, etag: []const u8) bool {
+    var it = std.mem.splitScalar(u8, if_none_match, ',');
+    while (it.next()) |part| {
+        var v = std.mem.trim(u8, part, " \t");
+        if (std.mem.eql(u8, v, "*")) return true;
+        if (std.mem.startsWith(u8, v, "W/")) v = v[2..];
+        if (std.mem.eql(u8, v, etag)) return true;
+    }
+    return false;
+}
+
+pub fn Ui(comptime Db: type) type {
+    return struct {
+        const Self = @This();
+
+        cfg: *const Config,
+        db: *Db,
+        io: Io,
+        state: *State,
+
+        /// Errors are the database's (and out-of-memory): the caller turns them into a 503 / 500.
+        pub fn handle(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
+            const rel = relative(self.cfg.ui_base_path, req.path) orelse return self.problem(arena, .not_found, "Not Found", "There is nothing here.");
+            if (rel.len == 0) return self.redirect(arena, .moved_permanently, "/");
+            if (std.mem.eql(u8, rel, "/")) {
+                if (req.method != .GET and req.method != .HEAD) return methodNotAllowed("GET, HEAD");
+                return self.accountPage(arena, req, now_ms);
+            }
+            if (std.mem.eql(u8, rel, "/login")) return switch (req.method) {
+                .GET, .HEAD => self.loginForm(arena, req, now_ms),
+                .POST => self.loginSubmit(arena, req, now_ms),
+                else => methodNotAllowed("GET, HEAD, POST"),
+            };
+            if (std.mem.eql(u8, rel, "/logout")) {
+                if (req.method != .POST) return methodNotAllowed("POST");
+                return self.logout(arena, req, now_ms);
+            }
+            if (std.mem.startsWith(u8, rel, "/assets/")) {
+                if (req.method != .GET and req.method != .HEAD) return methodNotAllowed("GET, HEAD");
+                return self.asset(arena, req, rel["/assets/".len..]);
+            }
+            return self.problem(arena, .not_found, "Not Found", "There is nothing here.");
+        }
+
+        fn ctx(self: Self) pages.Ctx {
+            return .{ .site_name = self.cfg.site_name, .base = self.cfg.ui_base_path };
+        }
+
+        fn methodNotAllowed(allow: []const u8) Response {
+            return .{ .status = .method_not_allowed, .body = "Method Not Allowed\n", .content_type = "text/plain; charset=utf-8", .allow = allow };
+        }
+
+        fn problem(self: Self, arena: Allocator, status: http.Status, title: []const u8, text: []const u8) !Response {
+            return .{ .status = status, .body = try pages.problem(arena, self.ctx(), title, text) };
+        }
+
+        fn redirect(self: Self, arena: Allocator, status: http.Status, suffix: []const u8) !Response {
+            return .{ .status = status, .location = try std.fmt.allocPrint(arena, "{s}{s}", .{ self.cfg.ui_base_path, suffix }) };
+        }
+
+        /// The signed-in user behind a request, checked against the database every time (a ban,
+        /// an un-approval or a password change takes effect on the next request).
+        const Auth = struct {
+            /// The cookie value, when the request had one.
+            sid: ?[]const u8 = null,
+            /// The live session (anonymous or not).
+            session: ?session.Session = null,
+            user: ?model.LoginUser = null,
+            /// A cookie was sent that no longer names a usable session: the answer should drop it.
+            stale_cookie: bool = false,
+        };
+
+        fn authenticate(self: Self, arena: Allocator, req: Request, now_ms: i64) !Auth {
+            var a: Auth = .{};
+            const sid = forms.cookie(req.cookie, cookie_name) orelse return a;
+            a.sid = sid;
+            const s = self.state.sessions.lookup(self.io, now_ms, sid, true) orelse {
+                a.stale_cookie = true;
+                return a;
+            };
+            if (!s.isAuthenticated()) {
+                a.session = s;
+                return a;
+            }
+            const user = (try self.db.findUserById(arena, s.user_id)) orelse return self.drop(a, sid);
+            if (self.refusal(user) != null) return self.drop(a, sid);
+            if (!std.mem.eql(u8, &password.fingerprint(user.password), &s.pw_fp)) return self.drop(a, sid);
+            a.session = s;
+            a.user = user;
+            return a;
+        }
+
+        fn drop(self: Self, a: Auth, sid: []const u8) Auth {
+            self.state.sessions.destroy(self.io, sid);
+            var out = a;
+            out.stale_cookie = true;
+            return out;
+        }
+
+        /// Why this account may not sign in (order as in the original: confirmation, approval, ban).
+        fn refusal(self: Self, user: model.LoginUser) ?[]const u8 {
+            if (self.cfg.require_email_verification and !user.confirmed) return msg_not_confirmed;
+            if (self.cfg.require_user_approval and !user.enabled) return msg_not_activated;
+            if (user.banned) return msg_banned;
+            return null;
+        }
+
+        fn toLogin(self: Self, arena: Allocator, a: Auth, secure: bool) !Response {
+            var r = try self.redirect(arena, .see_other, "/login");
+            if (a.stale_cookie) r.set_cookie = clearCookie(secure);
+            return r;
+        }
+
+        fn accountPage(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
+            const a = try self.authenticate(arena, req, now_ms);
+            const user = a.user orelse return self.toLogin(arena, a, req.secure);
+            const s = a.session.?;
+            return .{ .body = try pages.account(arena, self.ctx(), .{
+                .csrf = &s.csrf,
+                .user_name = user.name,
+                .api_key = user.apikey,
+                .max_upload_bytes = self.cfg.per_upload_limit,
+                .owner_name = self.cfg.owner_name,
+                .owner_email = self.cfg.owner_email,
+            }) };
+        }
+
+        fn loginForm(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
+            const a = try self.authenticate(arena, req, now_ms);
+            if (a.user != null) return self.redirect(arena, .see_other, "/");
+
+            var token: session.Token = undefined;
+            var set_cookie: ?[]const u8 = if (a.stale_cookie) clearCookie(req.secure) else null;
+            if (a.session) |s| {
+                token = s.csrf;
+            } else {
+                // The anonymous session exists only to carry the CSRF token of this form.
+                const created = try self.state.sessions.create(self.io, now_ms, 0, std.mem.zeroes([32]u8));
+                token = created.session.csrf;
+                set_cookie = try sessionCookie(arena, &created.id, req.secure);
+            }
+            var message: ?pages.Message = null;
+            if (try forms.field(arena, req.query, "msg")) |m| {
+                // A fixed list: nothing from the query string is ever printed.
+                if (std.mem.eql(u8, m, "loggedout")) message = .{ .is_error = false, .text = msg_logged_out };
+            }
+            return .{ .set_cookie = set_cookie, .body = try pages.login(arena, self.ctx(), .{ .csrf = &token, .message = message }) };
+        }
+
+        fn forbidden(self: Self, arena: Allocator, a: Auth, secure: bool) !Response {
+            var r = try self.problem(arena, .forbidden, "Forbidden", msg_form_expired);
+            if (a.stale_cookie) r.set_cookie = clearCookie(secure);
+            return r;
+        }
+
+        fn loginSubmit(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
+            const a = try self.authenticate(arena, req, now_ms);
+            if (a.user != null) return self.redirect(arena, .see_other, "/");
+            const anon = a.session orelse return self.forbidden(arena, a, req.secure);
+            if (!csrf.originOk(req.origin, req.host)) return self.forbidden(arena, a, req.secure);
+            if (!csrf.tokenMatches(&anon.csrf, try forms.field(arena, req.body, "csrf"))) return self.forbidden(arena, a, req.secure);
+
+            const email = (try forms.field(arena, req.body, "email")) orelse "";
+            const pw = (try forms.field(arena, req.body, "password")) orelse "";
+            const key = throttle.keyFor(email, req.client_ip);
+            if (self.state.throttle.retryAfter(self.io, now_ms, key)) |seconds| {
+                var r = try self.loginAgain(arena, &anon.csrf, email, .too_many_requests, try std.fmt.allocPrint(arena, "Too many login attempts. Please try again in {d} seconds.", .{seconds}));
+                r.retry_after = try std.fmt.allocPrint(arena, "{d}", .{seconds});
+                return r;
+            }
+
+            const found: ?model.LoginUser = if (email.len == 0 or email.len > max_email_len or pw.len > max_password_len)
+                null
+            else
+                try self.db.findUserByEmail(arena, email);
+            var matched = false;
+            if (found) |u| {
+                matched = password.verify(u.password, pw);
+            } else {
+                _ = password.verify(&self.state.dummy_hash, pw);
+                _ = self.state.dummy_verifies.fetchAdd(1, .monotonic);
+            }
+            if (!matched) {
+                self.state.throttle.fail(self.io, now_ms, key);
+                return self.loginAgain(arena, &anon.csrf, email, .unauthorized, msg_bad_credentials);
+            }
+            const user = found.?;
+            // Only now, with the right password in hand, is the state of the account told.
+            if (self.refusal(user)) |why| return self.loginAgain(arena, &anon.csrf, email, .forbidden, why);
+
+            var stored: []const u8 = user.password;
+            if (password.needsRehash(user.password, self.cfg.password_hash_rounds)) rehash: {
+                const fresh = password.hash(self.io, pw, self.cfg.password_hash_rounds) catch |err| {
+                    log.warn("rehash failed: {s}", .{@errorName(err)});
+                    break :rehash;
+                };
+                var ts_buf: [19]u8 = undefined;
+                const ts = clock.formatUtc(&ts_buf, @intCast(@divFloor(now_ms, 1000)));
+                self.db.updatePassword(user.id, &fresh, ts) catch |err| {
+                    // The login itself succeeded: a failed upgrade is tried again at the next one.
+                    log.warn("storing the rehashed password failed: {s}", .{@errorName(err)});
+                    break :rehash;
+                };
+                stored = try arena.dupe(u8, &fresh);
+            }
+
+            self.state.throttle.succeed(self.io, key);
+            // A new id at every login (session fixation), and the anonymous one is gone.
+            if (a.sid) |sid| self.state.sessions.destroy(self.io, sid);
+            const created = try self.state.sessions.create(self.io, now_ms, user.id, password.fingerprint(stored));
+            var r = try self.redirect(arena, .see_other, "/");
+            r.set_cookie = try sessionCookie(arena, &created.id, req.secure);
+            return r;
+        }
+
+        fn loginAgain(self: Self, arena: Allocator, token: *const session.Token, email: []const u8, status: http.Status, text: []const u8) !Response {
+            return .{ .status = status, .body = try pages.login(arena, self.ctx(), .{
+                .csrf = token,
+                .email = email,
+                .message = .{ .is_error = true, .text = text },
+            }) };
+        }
+
+        fn logout(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
+            const sid = forms.cookie(req.cookie, cookie_name) orelse return self.toLogin(arena, .{}, req.secure);
+            const s = self.state.sessions.lookup(self.io, now_ms, sid, false) orelse return self.toLogin(arena, .{ .stale_cookie = true }, req.secure);
+            if (!csrf.originOk(req.origin, req.host)) return self.forbidden(arena, .{}, req.secure);
+            if (!csrf.tokenMatches(&s.csrf, try forms.field(arena, req.body, "csrf"))) return self.forbidden(arena, .{}, req.secure);
+            self.state.sessions.destroy(self.io, sid);
+            var r = try self.redirect(arena, .see_other, "/login?msg=loggedout");
+            r.set_cookie = clearCookie(req.secure);
+            return r;
+        }
+
+        fn asset(self: Self, arena: Allocator, req: Request, name: []const u8) !Response {
+            const f = self.state.assets.find(name) orelse return self.problem(arena, .not_found, "Not Found", "There is nothing here.");
+            const cache = "public, max-age=3600";
+            if (req.if_none_match) |inm| if (etagMatches(inm, f.etag)) {
+                return .{ .status = .not_modified, .etag = f.etag, .cache_control = cache, .content_type = f.asset.content_type };
+            };
+            return .{ .body = f.asset.body, .content_type = f.asset.content_type, .etag = f.etag, .cache_control = cache };
+        }
+    };
+}
+
+// ---- tests -----------------------------------------------------------------------------------
+
+const testing = std.testing;
+const FakeDb = @import("../fake_db.zig").FakeDb;
+
+const t0: i64 = 1_800_000_000_000;
+const host = "files.example.com";
+
+/// A user "me@example.com" (id 7, password "correct horse") behind the handler, at bcrypt cost 4.
+const Fx = struct {
+    arena_state: std.heap.ArenaAllocator,
+    db: FakeDb,
+    cfg: Config,
+    state: State,
+    hash: password.Hash,
+
+    fn setup(self: *Fx, base: []const u8) !void {
+        self.arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        self.db = FakeDb.init(testing.allocator);
+        self.cfg = .{
+            .db_host = "",
+            .db_port = 3306,
+            .db_database = "",
+            .db_username = "",
+            .db_password = "",
+            .upload_url = "https://files.example.com/",
+            .upload_host = "files.example.com",
+            .slug_length = 3,
+            .per_upload_limit = 20_000_000,
+            .user_storage_quota = 0,
+            .require_user_approval = true,
+            .require_email_verification = true,
+            .sendfile = .none,
+            .storage_path = "",
+            .listen_host = "127.0.0.1",
+            .listen_port = 8080,
+            .ui_base_path = base,
+            .password_hash_rounds = 4,
+        };
+        self.state = try State.init(testing.allocator, testing.io, &self.cfg);
+        self.hash = try password.hash(testing.io, "correct horse", 4);
+        try self.db.addLogin(.{ .id = 7, .name = "me", .email = "me@example.com", .apikey = "APIKEY7", .password = &self.hash });
+    }
+
+    fn deinit(self: *Fx) void {
+        self.state.deinit();
+        self.db.deinit();
+        self.arena_state.deinit();
+    }
+
+    fn call(self: *Fx, req: Request, now_ms: i64) !Response {
+        const ui: Ui(FakeDb) = .{ .cfg = &self.cfg, .db = &self.db, .io = testing.io, .state = &self.state };
+        return ui.handle(self.arena_state.allocator(), req, now_ms);
+    }
+
+    fn get(self: *Fx, path: []const u8, cookie: ?[]const u8, now_ms: i64) !Response {
+        return self.call(.{ .method = .GET, .path = path, .host = host, .cookie = cookie, .client_ip = "203.0.113.5" }, now_ms);
+    }
+
+    fn post(self: *Fx, path: []const u8, body: []const u8, cookie: ?[]const u8, now_ms: i64) !Response {
+        return self.call(.{ .method = .POST, .path = path, .host = host, .cookie = cookie, .body = body, .client_ip = "203.0.113.5" }, now_ms);
+    }
+
+    /// The anonymous session of a fresh login page: its cookie header and CSRF token.
+    fn loginPage(self: *Fx, path: []const u8, now_ms: i64) !struct { cookie: []const u8, token: []const u8 } {
+        const r = try self.get(path, null, now_ms);
+        try testing.expectEqual(http.Status.ok, r.status);
+        return .{ .cookie = cookiePair(r.set_cookie.?), .token = tokenIn(r.body) };
+    }
+
+    fn form(self: *Fx, token: []const u8, email: []const u8, pw: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(self.arena_state.allocator(), "csrf={s}&email={s}&password={s}", .{ token, email, pw });
+    }
+
+    /// A complete sign-in; returns the cookie header of the new session.
+    fn signIn(self: *Fx, now_ms: i64) ![]const u8 {
+        const page = try self.loginPage("/login", now_ms);
+        const r = try self.post("/login", try self.form(page.token, "me%40example.com", "correct+horse"), page.cookie, now_ms);
+        try testing.expectEqual(http.Status.see_other, r.status);
+        return cookiePair(r.set_cookie.?);
+    }
+};
+
+/// `zup_session=ID; Path=...` -> `zup_session=ID`
+fn cookiePair(set_cookie: []const u8) []const u8 {
+    return set_cookie[0..std.mem.indexOfScalar(u8, set_cookie, ';').?];
+}
+
+fn tokenIn(page: []const u8) []const u8 {
+    const marker = "name=\"csrf\" value=\"";
+    const start = std.mem.indexOf(u8, page, marker).? + marker.len;
+    return page[start .. start + session.id_len];
+}
+
+/// The token with its first character changed: same length, certainly not the same.
+fn wrongToken(arena: Allocator, token: []const u8) ![]const u8 {
+    const out = try arena.dupe(u8, token);
+    out[0] = if (out[0] == 'A') 'B' else 'A';
+    return out;
+}
+
+fn has(hay: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+test "matches: with a prefix everything below it, without one only the UI's own paths" {
+    var c: Config = undefined;
+    c.ui_base_path = "/z";
+    try testing.expect(matches(&c, "/z"));
+    try testing.expect(matches(&c, "/z/"));
+    try testing.expect(matches(&c, "/z/login"));
+    try testing.expect(matches(&c, "/z/whatever/else"));
+    try testing.expect(!matches(&c, "/zz"));
+    try testing.expect(!matches(&c, "/login"));
+    try testing.expect(!matches(&c, "/abc.png"));
+    c.ui_base_path = "";
+    try testing.expect(matches(&c, "/"));
+    try testing.expect(matches(&c, "/login"));
+    try testing.expect(matches(&c, "/logout"));
+    try testing.expect(matches(&c, "/assets/app.css"));
+    try testing.expect(!matches(&c, "/abc.png"));
+    try testing.expect(!matches(&c, "/api/upload"));
+    try testing.expect(!matches(&c, "/loginx"));
+}
+
+test "the login form makes an anonymous session; cookie flags; security headers" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const r = try fx.get("/login", null, t0);
+    try testing.expectEqual(http.Status.ok, r.status);
+    try testing.expect(has(r.body, "name=\"csrf\" value=\""));
+    const c = r.set_cookie.?;
+    try testing.expect(std.mem.startsWith(u8, c, "zup_session="));
+    try testing.expect(has(c, "; Path=/"));
+    try testing.expect(has(c, "; HttpOnly"));
+    try testing.expect(has(c, "; SameSite=Lax"));
+    try testing.expect(!has(c, "Secure"));
+    try testing.expect(!has(c, "Max-Age") and !has(c, "Expires")); // gone when the browser closes
+    try testing.expectEqualStrings("no-store", r.cache_control);
+
+    var buf: [Response.max_headers]http.Header = undefined;
+    const hs = r.headers(&buf);
+    var csp_seen = false;
+    var nosniff = false;
+    for (hs) |h| {
+        if (std.mem.eql(u8, h.name, "content-security-policy")) csp_seen = std.mem.eql(u8, h.value, csp);
+        if (std.mem.eql(u8, h.name, "x-content-type-options")) nosniff = std.mem.eql(u8, h.value, "nosniff");
+    }
+    try testing.expect(csp_seen and nosniff);
+    try testing.expect(has(csp, "default-src 'none'") and has(csp, "script-src 'self'") and has(csp, "frame-ancestors 'none'"));
+
+    const secure = try fx.call(.{ .method = .GET, .path = "/login", .host = host, .client_ip = "1.2.3.4", .secure = true }, t0);
+    try testing.expect(has(secure.set_cookie.?, "; Secure"));
+}
+
+test "a second visit to the login form reuses the anonymous session" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const first = try fx.loginPage("/login", t0);
+    const again = try fx.get("/login", first.cookie, t0 + 1000);
+    try testing.expect(again.set_cookie == null);
+    try testing.expectEqualStrings(first.token, tokenIn(again.body));
+}
+
+test "signing in: a new id, a redirect to the account page, the anonymous session gone" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const page = try fx.loginPage("/login", t0);
+    const r = try fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0 + 1000);
+    try testing.expectEqual(http.Status.see_other, r.status);
+    try testing.expectEqualStrings("/", r.location.?);
+    const new_cookie = cookiePair(r.set_cookie.?);
+    try testing.expect(!std.mem.eql(u8, new_cookie, page.cookie)); // session fixation: not the old id
+    // the old (anonymous) id is dead: not just "not signed in", the session itself is gone
+    try testing.expect(fx.state.sessions.lookup(testing.io, t0 + 2000, page.cookie["zup_session=".len..], false) == null);
+    try testing.expectEqual(http.Status.see_other, (try fx.get("/", page.cookie, t0 + 2000)).status);
+    // the new one opens the account page
+    const acct = try fx.get("/", new_cookie, t0 + 2000);
+    try testing.expectEqual(http.Status.ok, acct.status);
+    try testing.expect(has(acct.body, "Welcome to uPste, me."));
+    try testing.expect(has(acct.body, "value=\"APIKEY7\""));
+    try testing.expect(has(acct.body, "Logout"));
+}
+
+test "a wrong password is a 401 with the same message as an unknown email, and the email is kept" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const page = try fx.loginPage("/login", t0);
+    const wrong = try fx.post("/login", try fx.form(page.token, "me%40example.com", "nope"), page.cookie, t0);
+    try testing.expectEqual(http.Status.unauthorized, wrong.status);
+    try testing.expect(wrong.set_cookie == null);
+    try testing.expect(has(wrong.body, "These credentials do not match our records."));
+    try testing.expect(has(wrong.body, "value=\"me@example.com\""));
+    try testing.expectEqual(@as(usize, 0), fx.state.dummy_verifies.load(.monotonic));
+
+    const unknown = try fx.post("/login", try fx.form(page.token, "nobody%40example.com", "whatever"), page.cookie, t0);
+    try testing.expectEqual(http.Status.unauthorized, unknown.status);
+    try testing.expect(has(unknown.body, "These credentials do not match our records."));
+    // the time does not tell: the same bcrypt work was done against a dummy hash
+    try testing.expectEqual(@as(usize, 1), fx.state.dummy_verifies.load(.monotonic));
+}
+
+test "five failures lock the key: 429 with Retry-After, even for the right password" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const page = try fx.loginPage("/login", t0);
+    var i: usize = 0;
+    while (i < 5) : (i += 1) {
+        const r = try fx.post("/login", try fx.form(page.token, "me%40example.com", "bad"), page.cookie, t0 + 1000);
+        try testing.expectEqual(http.Status.unauthorized, r.status);
+    }
+    const locked = try fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0 + 2000);
+    try testing.expectEqual(http.Status.too_many_requests, locked.status);
+    try testing.expectEqualStrings("59", locked.retry_after.?);
+    try testing.expect(has(locked.body, "Please try again in 59 seconds."));
+    try testing.expect(locked.set_cookie == null);
+    // another address is not affected, and the lock ends with the window
+    const other = try fx.call(.{ .method = .POST, .path = "/login", .host = host, .cookie = page.cookie, .client_ip = "198.51.100.9", .body = try fx.form(page.token, "me%40example.com", "correct+horse") }, t0 + 2000);
+    try testing.expectEqual(http.Status.see_other, other.status);
+    const later = try fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0 + 61_000);
+    try testing.expectEqual(http.Status.forbidden, later.status); // anonymous session was consumed by the other login
+}
+
+test "a right password for an account that may not sign in is told why (and a wrong one is not)" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const page = try fx.loginPage("/login", t0);
+    const good = try fx.form(page.token, "me%40example.com", "correct+horse");
+    const bad = try fx.form(page.token, "me%40example.com", "wrong");
+
+    fx.db.logins.items[0].confirmed = false;
+    var r = try fx.post("/login", good, page.cookie, t0);
+    try testing.expectEqual(http.Status.forbidden, r.status);
+    try testing.expect(has(r.body, "has not been confirmed"));
+    try testing.expect(r.set_cookie == null);
+    fx.db.logins.items[0].confirmed = true;
+
+    fx.db.logins.items[0].enabled = false;
+    r = try fx.post("/login", good, page.cookie, t0);
+    try testing.expectEqual(http.Status.forbidden, r.status);
+    try testing.expect(has(r.body, "has not been approved yet"));
+    fx.db.logins.items[0].enabled = true;
+
+    fx.db.logins.items[0].banned = true;
+    r = try fx.post("/login", good, page.cookie, t0);
+    try testing.expectEqual(http.Status.forbidden, r.status);
+    try testing.expect(has(r.body, "You have been banned."));
+    // without the password nothing is revealed about the account
+    r = try fx.post("/login", bad, page.cookie, t0);
+    try testing.expectEqual(http.Status.unauthorized, r.status);
+    try testing.expect(has(r.body, "These credentials do not match"));
+}
+
+test "the approval and confirmation requirements follow the settings" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    fx.cfg.require_user_approval = false;
+    fx.cfg.require_email_verification = false;
+    fx.db.logins.items[0].confirmed = false;
+    fx.db.logins.items[0].enabled = false;
+    const cookie = try fx.signIn(t0);
+    try testing.expectEqual(http.Status.ok, (try fx.get("/", cookie, t0 + 1)).status);
+}
+
+test "a form without the right token, session or origin is refused" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const page = try fx.loginPage("/login", t0);
+    const good = try fx.form(page.token, "me%40example.com", "correct+horse");
+
+    // no cookie at all
+    try testing.expectEqual(http.Status.forbidden, (try fx.post("/login", good, null, t0)).status);
+    // wrong, empty and missing tokens
+    try testing.expectEqual(http.Status.forbidden, (try fx.post("/login", try fx.form(try wrongToken(fx.arena_state.allocator(), page.token), "me%40example.com", "correct+horse"), page.cookie, t0)).status);
+    try testing.expectEqual(http.Status.forbidden, (try fx.post("/login", "email=me%40example.com&password=correct+horse", page.cookie, t0)).status);
+    // a foreign Origin, with everything else right
+    var foreign: Request = .{ .method = .POST, .path = "/login", .host = host, .cookie = page.cookie, .body = good, .client_ip = "1.2.3.4", .origin = "https://evil.example" };
+    try testing.expectEqual(http.Status.forbidden, (try fx.call(foreign, t0)).status);
+    foreign.origin = "null";
+    try testing.expectEqual(http.Status.forbidden, (try fx.call(foreign, t0)).status);
+    // the same host passes (https or http: the scheme is not compared)
+    foreign.origin = "https://files.example.com";
+    try testing.expectEqual(http.Status.see_other, (try fx.call(foreign, t0)).status);
+    // a refused form does not count against the login limiter
+    try testing.expectEqual(@as(usize, 0), fx.state.throttle.map.count());
+}
+
+test "the right password with an expired anonymous session asks to start over" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const page = try fx.loginPage("/login", t0);
+    const r = try fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0 + session.anonymous_ttl_ms + 1);
+    try testing.expectEqual(http.Status.forbidden, r.status);
+    try testing.expect(std.mem.startsWith(u8, r.set_cookie.?, "zup_session=;")); // the stale cookie is dropped
+    try testing.expect(has(r.set_cookie.?, "Max-Age=0"));
+}
+
+test "oversized or empty fields are a failed login, not a lookup" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const page = try fx.loginPage("/login", t0);
+    const long_email = try testing.allocator.alloc(u8, 300);
+    defer testing.allocator.free(long_email);
+    @memset(long_email, 'a');
+    var r = try fx.post("/login", try fx.form(page.token, long_email, "x"), page.cookie, t0);
+    try testing.expectEqual(http.Status.unauthorized, r.status);
+    r = try fx.post("/login", try fx.form(page.token, "", ""), page.cookie, t0);
+    try testing.expectEqual(http.Status.unauthorized, r.status);
+    const long_pw = try testing.allocator.alloc(u8, 1025);
+    defer testing.allocator.free(long_pw);
+    @memset(long_pw, 'p');
+    r = try fx.post("/login", try fx.form(page.token, "me%40example.com", long_pw), page.cookie, t0);
+    try testing.expectEqual(http.Status.unauthorized, r.status);
+}
+
+test "a database failure while signing in is the caller's error, and nothing is recorded" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const page = try fx.loginPage("/login", t0);
+    fx.db.fail_find_login_once = error.ConnectionLost;
+    try testing.expectError(error.ConnectionLost, fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0));
+    try testing.expectEqual(@as(usize, 0), fx.state.throttle.map.count());
+}
+
+test "an old hash is upgraded at sign-in, still verifies, and PHP's prefix is kept" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    fx.cfg.password_hash_rounds = 5;
+    const cookie = try fx.signIn(t0);
+    const stored = fx.db.passwordOf(7).?;
+    try testing.expect(std.mem.startsWith(u8, stored, "$2y$05$"));
+    try testing.expect(password.verify(stored, "correct horse"));
+    // the session was made for the new hash, so it stays valid
+    try testing.expectEqual(http.Status.ok, (try fx.get("/", cookie, t0 + 1)).status);
+    // and there is nothing to upgrade the second time
+    _ = try fx.signIn(t0 + 2);
+    try testing.expectEqualStrings(stored, fx.db.passwordOf(7).?);
+}
+
+test "a failed upgrade does not stop the sign-in" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    fx.cfg.password_hash_rounds = 5;
+    fx.db.fail_update_password_once = error.QueryFailed;
+    const cookie = try fx.signIn(t0);
+    try testing.expectEqual(http.Status.ok, (try fx.get("/", cookie, t0 + 1)).status);
+    try testing.expect(std.mem.startsWith(u8, fx.db.passwordOf(7).?, "$2y$04$")); // unchanged
+}
+
+test "the account page needs a session, which ends at once for a ban, an un-approval or a new password" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const to_login = try fx.get("/", null, t0);
+    try testing.expectEqual(http.Status.see_other, to_login.status);
+    try testing.expectEqualStrings("/login", to_login.location.?);
+    try testing.expect(to_login.set_cookie == null);
+
+    // banned after signing in
+    var cookie = try fx.signIn(t0);
+    fx.db.logins.items[0].banned = true;
+    var r = try fx.get("/", cookie, t0 + 1);
+    try testing.expectEqual(http.Status.see_other, r.status);
+    try testing.expect(has(r.set_cookie.?, "Max-Age=0"));
+    fx.db.logins.items[0].banned = false;
+    try testing.expectEqual(http.Status.see_other, (try fx.get("/", cookie, t0 + 2)).status); // the session is gone for good
+
+    // approval taken back
+    cookie = try fx.signIn(t0 + 3);
+    fx.db.logins.items[0].enabled = false;
+    try testing.expectEqual(http.Status.see_other, (try fx.get("/", cookie, t0 + 4)).status);
+    fx.db.logins.items[0].enabled = true;
+
+    // the password changed (for instance reset on the PHP side)
+    cookie = try fx.signIn(t0 + 5);
+    try fx.db.updatePassword(7, "$2y$04$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "now");
+    r = try fx.get("/", cookie, t0 + 6);
+    try testing.expectEqual(http.Status.see_other, r.status);
+
+    // the user was deleted
+    try fx.db.updatePassword(7, &fx.hash, "now");
+    cookie = try fx.signIn(t0 + 7);
+    fx.db.logins.items[0].id = 99;
+    try testing.expectEqual(http.Status.see_other, (try fx.get("/", cookie, t0 + 8)).status);
+}
+
+test "a session ends after the idle time, and the owner check does not renew it" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const cookie = try fx.signIn(t0);
+    const idle_ms = @as(i64, fx.cfg.session_lifetime_min) * 60_000;
+    try testing.expectEqual(http.Status.ok, (try fx.get("/", cookie, t0 + idle_ms - 1)).status); // renews
+    try testing.expectEqual(http.Status.ok, (try fx.get("/", cookie, t0 + 2 * idle_ms - 2)).status);
+    try testing.expect(fx.state.ownerIsViewing(testing.io, t0 + 2 * idle_ms - 3, cookie, 7));
+    try testing.expectEqual(http.Status.see_other, (try fx.get("/", cookie, t0 + 3 * idle_ms)).status);
+}
+
+test "signing in while signed in goes to the account page, the login form too" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const cookie = try fx.signIn(t0);
+    const r = try fx.get("/login", cookie, t0 + 1);
+    try testing.expectEqual(http.Status.see_other, r.status);
+    try testing.expectEqualStrings("/", r.location.?);
+    try testing.expectEqual(http.Status.see_other, (try fx.post("/login", "x=1", cookie, t0 + 1)).status);
+}
+
+test "logout needs POST and the token; it ends the session and clears the cookie" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const cookie = try fx.signIn(t0);
+    const acct = try fx.get("/", cookie, t0 + 1);
+    const token = tokenIn(acct.body);
+
+    const get = try fx.get("/logout", cookie, t0 + 2);
+    try testing.expectEqual(http.Status.method_not_allowed, get.status);
+    try testing.expectEqualStrings("POST", get.allow.?);
+
+    // without the token (what a forged cross-site POST would look like): refused, session intact
+    try testing.expectEqual(http.Status.forbidden, (try fx.post("/logout", "", cookie, t0 + 3)).status);
+    try testing.expectEqual(http.Status.forbidden, (try fx.post("/logout", "csrf=nope", cookie, t0 + 3)).status);
+    try testing.expectEqual(http.Status.ok, (try fx.get("/", cookie, t0 + 4)).status);
+    const foreign: Request = .{ .method = .POST, .path = "/logout", .host = host, .cookie = cookie, .body = try std.fmt.allocPrint(fx.arena_state.allocator(), "csrf={s}", .{token}), .client_ip = "1.2.3.4", .origin = "https://evil.example" };
+    try testing.expectEqual(http.Status.forbidden, (try fx.call(foreign, t0 + 5)).status);
+
+    const out = try fx.post("/logout", try std.fmt.allocPrint(fx.arena_state.allocator(), "csrf={s}", .{token}), cookie, t0 + 6);
+    try testing.expectEqual(http.Status.see_other, out.status);
+    try testing.expectEqualStrings("/login?msg=loggedout", out.location.?);
+    try testing.expect(has(out.set_cookie.?, "Max-Age=0"));
+    try testing.expectEqual(http.Status.see_other, (try fx.get("/", cookie, t0 + 7)).status);
+    // without a session it only goes to the login page
+    try testing.expectEqual(http.Status.see_other, (try fx.post("/logout", "", null, t0 + 8)).status);
+}
+
+test "the logged-out notice comes from a fixed list; nothing from the query is printed" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var r = try fx.call(.{ .method = .GET, .path = "/login", .query = "msg=loggedout", .host = host, .client_ip = "1.2.3.4" }, t0);
+    try testing.expect(has(r.body, "You have been logged out."));
+    r = try fx.call(.{ .method = .GET, .path = "/login", .query = "msg=%3Cscript%3Ealert(1)%3C%2Fscript%3E", .host = host, .client_ip = "1.2.3.4" }, t0);
+    try testing.expect(!has(r.body, "alert(1)"));
+    try testing.expect(!has(r.body, "logged out"));
+}
+
+test "with a prefix: the bare prefix redirects, links carry it, other paths are not the UI" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    const bare = try fx.get("/z", null, t0);
+    try testing.expectEqual(http.Status.moved_permanently, bare.status);
+    try testing.expectEqualStrings("/z/", bare.location.?);
+    const page = try fx.loginPage("/z/login", t0);
+    const r = try fx.post("/z/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0);
+    try testing.expectEqualStrings("/z/", r.location.?);
+    const acct = try fx.get("/z/", cookiePair(r.set_cookie.?), t0 + 1);
+    try testing.expect(has(acct.body, "action=\"/z/logout\""));
+    try testing.expect(has(acct.body, "src=\"/z/assets/upload.js\""));
+    try testing.expectEqualStrings("/z/login", (try fx.get("/z/", null, t0)).location.?);
+    try testing.expectEqual(http.Status.not_found, (try fx.get("/z/nothing", null, t0)).status);
+    // the cookie is for the whole site, not only the prefix: the files are under /
+    try testing.expect(has(page.cookie, "zup_session=") and has((try fx.get("/z/login", null, t0)).set_cookie.?, "; Path=/;"));
+}
+
+test "assets: content, ETag, conditional requests, unknown names, methods" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const r = try fx.get("/assets/app.css", null, t0);
+    try testing.expectEqual(http.Status.ok, r.status);
+    try testing.expectEqualStrings("text/css; charset=utf-8", r.content_type);
+    try testing.expectEqualStrings("public, max-age=3600", r.cache_control);
+    try testing.expect(r.body.len > 0);
+    const etag = r.etag.?;
+
+    const cond = try fx.call(.{ .method = .GET, .path = "/assets/app.css", .host = host, .client_ip = "1.2.3.4", .if_none_match = etag }, t0);
+    try testing.expectEqual(http.Status.not_modified, cond.status);
+    try testing.expectEqual(@as(usize, 0), cond.body.len);
+    const weak = try fx.call(.{ .method = .GET, .path = "/assets/app.css", .host = host, .client_ip = "1.2.3.4", .if_none_match = try std.fmt.allocPrint(fx.arena_state.allocator(), "\"x\", W/{s}", .{etag}) }, t0);
+    try testing.expectEqual(http.Status.not_modified, weak.status);
+    const any = try fx.call(.{ .method = .GET, .path = "/assets/app.css", .host = host, .client_ip = "1.2.3.4", .if_none_match = "*" }, t0);
+    try testing.expectEqual(http.Status.not_modified, any.status);
+    const stale = try fx.call(.{ .method = .GET, .path = "/assets/app.css", .host = host, .client_ip = "1.2.3.4", .if_none_match = "\"old\"" }, t0);
+    try testing.expectEqual(http.Status.ok, stale.status);
+
+    try testing.expectEqual(http.Status.not_found, (try fx.get("/assets/nope.css", null, t0)).status);
+    try testing.expectEqual(http.Status.not_found, (try fx.get("/assets/", null, t0)).status);
+    try testing.expectEqual(http.Status.not_found, (try fx.get("/assets/../ui.zig", null, t0)).status);
+    try testing.expectEqual(http.Status.method_not_allowed, (try fx.post("/assets/app.css", "", null, t0)).status);
+}
+
+test "other methods and unknown paths" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    const del = try fx.call(.{ .method = .DELETE, .path = "/z/login", .host = host, .client_ip = "1.2.3.4" }, t0);
+    try testing.expectEqual(http.Status.method_not_allowed, del.status);
+    try testing.expectEqualStrings("GET, HEAD, POST", del.allow.?);
+    const put = try fx.call(.{ .method = .PUT, .path = "/z/", .host = host, .client_ip = "1.2.3.4" }, t0);
+    try testing.expectEqual(http.Status.method_not_allowed, put.status);
+    try testing.expectEqual(http.Status.not_found, (try fx.get("/elsewhere", null, t0)).status); // outside the prefix
+}
+
+test "ownerIsViewing: only a live signed-in session of that very user" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const cookie = try fx.signIn(t0);
+    try testing.expect(fx.state.ownerIsViewing(testing.io, t0 + 1, cookie, 7));
+    try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 1, cookie, 8));
+    try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 1, null, 7));
+    try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 1, "zup_session=garbage", 7));
+    try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 1, "other=1", 7));
+    // a mere anonymous session (the login page) is not an owner
+    const anon = try fx.loginPage("/login", t0);
+    try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 1, anon.cookie, 0));
+    try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 1, anon.cookie, 7));
+    // the same cookie twice is no cookie
+    const twice = try std.fmt.allocPrint(fx.arena_state.allocator(), "{s}; {s}", .{ cookie, cookie });
+    try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 1, twice, 7));
+    // after the idle time it ends
+    try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 200 * 60_000, cookie, 7));
+}

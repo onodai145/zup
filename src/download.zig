@@ -10,6 +10,8 @@ const storage_path = @import("storage_path.zig");
 
 pub const Found = struct {
     upload_id: u64,
+    /// The uploader (a signed-in owner viewing their own file is not counted).
+    user_id: u64,
     /// Relative to STORAGE_PATH: uploads/<md5>/<md5>/<name>
     rel_path: []const u8,
     original_name: []const u8,
@@ -35,6 +37,7 @@ pub fn resolve(arena: std.mem.Allocator, io: Io, db: anytype, root: Io.Dir, name
     if (target.user_banned) return .not_found;
     return .{ .found = .{
         .upload_id = target.upload_id,
+        .user_id = target.user_id,
         .rel_path = try arena.dupe(u8, rel),
         .original_name = target.original_name,
         .name = target.name,
@@ -166,6 +169,7 @@ test "resolve finds files, hides banned owners, missing files and bad names" {
 
     const ok = try resolve(arena, testing.io, &db, tmp.dir, "aB3.png");
     try testing.expectEqualStrings("cat.png", ok.found.original_name);
+    try testing.expectEqual(@as(u64, 7), ok.found.user_id);
     try testing.expect(std.mem.startsWith(u8, ok.found.rel_path, "uploads/"));
     try testing.expect((try resolve(arena, testing.io, &db, tmp.dir, "gone.png")) == .not_found);
     try testing.expect((try resolve(arena, testing.io, &db, tmp.dir, "bad.png")) == .not_found);
@@ -212,7 +216,7 @@ test "prepare builds the three sendfile variants" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const f: Found = .{ .upload_id = 1, .rel_path = "uploads/aa/bb/x.png", .original_name = "my \"cat\"\r\n.png", .name = "x.png" };
+    const f: Found = .{ .upload_id = 1, .user_id = 1, .rel_path = "uploads/aa/bb/x.png", .original_name = "my \"cat\"\r\n.png", .name = "x.png" };
 
     const accel = try prepare(arena, &cfgFor(.x_accel), f);
     try testing.expectEqualStrings("/uploads/aa/bb/x.png", accel.body.x_accel);
