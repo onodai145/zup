@@ -39,6 +39,9 @@ pub const AccountView = struct {
     max_upload_bytes: u64,
     owner_name: []const u8,
     owner_email: []const u8,
+    /// `POST /api/upload` in full, for the examples.
+    api_url: []const u8 = "",
+    message: ?Message = null,
 };
 
 pub const Error = std.mem.Allocator.Error || std.fmt.BufPrintError;
@@ -146,6 +149,7 @@ pub fn account(arena: std.mem.Allocator, ctx: Ctx, v: AccountView) Error![]const
     const max_size = try format.formatBytes(&size_buf, v.max_upload_bytes);
     var h = Html.init(arena);
     try begin(&h, ctx, "My Account", v.signed);
+    if (v.message) |m| try notice(&h, m);
     try h.raw("<article>\n<h2>Welcome to ");
     try h.text(ctx.site_name);
     try h.raw(", ");
@@ -157,7 +161,10 @@ pub fn account(arena: std.mem.Allocator, ctx: Ctx, v: AccountView) Error![]const
     try h.text(v.owner_email);
     try h.raw("</a>.</li>\n<li>Max file size per upload is ");
     try h.text(max_size);
-    try h.raw(".</li>\n<li>Do not upload child porn or malware, you'll be banned without mercy.</li>\n</ul>\n");
+    try h.raw(".</li>\n<li>Do not upload child porn or malware, you'll be banned without mercy.</li>\n");
+    try h.raw("<li>Scripts and third-party integrations are provided for members: <a");
+    try path(&h, ctx, "href", "/u/resources");
+    try h.raw(">Resources</a>.</li>\n</ul>\n");
     try h.raw("<article class=\"notice-error\">\n<h3>WARNING</h3>\n");
     try h.raw("<p>While only members can upload files, all uploads, as well as their original names, are visible to the public if they know (or accidentally find) the URL. ");
     try h.raw("Therefore, <strong>DO NOT</strong> upload anything you consider private as we will not accept any responsibility if it gets leaked. ");
@@ -166,7 +173,20 @@ pub fn account(arena: std.mem.Allocator, ctx: Ctx, v: AccountView) Error![]const
 
     try h.raw("<section>\n<label>API key\n<input id=\"apikey\" class=\"apikey\" type=\"text\" readonly");
     try h.attr("value", v.api_key);
-    try h.raw("></label>\n<div id=\"uploader\" hidden data-upload-url=\"/api/upload\"");
+    try h.raw("></label>\n<form method=\"post\"");
+    try path(&h, ctx, "action", "/u/resetkey");
+    try h.raw("><input type=\"hidden\" name=\"csrf\"");
+    try h.attr("value", v.signed.csrf);
+    try h.raw("><button type=\"submit\" class=\"secondary\">Reset Key</button></form>\n");
+    try h.raw("<p><small>This key allows anyone to upload as you. Do not let anyone else see it.</small></p>\n");
+    try h.raw("<details>\n<summary>API</summary>\n<p><code>POST ");
+    try h.text(v.api_url);
+    try h.raw("</code></p>\n<table><thead><tr><th>Parameter</th><th>Description</th></tr></thead>\n");
+    try h.raw("<tbody><tr><td>key</td><td>Your API key.</td></tr><tr><td>file</td><td>The file to upload.</td></tr></tbody></table>\n<pre>curl -F key=");
+    try h.text(v.api_key);
+    try h.raw(" -F file=@example.png ");
+    try h.text(v.api_url);
+    try h.raw("</pre>\n</details>\n<div id=\"uploader\" hidden data-upload-url=\"/api/upload\"");
     try h.attr("data-max-bytes", try std.fmt.allocPrint(arena, "{d}", .{v.max_upload_bytes}));
     try h.raw(">\n<div id=\"drop\" tabindex=\"0\" role=\"button\">Drag and drop or click to upload files</div>\n");
     try h.raw("<input id=\"files\" type=\"file\" multiple hidden>\n<ul id=\"results\"></ul>\n</div>\n");

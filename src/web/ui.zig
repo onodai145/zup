@@ -5,6 +5,7 @@ const std = @import("std");
 const Io = std.Io;
 const http = std.http;
 const Allocator = std.mem.Allocator;
+const account_ui = @import("account_ui.zig");
 const assets = @import("assets.zig");
 const clock = @import("../clock.zig");
 const Config = @import("../config.zig").Config;
@@ -136,6 +137,7 @@ pub const Viewer = struct { user: model.LoginUser, csrf: []const u8 };
 /// The pages under `/u` (2b spec, section 3).
 const Route = union(enum) {
     home_alias,
+    reset_key,
     uploads,
     delete_all,
     /// The name as it came in the path; the handler checks it.
@@ -147,12 +149,14 @@ const Route = union(enum) {
         return switch (self) {
             .home_alias, .uploads => .get,
             .delete_all, .delete_one => .both,
+            .reset_key => .post,
         };
     }
 };
 
 fn route(rel: []const u8) ?Route {
     if (std.mem.eql(u8, rel, "/u")) return .home_alias;
+    if (std.mem.eql(u8, rel, "/u/resetkey")) return .reset_key;
     const uploads = "/u/uploads";
     if (std.mem.eql(u8, rel, uploads)) return .uploads;
     if (std.mem.startsWith(u8, rel, uploads ++ "/")) {
@@ -333,6 +337,7 @@ pub fn Ui(comptime Db: type) type {
             const viewer: Viewer = .{ .user = user, .csrf = try arena.dupe(u8, &s.csrf) };
             return switch (r) {
                 .home_alias => self.redirect(arena, .see_other, "/"),
+                .reset_key => account_ui.resetKey(self, arena, viewer, now_ms),
                 .uploads => uploads_ui.list(self, arena, req, viewer),
                 .delete_all => uploads_ui.deleteAll(self, arena, req, viewer),
                 .delete_one => |name| uploads_ui.deleteOne(self, arena, req, viewer, name),
@@ -432,6 +437,8 @@ pub fn Ui(comptime Db: type) type {
                 .max_upload_bytes = self.cfg.per_upload_limit,
                 .owner_name = self.cfg.owner_name,
                 .owner_email = self.cfg.owner_email,
+                .api_url = try account_ui.apiUrl(arena, self.cfg.upload_url),
+                .message = pages.doneMessage(try forms.field(arena, req.query, "done")),
             }) };
         }
 

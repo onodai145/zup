@@ -27,4 +27,5 @@ comptime {
     _ = @import("web/ui.zig");
     _ = @import("web/uploads_pages.zig");
     _ = @import("web/uploads_ui.zig");
+    _ = @import("web/account_ui.zig");
 }
