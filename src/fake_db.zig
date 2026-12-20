@@ -13,6 +13,10 @@ pub const FakeDb = struct {
     fail_insert_once: ?anyerror = null,
     /// Emulates a case-insensitive PAD SPACE collation for findDownloadTarget.
     loose_name_match: bool = false,
+    /// The row of the next upload is gone as soon as it is inserted, as if deleted meanwhile.
+    delete_after_insert: bool = false,
+    /// When set, findUploadByName fails with ConnectionLost.
+    fail_find_upload_by_name: bool = false,
     /// When set, the next findUserByEmail / findUserById fails with this error.
     fail_find_login_once: ?anyerror = null,
     /// Runs while `findUserByEmail` is under way, so a test can send another request before this
@@ -215,6 +219,7 @@ pub const FakeDb = struct {
             .original_name = try self.gpa.dupe(u8, n.original_name),
             .original_hash = try self.gpa.dupe(u8, n.original_hash),
         });
+        if (self.delete_after_insert) try self.deleteUploadByName(n.name);
     }
 
     pub fn deleteUploadByName(self: *FakeDb, name: []const u8) !void {
@@ -303,6 +308,7 @@ pub const FakeDb = struct {
     }
 
     pub fn findUploadByName(self: *FakeDb, arena: std.mem.Allocator, user_id: u64, name: []const u8) !?model.Upload {
+        if (self.fail_find_upload_by_name) return error.ConnectionLost;
         for (self.uploads.items) |r| if (r.user_id == user_id and self.nameMatches(r.name, name)) return try uploadOf(arena, r);
         return null;
     }
