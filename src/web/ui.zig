@@ -27,6 +27,21 @@ fn cookieName(secure: bool) []const u8 {
     return if (secure) secure_cookie_name else cookie_name;
 }
 
+/// The login form's own cookie (spec section 8): a random value the form's token is derived from.
+pub const login_cookie_name = "zup_login";
+pub const secure_login_cookie_name = "__Host-" ++ login_cookie_name;
+
+fn loginCookieName(secure: bool) []const u8 {
+    return if (secure) secure_login_cookie_name else login_cookie_name;
+}
+
+/// The value of the request's login cookie, when there is exactly one and it has the right shape.
+fn loginCookie(req: Request) ?session.Token {
+    const value = forms.cookie(req.cookie, loginCookieName(req.secure)) orelse return null;
+    if (!session.isWellFormed(value)) return null;
+    return value[0..session.id_len].*;
+}
+
 /// Spec section 10. `img-src data:` is for the icons Pico CSS draws with data: URIs.
 pub const csp = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -67,11 +82,14 @@ pub const Response = struct {
     content_type: []const u8 = "text/html; charset=utf-8",
     location: ?[]const u8 = null,
     set_cookie: ?[]const u8 = null,
+    /// A second `Set-Cookie`: a page can drop a stale session and set the form's cookie at once.
+    set_login_cookie: ?[]const u8 = null,
     etag: ?[]const u8 = null,
     cache_control: []const u8 = "no-store",
     allow: ?[]const u8 = null,
     retry_after: ?[]const u8 = null,
 
+    /// The six fixed headers of `headers` and its six optional ones.
     pub const max_headers = 12;
 
     /// Every header of the answer, security headers included (spec section 10).
@@ -92,6 +110,7 @@ pub const Response = struct {
         const optional = [_]struct { []const u8, ?[]const u8 }{
             .{ "location", self.location },
             .{ "set-cookie", self.set_cookie },
+            .{ "set-cookie", self.set_login_cookie },
             .{ "etag", self.etag },
             .{ "allow", self.allow },
             .{ "retry-after", self.retry_after },
@@ -118,9 +137,14 @@ pub const State = struct {
     /// One permit per password check that may run at the same time. Anyone can ask for a check,
     /// and bcrypt is costly on purpose: without a bound they would starve the file serving.
     verify_slots: Io.Semaphore,
+    /// Makes the login forms' tokens (spec section 8). New at every start.
+    login_key: csrf.LoginKey,
 
     pub fn init(gpa: Allocator, io: Io, cfg: *const Config) !State {
+        var login_key: csrf.LoginKey = undefined;
+        try io.randomSecure(&login_key);
         return .{
+            .login_key = login_key,
             .sessions = session.Store.init(gpa, @as(i64, cfg.session_lifetime_min) * 60 * 1000),
             .throttle = throttle.Limiter.init(gpa),
             .assets = assets.Table.init(),
@@ -165,8 +189,8 @@ pub fn matches(cfg: *const Config, path: []const u8) bool {
         std.mem.startsWith(u8, rel, "/assets/");
 }
 
-fn sessionCookie(arena: Allocator, id: []const u8, secure: bool) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "{s}={s}{s}{s}", .{ cookieName(secure), id, cookie_attrs, if (secure) "; Secure" else "" });
+fn newCookie(arena: Allocator, name: []const u8, value: []const u8, secure: bool) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}={s}{s}{s}", .{ name, value, cookie_attrs, if (secure) "; Secure" else "" });
 }
 
 fn clearCookie(secure: bool) []const u8 {
@@ -238,7 +262,7 @@ pub fn Ui(comptime Db: type) type {
         const Auth = struct {
             /// The cookie value, when the request had one.
             sid: ?[]const u8 = null,
-            /// The live session (anonymous or not).
+            /// The live session.
             session: ?session.Session = null,
             user: ?model.LoginUser = null,
             /// A cookie was sent that no longer names a usable session: the answer should drop it.
@@ -253,10 +277,6 @@ pub fn Ui(comptime Db: type) type {
                 a.stale_cookie = true;
                 return a;
             };
-            if (!s.isAuthenticated()) {
-                a.session = s;
-                return a;
-            }
             const user = (try self.db.findUserById(arena, s.user_id)) orelse return self.drop(a, sid);
             if (self.refusal(user) != null) return self.drop(a, sid);
             if (!std.mem.eql(u8, &password.fingerprint(user.password), &s.pw_fp)) return self.drop(a, sid);
@@ -304,22 +324,24 @@ pub fn Ui(comptime Db: type) type {
             const a = try self.authenticate(arena, req, now_ms);
             if (a.user != null) return self.redirect(arena, .see_other, "/");
 
-            var token: session.Token = undefined;
-            var set_cookie: ?[]const u8 = if (a.stale_cookie) clearCookie(req.secure) else null;
-            if (a.session) |s| {
-                token = s.csrf;
-            } else {
-                // The anonymous session exists only to carry the CSRF token of this form.
-                const created = try self.state.sessions.create(self.io, now_ms, 0, std.mem.zeroes([32]u8));
-                token = created.session.csrf;
-                set_cookie = try sessionCookie(arena, &created.id, req.secure);
-            }
+            var r: Response = .{};
+            if (a.stale_cookie) r.set_cookie = clearCookie(req.secure);
+            // The form's token comes from a cookie of its own and the server keeps nothing, so
+            // opening this page any number of times cannot get in anybody's way (spec section 17).
+            // A cookie the browser already has is kept: the forms in its other tabs stay good.
+            const value = loginCookie(req) orelse fresh: {
+                const made = try session.randomToken(self.io);
+                r.set_login_cookie = try newCookie(arena, loginCookieName(req.secure), &made, req.secure);
+                break :fresh made;
+            };
+            const token = csrf.loginToken(&self.state.login_key, &value);
             var message: ?pages.Message = null;
             if (try forms.field(arena, req.query, "msg")) |m| {
                 // A fixed list: nothing from the query string is ever printed.
                 if (std.mem.eql(u8, m, "loggedout")) message = .{ .is_error = false, .text = msg_logged_out };
             }
-            return .{ .set_cookie = set_cookie, .body = try pages.login(arena, self.ctx(), .{ .csrf = &token, .message = message }) };
+            r.body = try pages.login(arena, self.ctx(), .{ .csrf = &token, .message = message });
+            return r;
         }
 
         fn forbidden(self: Self, arena: Allocator, a: Auth, secure: bool) !Response {
@@ -331,9 +353,10 @@ pub fn Ui(comptime Db: type) type {
         fn loginSubmit(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
             const a = try self.authenticate(arena, req, now_ms);
             if (a.user != null) return self.redirect(arena, .see_other, "/");
-            const anon = a.session orelse return self.forbidden(arena, a, req.secure);
             if (!csrf.originOk(req.origin, req.host)) return self.forbidden(arena, a, req.secure);
-            if (!csrf.tokenMatches(&anon.csrf, try forms.field(arena, req.body, "csrf"))) return self.forbidden(arena, a, req.secure);
+            const value = loginCookie(req) orelse return self.forbidden(arena, a, req.secure);
+            const token = csrf.loginToken(&self.state.login_key, &value);
+            if (!csrf.tokenMatches(&token, try forms.field(arena, req.body, "csrf"))) return self.forbidden(arena, a, req.secure);
 
             const email = (try forms.field(arena, req.body, "email")) orelse "";
             const pw = (try forms.field(arena, req.body, "password")) orelse "";
@@ -341,7 +364,7 @@ pub fn Ui(comptime Db: type) type {
             // The attempt is counted here, before the password is checked: attempts still in flight
             // count against the limit too.
             if (self.state.throttle.tryAcquire(self.io, now_ms, key)) |seconds| {
-                var r = try self.loginAgain(arena, &anon.csrf, email, .too_many_requests, try std.fmt.allocPrint(arena, "Too many login attempts. Please try again in {d} seconds.", .{seconds}));
+                var r = try self.loginAgain(arena, &token, email, .too_many_requests, try std.fmt.allocPrint(arena, "Too many login attempts. Please try again in {d} seconds.", .{seconds}));
                 r.retry_after = try std.fmt.allocPrint(arena, "{d}", .{seconds});
                 return r;
             }
@@ -359,12 +382,12 @@ pub fn Ui(comptime Db: type) type {
             if (!usable) _ = self.state.dummy_verifies.fetchAdd(1, .monotonic);
             const stored_hash: []const u8 = if (usable) found.?.password else &self.state.dummy_hash;
             const matched = self.checkPassword(stored_hash, pw) and usable;
-            if (!matched) return self.loginAgain(arena, &anon.csrf, email, .unauthorized, msg_bad_credentials);
+            if (!matched) return self.loginAgain(arena, &token, email, .unauthorized, msg_bad_credentials);
             const user = found.?;
             // Only now, with the right password in hand, is the state of the account told.
             if (self.refusal(user)) |why| {
                 self.state.throttle.release(self.io, key); // not a guess at the password
-                return self.loginAgain(arena, &anon.csrf, email, .forbidden, why);
+                return self.loginAgain(arena, &token, email, .forbidden, why);
             }
 
             var stored: []const u8 = user.password;
@@ -384,11 +407,11 @@ pub fn Ui(comptime Db: type) type {
             }
 
             self.state.throttle.succeed(self.io, key);
-            // A new id at every login (session fixation), and the anonymous one is gone.
+            // A new id at every login (session fixation), and what the browser held before is gone.
             if (a.sid) |sid| self.state.sessions.destroy(self.io, sid);
             const created = try self.state.sessions.create(self.io, now_ms, user.id, password.fingerprint(stored));
             var r = try self.redirect(arena, .see_other, "/");
-            r.set_cookie = try sessionCookie(arena, &created.id, req.secure);
+            r.set_cookie = try newCookie(arena, cookieName(req.secure), &created.id, req.secure);
             return r;
         }
 
@@ -492,11 +515,11 @@ const Fx = struct {
         return self.call(.{ .method = .POST, .path = path, .host = host, .cookie = cookie, .body = body, .client_ip = "203.0.113.5" }, now_ms);
     }
 
-    /// The anonymous session of a fresh login page: its cookie header and CSRF token.
+    /// A fresh login page: the cookie of its form (as the browser sends it back) and the token.
     fn loginPage(self: *Fx, path: []const u8, now_ms: i64) !struct { cookie: []const u8, token: []const u8 } {
         const r = try self.get(path, null, now_ms);
         try testing.expectEqual(http.Status.ok, r.status);
-        return .{ .cookie = cookiePair(r.set_cookie.?), .token = tokenIn(r.body) };
+        return .{ .cookie = cookiePair(r.set_login_cookie.?), .token = tokenIn(r.body) };
     }
 
     fn form(self: *Fx, token: []const u8, email: []const u8, pw: []const u8) ![]const u8 {
@@ -554,15 +577,17 @@ test "matches: with a prefix everything below it, without one only the UI's own 
     try testing.expect(!matches(&c, "/loginx"));
 }
 
-test "the login form makes an anonymous session; cookie flags; security headers" {
+test "the login form sets a cookie of its own and keeps nothing; cookie flags; security headers" {
     var fx: Fx = undefined;
     try fx.setup("");
     defer fx.deinit();
     const r = try fx.get("/login", null, t0);
     try testing.expectEqual(http.Status.ok, r.status);
     try testing.expect(has(r.body, "name=\"csrf\" value=\""));
-    const c = r.set_cookie.?;
-    try testing.expect(std.mem.startsWith(u8, c, "zup_session="));
+    try testing.expect(r.set_cookie == null); // no session before sign-in
+    try testing.expectEqual(@as(usize, 0), fx.state.sessions.map.count());
+    const c = r.set_login_cookie.?;
+    try testing.expect(std.mem.startsWith(u8, c, "zup_login="));
     try testing.expect(has(c, "; Path=/"));
     try testing.expect(has(c, "; HttpOnly"));
     try testing.expect(has(c, "; SameSite=Lax"));
@@ -574,26 +599,28 @@ test "the login form makes an anonymous session; cookie flags; security headers"
     const hs = r.headers(&buf);
     var csp_seen = false;
     var nosniff = false;
+    var cookie_sent = false;
     for (hs) |h| {
         if (std.mem.eql(u8, h.name, "content-security-policy")) csp_seen = std.mem.eql(u8, h.value, csp);
         if (std.mem.eql(u8, h.name, "x-content-type-options")) nosniff = std.mem.eql(u8, h.value, "nosniff");
+        if (std.mem.eql(u8, h.name, "set-cookie")) cookie_sent = std.mem.eql(u8, h.value, c);
     }
-    try testing.expect(csp_seen and nosniff);
+    try testing.expect(csp_seen and nosniff and cookie_sent);
     try testing.expect(has(csp, "default-src 'none'") and has(csp, "script-src 'self'") and has(csp, "frame-ancestors 'none'"));
 
     const secure = try fx.call(.{ .method = .GET, .path = "/login", .host = host, .client_ip = "1.2.3.4", .secure = true }, t0);
-    try testing.expect(has(secure.set_cookie.?, "; Secure"));
+    try testing.expect(has(secure.set_login_cookie.?, "; Secure"));
 }
 
-test "over https the session cookie has the __Host- prefix, and a planted plain one is ignored" {
+test "over https both cookies have the __Host- prefix, and planted plain ones are ignored" {
     var fx: Fx = undefined;
     try fx.setup("");
     defer fx.deinit();
     const a = fx.arena_state.allocator();
-    // Another host of the same domain can set "zup_session" for the parent domain, but no
-    // "__Host-" cookie: the browser then sends both.
+    // Another host of the same domain can set "zup_session" or "zup_login" for the parent domain,
+    // but no "__Host-" cookie: the browser then sends both.
     const id: [session.id_len]u8 = @splat('A');
-    const planted = "zup_session=" ++ id;
+    const planted = "zup_session=" ++ id ++ "; zup_login=" ++ id;
     const https = struct {
         fn get(cookie: ?[]const u8) Request {
             return .{ .method = .GET, .path = "/login", .host = host, .cookie = cookie, .client_ip = "1.2.3.4", .secure = true };
@@ -601,12 +628,11 @@ test "over https the session cookie has the __Host- prefix, and a planted plain 
     };
 
     const page = try fx.call(https.get(planted), t0);
-    const set = page.set_cookie.?;
-    try testing.expect(std.mem.startsWith(u8, set, "__Host-zup_session="));
+    const set = page.set_login_cookie.?;
+    try testing.expect(std.mem.startsWith(u8, set, "__Host-zup_login="));
     try testing.expect(has(set, "; Path=/;") and has(set, "; Secure") and !has(set, "Domain"));
 
-    const both = try std.fmt.allocPrint(a, "{s}; {s}", .{ planted, cookiePair(set) });
-    var post: Request = https.get(both);
+    var post: Request = https.get(try std.fmt.allocPrint(a, "{s}; {s}", .{ planted, cookiePair(set) }));
     post.method = .POST;
     post.body = try fx.form(tokenIn(page.body), "me%40example.com", "correct+horse");
     const signed_in = try fx.call(post, t0);
@@ -645,17 +671,88 @@ test "the referrer policy lets the UI's own forms send their Origin" {
     try testing.expectEqualStrings("same-origin", policy);
 }
 
-test "a second visit to the login form reuses the anonymous session" {
+test "a second visit to the login form keeps the cookie and the token" {
     var fx: Fx = undefined;
     try fx.setup("");
     defer fx.deinit();
     const first = try fx.loginPage("/login", t0);
     const again = try fx.get("/login", first.cookie, t0 + 1000);
-    try testing.expect(again.set_cookie == null);
+    try testing.expect(again.set_login_cookie == null);
     try testing.expectEqualStrings(first.token, tokenIn(again.body));
 }
 
-test "signing in: a new id, a redirect to the account page, the anonymous session gone" {
+test "opening the login form any number of times cancels nobody's form" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const page = try fx.loginPage("/login", t0);
+    var i: usize = 0;
+    while (i < 5000) : (i += 1) _ = try fx.get("/login", null, t0 + 1);
+    try testing.expectEqual(@as(usize, 0), fx.state.sessions.map.count());
+    const r = try fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0 + 2);
+    try testing.expectEqual(http.Status.see_other, r.status);
+}
+
+test "a form stays good while another tab visits, signs in and signs out" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const a = fx.arena_state.allocator();
+    const tab_a = try fx.loginPage("/login", t0);
+    const visit = try fx.get("/", tab_a.cookie, t0 + 1);
+    try testing.expectEqual(http.Status.see_other, visit.status);
+    try testing.expect(visit.set_cookie == null and visit.set_login_cookie == null);
+    const signed = try fx.post("/login", try fx.form(tab_a.token, "me%40example.com", "correct+horse"), tab_a.cookie, t0 + 2);
+    const both = try std.fmt.allocPrint(a, "{s}; {s}", .{ tab_a.cookie, cookiePair(signed.set_cookie.?) });
+    const acct = try fx.get("/", both, t0 + 3);
+    _ = try fx.post("/logout", try std.fmt.allocPrint(a, "csrf={s}", .{tokenIn(acct.body)}), both, t0 + 4);
+    const again = try fx.post("/login", try fx.form(tab_a.token, "me%40example.com", "correct+horse"), tab_a.cookie, t0 + 5);
+    try testing.expectEqual(http.Status.see_other, again.status);
+}
+
+test "a stale session cookie is dropped while the form cookie is set" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const id: [session.id_len]u8 = @splat('A');
+    const r = try fx.get("/login", "zup_session=" ++ id, t0);
+    try testing.expectEqual(http.Status.ok, r.status);
+    var buf: [Response.max_headers]http.Header = undefined;
+    var cleared = false;
+    var set = false;
+    for (r.headers(&buf)) |h| {
+        if (!std.mem.eql(u8, h.name, "set-cookie")) continue;
+        if (std.mem.startsWith(u8, h.value, "zup_session=;") and has(h.value, "Max-Age=0")) cleared = true;
+        if (std.mem.startsWith(u8, h.value, "zup_login=") and !has(h.value, "Max-Age")) set = true;
+    }
+    try testing.expect(cleared and set);
+}
+
+test "two first visits at once: the form whose cookie was replaced says so, and a reload works" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    // two tabs open before the browser holds a cookie: each gets one, the browser keeps the last
+    const first = try fx.loginPage("/login", t0);
+    const second = try fx.loginPage("/login", t0);
+    const r = try fx.post("/login", try fx.form(first.token, "me%40example.com", "correct+horse"), second.cookie, t0 + 1);
+    try testing.expectEqual(http.Status.forbidden, r.status);
+    try testing.expect(has(r.body, "go back to the login page and try again"));
+    const reloaded = try fx.get("/login", second.cookie, t0 + 2);
+    const again = try fx.form(tokenIn(reloaded.body), "me%40example.com", "correct+horse");
+    try testing.expectEqual(http.Status.see_other, (try fx.post("/login", again, second.cookie, t0 + 3)).status);
+}
+
+test "HEAD on the login page stores nothing" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const r = try fx.call(.{ .method = .HEAD, .path = "/login", .host = host, .client_ip = "1.2.3.4" }, t0);
+    try testing.expectEqual(http.Status.ok, r.status);
+    try testing.expectEqual(@as(usize, 0), fx.state.sessions.map.count());
+}
+
+test "signing in: one session, a redirect to the account page; the form cookie is no session" {
     var fx: Fx = undefined;
     try fx.setup("");
     defer fx.deinit();
@@ -663,12 +760,13 @@ test "signing in: a new id, a redirect to the account page, the anonymous sessio
     const r = try fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0 + 1000);
     try testing.expectEqual(http.Status.see_other, r.status);
     try testing.expectEqualStrings("/", r.location.?);
+    try testing.expectEqual(@as(usize, 1), fx.state.sessions.map.count());
     const new_cookie = cookiePair(r.set_cookie.?);
-    try testing.expect(!std.mem.eql(u8, new_cookie, page.cookie)); // session fixation: not the old id
-    // the old (anonymous) id is dead: not just "not signed in", the session itself is gone
-    try testing.expect(fx.state.sessions.lookup(testing.io, t0 + 2000, page.cookie["zup_session=".len..], false) == null);
+    // the form's value signs nobody in, under either name
     try testing.expectEqual(http.Status.see_other, (try fx.get("/", page.cookie, t0 + 2000)).status);
-    // the new one opens the account page
+    const as_session = try std.fmt.allocPrint(fx.arena_state.allocator(), "zup_session={s}", .{page.cookie["zup_login=".len..]});
+    try testing.expectEqual(http.Status.see_other, (try fx.get("/", as_session, t0 + 2000)).status);
+    // the session cookie opens the account page
     const acct = try fx.get("/", new_cookie, t0 + 2000);
     try testing.expectEqual(http.Status.ok, acct.status);
     try testing.expect(has(acct.body, "Welcome to uPste, me."));
@@ -714,7 +812,7 @@ test "five failures lock the key: 429 with Retry-After, even for the right passw
     const other = try fx.call(.{ .method = .POST, .path = "/login", .host = host, .cookie = page.cookie, .client_ip = "198.51.100.9", .body = try fx.form(page.token, "me%40example.com", "correct+horse") }, t0 + 2000);
     try testing.expectEqual(http.Status.see_other, other.status);
     const later = try fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0 + 61_000);
-    try testing.expectEqual(http.Status.forbidden, later.status); // anonymous session was consumed by the other login
+    try testing.expectEqual(http.Status.see_other, later.status); // the same form still works
 }
 
 test "a right password for an account that may not sign in is told why (and a wrong one is not)" {
@@ -760,39 +858,62 @@ test "the approval and confirmation requirements follow the settings" {
     try testing.expectEqual(http.Status.ok, (try fx.get("/", cookie, t0 + 1)).status);
 }
 
-test "a form without the right token, session or origin is refused" {
+test "a form without the right token, cookie or origin is refused" {
     var fx: Fx = undefined;
     try fx.setup("");
     defer fx.deinit();
+    const a = fx.arena_state.allocator();
     const page = try fx.loginPage("/login", t0);
     const good = try fx.form(page.token, "me%40example.com", "correct+horse");
+    const value = page.cookie["zup_login=".len..];
 
     // no cookie at all
     try testing.expectEqual(http.Status.forbidden, (try fx.post("/login", good, null, t0)).status);
     // wrong, empty and missing tokens
-    try testing.expectEqual(http.Status.forbidden, (try fx.post("/login", try fx.form(try wrongToken(fx.arena_state.allocator(), page.token), "me%40example.com", "correct+horse"), page.cookie, t0)).status);
+    try testing.expectEqual(http.Status.forbidden, (try fx.post("/login", try fx.form(try wrongToken(a, page.token), "me%40example.com", "correct+horse"), page.cookie, t0)).status);
     try testing.expectEqual(http.Status.forbidden, (try fx.post("/login", "email=me%40example.com&password=correct+horse", page.cookie, t0)).status);
+    // the token of another visitor's cookie
+    const other = try fx.loginPage("/login", t0);
+    try testing.expect(!std.mem.eql(u8, other.cookie, page.cookie));
+    try testing.expectEqual(http.Status.forbidden, (try fx.post("/login", try fx.form(other.token, "me%40example.com", "correct+horse"), page.cookie, t0)).status);
+    // the cookie twice, or in a shape the server does not make: not used, and the next page replaces it
+    for ([_][]const u8{
+        try std.fmt.allocPrint(a, "{s}; {s}", .{ page.cookie, page.cookie }),
+        try std.fmt.allocPrint(a, "zup_login={s}A", .{value}),
+        try std.fmt.allocPrint(a, "zup_login={s}=", .{value[0 .. value.len - 1]}),
+        "zup_login=short",
+        "zup_login=",
+    }) |bad| {
+        try testing.expectEqual(http.Status.forbidden, (try fx.post("/login", good, bad, t0)).status);
+        try testing.expect((try fx.get("/login", bad, t0)).set_login_cookie != null);
+    }
     // a foreign Origin, with everything else right
     var foreign: Request = .{ .method = .POST, .path = "/login", .host = host, .cookie = page.cookie, .body = good, .client_ip = "1.2.3.4", .origin = "https://evil.example" };
     try testing.expectEqual(http.Status.forbidden, (try fx.call(foreign, t0)).status);
     foreign.origin = "null";
     try testing.expectEqual(http.Status.forbidden, (try fx.call(foreign, t0)).status);
+    // a refused form does not count against the login limiter
+    try testing.expectEqual(@as(usize, 0), fx.state.throttle.map.count());
     // the same host passes (https or http: the scheme is not compared)
     foreign.origin = "https://files.example.com";
     try testing.expectEqual(http.Status.see_other, (try fx.call(foreign, t0)).status);
-    // a refused form does not count against the login limiter
-    try testing.expectEqual(@as(usize, 0), fx.state.throttle.map.count());
 }
 
-test "the right password with an expired anonymous session asks to start over" {
+test "the login form has no expiry of its own, and ends with the process" {
     var fx: Fx = undefined;
     try fx.setup("");
     defer fx.deinit();
     const page = try fx.loginPage("/login", t0);
-    const r = try fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0 + session.anonymous_ttl_ms + 1);
-    try testing.expectEqual(http.Status.forbidden, r.status);
-    try testing.expect(std.mem.startsWith(u8, r.set_cookie.?, "zup_session=;")); // the stale cookie is dropped
-    try testing.expect(has(r.set_cookie.?, "Max-Age=0"));
+    const good = try fx.form(page.token, "me%40example.com", "correct+horse");
+    const day: i64 = 24 * 60 * 60 * 1000;
+    try testing.expectEqual(http.Status.see_other, (try fx.post("/login", good, page.cookie, t0 + 7 * day)).status);
+    // a restart makes a new key: the open form is refused, a reload of the page works
+    fx.state.deinit();
+    fx.state = try State.init(testing.allocator, testing.io, &fx.cfg);
+    try testing.expectEqual(http.Status.forbidden, (try fx.post("/login", good, page.cookie, t0 + 7 * day)).status);
+    const reloaded = try fx.get("/login", page.cookie, t0 + 7 * day);
+    const again = try fx.form(tokenIn(reloaded.body), "me%40example.com", "correct+horse");
+    try testing.expectEqual(http.Status.see_other, (try fx.post("/login", again, page.cookie, t0 + 7 * day)).status);
 }
 
 test "oversized or empty fields are a failed login, not a lookup" {
@@ -1056,7 +1177,8 @@ test "with a prefix: the bare prefix redirects, links carry it, other paths are 
     try testing.expectEqualStrings("/z/login", (try fx.get("/z/", null, t0)).location.?);
     try testing.expectEqual(http.Status.not_found, (try fx.get("/z/nothing", null, t0)).status);
     // the cookie is for the whole site, not only the prefix: the files are under /
-    try testing.expect(has(page.cookie, "zup_session=") and has((try fx.get("/z/login", null, t0)).set_cookie.?, "; Path=/;"));
+    try testing.expect(has(r.set_cookie.?, "; Path=/;"));
+    try testing.expect(has((try fx.get("/z/login", null, t0)).set_login_cookie.?, "; Path=/;"));
 }
 
 test "assets: content, ETag, conditional requests, unknown names, methods" {
@@ -1108,10 +1230,11 @@ test "ownerIsViewing: only a live signed-in session of that very user" {
     try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 1, null, 7));
     try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 1, "zup_session=garbage", 7));
     try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 1, "other=1", 7));
-    // a mere anonymous session (the login page) is not an owner
-    const anon = try fx.loginPage("/login", t0);
-    try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 1, anon.cookie, 0));
-    try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 1, anon.cookie, 7));
+    // the cookie of a login form is nobody's session, under either name
+    const page = try fx.loginPage("/login", t0);
+    try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 1, page.cookie, 7));
+    const as_session = try std.fmt.allocPrint(fx.arena_state.allocator(), "zup_session={s}", .{page.cookie["zup_login=".len..]});
+    try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 1, as_session, 7));
     // the same cookie twice is no cookie
     const twice = try std.fmt.allocPrint(fx.arena_state.allocator(), "{s}; {s}", .{ cookie, cookie });
     try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 1, twice, 7));

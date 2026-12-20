@@ -104,8 +104,8 @@ check_contains "login page: nosniff" "x-content-type-options: nosniff" "$LH"
 check_contains "login page: not cached" "cache-control: no-store" "$LH"
 # "no-referrer" would make browsers send "Origin: null" with the form, which is refused.
 check_contains "login page: the form may send its Origin" "referrer-policy: same-origin" "$LH"
-check_contains "session cookie flags" "set-cookie: zup_session=" "$LH"
-check_contains "session cookie is HttpOnly and SameSite" "; HttpOnly; SameSite=Lax" "$LH"
+check_contains "the login page sets a cookie for its form" "set-cookie: zup_login=" "$LH"
+check_contains "the form cookie is HttpOnly and SameSite" "; HttpOnly; SameSite=Lax" "$LH"
 check "no cookie, no account page" "303 /login" "$(curl -s -m 5 -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" "$U/" | sed 's|http://[^/]*||')"
 
 WRONG=$(curl -s -m 5 -b "$JAR" -c "$JAR" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "csrf=$TOKEN" --data-urlencode "email=dev@example.com" --data-urlencode "password=nope" "$U/login")
@@ -159,6 +159,13 @@ curl -s -m 5 -b "$WORK/jar2" -c "$WORK/jar2" -o /dev/null -H "$H" --data-urlenco
 SESSION2=$(sed -n 's/.*zup_session\t//p' "$WORK/jar2" | head -1)
 check "a session on the second Cookie line is seen" "200" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" -H 'Cookie: a=1' -H "Cookie: zup_session=$SESSION2" "$U/")"
 check "the same cookie on two lines is no session" "303" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: zup_session=$SESSION2" -H "Cookie: zup_session=$SESSION2" "$U/")"
+
+# A flood of login pages from elsewhere cancels nobody's open form (spec section 17).
+curl -s -m 5 -c "$WORK/jar3" -o "$WORK/login3.html" -H "$H" "$U/login"
+check "4200 more login pages are served" "4200" "$(curl -s -m 60 -o /dev/null -w '\n%{http_code}\n' -H "$H" "$U/login?n=[1-4200]" | grep -c '^200$')"
+check "the form opened before them still signs in" "303" "$(curl -s -m 5 -b "$WORK/jar3" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "csrf=$(token_of < "$WORK/login3.html")" --data-urlencode "email=dev@example.com" --data-urlencode "password=devpass" "$U/login")"
+STALE=$(printf 'A%.0s' $(seq 43))
+check "a stale session cookie is dropped and the form cookie set, in one answer" "2" "$(hdrs -H "Cookie: zup_session=$STALE" "$U/login" | grep -c '^set-cookie: ')"
 
 check "server survived everything" "alive" "$(kill -0 "$PID" 2>/dev/null && echo alive || echo dead)"
 check "no error lines in the server log" "0" "$(grep -c -E '\(err\)|panic' "$WORK/server.log")"
