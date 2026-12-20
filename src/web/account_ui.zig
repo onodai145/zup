@@ -77,11 +77,18 @@ pub fn preferences(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewe
     }
     const zone = (try forms.field(arena, req.body, "timezone")) orelse "";
     const items = parseItems((try forms.field(arena, req.body, "pagination-items")) orelse "");
-    var problem: ?[]const u8 = null;
-    if (!self.state.zones.has(zone) and !std.mem.eql(u8, zone, stored.timezone)) problem = "Choose a timezone from the list.";
-    if (items == null) problem = "Uploads per page must be a number from 4 to 50.";
-    if (problem) |text| {
-        shown.message = .{ .is_error = true, .text = text };
+    var problems: [2][]const u8 = undefined;
+    var wrong: usize = 0;
+    if (!self.state.zones.has(zone) and !std.mem.eql(u8, zone, stored.timezone)) {
+        problems[wrong] = "Choose a timezone from the list.";
+        wrong += 1;
+    }
+    if (items == null) {
+        problems[wrong] = "Uploads per page must be a number from 4 to 50.";
+        wrong += 1;
+    }
+    if (wrong > 0) {
+        shown.message = .{ .is_error = true, .text = try std.mem.join(arena, " ", problems[0..wrong]) };
         return .{ .status = .bad_request, .body = try view.preferences(arena, self.ctx(), shown) };
     }
     var buf: [19]u8 = undefined;
@@ -221,6 +228,16 @@ test "preferences: a stored zone with stray spaces is sent back as it is" {
     const me = try fx.signIn(t0);
     // Without a value attribute a browser would send the text with the space trimmed.
     try testing.expect(has((try fx.get("/u/preferences", me, t0)).body, "<option value=\"UTC \" selected>"));
+}
+
+test "preferences: when both fields are wrong, both are named" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const me = try fx.signIn(t0);
+    const r = try fx.signedPost("/u/preferences", me, "timezone=Mars%2FBase&pagination-items=3", t0);
+    try testing.expectEqual(std.http.Status.bad_request, r.status);
+    try testing.expect(has(r.body, "Choose a timezone from the list. Uploads per page must be a number from 4 to 50."));
 }
 
 test "preferences: what is not allowed is a 400 and changes nothing" {
