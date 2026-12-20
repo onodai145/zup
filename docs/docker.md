@@ -100,6 +100,9 @@ Cloudflare のドキュメント(https://developers.cloudflare.com/fundamentals/
 - 導入したあとは、`CLIENT_IP_HEADER=CF-Connecting-IP` にできる。Traefik が `CF-Connecting-IP` を書き換えないこと(通過させること)を、
   実機で確認する。
 
+**削除とキャッシュ**: zup の配信は `Cache-Control` を付けない。Cloudflare は既定で、拡張子(`jpg`、`png`、`gif`、`webp`、`pdf`、`mp4`、`mp3`、`zip`、`svg` など)を見てキャッシュし、`Cache-Control` のない 200 は 120 分保持する(https://developers.cloudflare.com/cache/concepts/default-cache-behavior/ )。
+削除したファイルが、しばらく配られ続けることがある。ゾーンの設定しだいで時間は変わる(本番では未確認)。すぐに止めるには、Cloudflare でその URL を消去(Purge)する。
+
 ## DB
 
 - DB ユーザーのホスト部は、**zup のコンテナが動く Docker ホストを、MariaDB から見たアドレス**にする。`127.0.0.1` ではない。
@@ -110,13 +113,16 @@ Cloudflare のドキュメント(https://developers.cloudflare.com/fundamentals/
 CREATE USER 'zup'@'<Docker ホストのアドレス>' IDENTIFIED BY '<password>';
 GRANT SELECT ON upste.users TO 'zup'@'<Docker ホストのアドレス>';
 GRANT SELECT, INSERT, UPDATE, DELETE ON upste.uploads TO 'zup'@'<Docker ホストのアドレス>';
--- Web UI(2a): ログイン時のパスワードの再ハッシュだけ。users の他の列は書けない。
+-- Web UI(2a): ログイン時のパスワードの再ハッシュ。
 GRANT UPDATE (password, updated_at) ON upste.users TO 'zup'@'<Docker ホストのアドレス>';
+-- Web UI(2b): API キーの再発行と、設定の画面。users で書けるのは、ここまでの列(password、apikey、updated_at)だけ。
+GRANT UPDATE (apikey, updated_at) ON upste.users TO 'zup'@'<Docker ホストのアドレス>';
+GRANT SELECT, INSERT, UPDATE ON upste.preferences TO 'zup'@'<Docker ホストのアドレス>';
 ```
 
 - 既存の `upste` ユーザー(旧 PHP 用)を流用してもつながるが、権限が広いので、専用ユーザーを勧める。
 
-## Web UI の振り分け(2a。Traefik の書式は版に依存する。v3.7 で確認)
+## Web UI の振り分け(2a と 2b。Traefik の書式は版に依存する。v3.7 で確認)
 
 共存の間は `UI_BASE_PATH=/z`(`docs/ops.md` の「Web UI」)。zup のルーターとは別に、画面用のルーターを足す(`deploy/docker/compose.example.yml` に例):
 
@@ -133,6 +139,7 @@ traefik.http.routers.zup-ui.priority=100
 ## Redis(旧 PHP のキャッシュ)
 
 旧 PHP は、`uploads_size:{id}` などの集計を `Cache::rememberForever` で持つ。zup はこれを無効化できない。
+アップロードだけでなく、zup の画面での削除も、旧 PHP の件数と使用量には反映されない(容量の上限がある場合、削除した分も使用中と数えられる)。
 並行運用のあいだ、旧 PHP の `CACHE_DRIVER` を `array` にするか、Redis のそのキーを消す(`docs/cutover.md` の第2節)。
 
 ## NFS

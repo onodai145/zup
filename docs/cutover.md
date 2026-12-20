@@ -57,9 +57,24 @@
 
 4. **ファイルの権限**: `docs/ops.md` の共有グループを設定し、zup のユーザーで `STORAGE_PATH` に書き込めることを確認する。
 
+5. **Web UI(2b)の前提**(画面を使う場合):
+
+   ```sql
+   SELECT @@global.time_zone, @@system_time_zone;
+   SHOW CREATE TABLE preferences;
+   SELECT COUNT(*) FROM users u LEFT JOIN preferences p ON p.user_id = u.id WHERE p.user_id IS NULL;
+   SELECT user_id, COUNT(*) FROM preferences GROUP BY user_id HAVING COUNT(*) > 1;
+   SELECT DISTINCT timezone FROM preferences;
+   SELECT MIN(pagination_items), MAX(pagination_items) FROM preferences;
+   ```
+
+   `preferences` の列が `tests/schema.sql` と違えば、直してから進む。行がない利用者、重複、知らないタイムゾーン名、範囲外の件数があっても、zup は動く。
+   1行目は、アップロード日時の読み方の確認。`created_at` は `TIMESTAMP` で、DB のセッションのタイムゾーンを通して読み書きされる。zup も旧 PHP もこれを変えないので、書いたときと同じ値が読める。サーバーのタイムゾーンに夏時間がある場合は、時刻を戻す1時間の値が区別できない。
+
 ## 2. 旧 PHP 側の設定(並行運用中のみ)
 
 旧 PHP は `uploads_size:{id}` などの集計を `Cache::rememberForever` で保持し、zup はそれを無効化できない。
+zup の画面で削除した分も、旧 PHP の集計には反映されない。
 画面の集計値が古くなるのを避けるため、並行運用の間は旧 PHP の `.env` を `CACHE_DRIVER=array` にして `php artisan config:cache` を再実行する。
 ファイルキャッシュを使っていた場合は、`php artisan cache:clear` も実行する。
 
