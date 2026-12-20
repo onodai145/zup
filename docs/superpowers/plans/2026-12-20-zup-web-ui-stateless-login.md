@@ -2159,7 +2159,12 @@ git commit -m "fix: sandbox the served files in zup itself" -m "Co-Authored-By: 
 ```diff
 --- a/docs/docker.md
 +++ b/docs/docker.md
-@@ -62,22 +62,24 @@
+@@ -58,26 +58,28 @@
+ - 切り替え前に、既存の名前に拡張子のないものがないか確認する(`docs/cutover.md` の事前確認)。
+ 
+ **Traefik の版は、手元では未確認。** `PathRegexp`、`priority`、ラベルの書式は、使っている版の公式ドキュメントで確認する。
+-compose の例は `docker compose config` で構文だけを確認した。Traefik での振り分けは、実機で確認していない。
++compose の例は `docker compose config` で構文を確認した。Traefik で確認した範囲は、次の節の末尾に書く。
  
  ## Traefik 側で補うもの(nginx が担っていた守り)
  
