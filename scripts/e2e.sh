@@ -234,6 +234,69 @@ check "prefix: files and the API are where they were" "200" "$(curl -s -m 5 -o /
 stop_extra
 check "a bad UI_BASE_PATH is refused" "1" "$(env DB_CONNECTION=mysql DB_DATABASE=upste DB_USERNAME=zup STORAGE_PATH="$ST" UI_BASE_PATH=/a/b "$BIN" 2>&1 | grep -c 'invalid configuration: InvalidSetting')"
 
+# ---- web UI stage 2b -----------------------------------------------------------------------------
+B="$WORK/b-jar"
+ui_login "$B" web@example.com 'correct horse' >/dev/null
+page() { curl -s -m 5 -b "$B" -H "$H" "$U$1"; }
+code() { curl -s -m 5 -o /dev/null -w '%{http_code}' -b "$B" -H "$H" "$U$1"; }
+public() { curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/$1"; }
+# upost path [curl args...] -> "<status> <location>" of a form post with the session's token
+upost() {
+  p="$1"; shift
+  curl -s -m 10 -b "$B" -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" --data-urlencode "csrf=$(page / | token_of)" "$@" "$U$p" | sed 's|http://[^/]*||'
+}
+sql "DELETE FROM uploads WHERE user_id = 4;" >/dev/null
+up() { printf '%s' "$2" > "$WORK/$1"; json_name "$(curl -s -m 5 -F key=WEBKEY -F "file=@$WORK/$1" "$U/api/upload")"; }
+P1=$(up one.png one); P2=$(up two.txt two); P3=$(up three.txt three)
+dir_of() { echo "$(md5 4)/$(md5 "$(printf '%s' "$1" | cut -c1)")"; }
+mkdir -p "$ST/thumbnails/$(dir_of "$P3")"; : > "$ST/thumbnails/$(dir_of "$P3")/$P3"
+views_of() { sql "SELECT views FROM uploads WHERE name='$1'" | tail -1; }
+
+LIST=$(page /u/uploads)
+check_contains "list: shows the original name" "one.png" "$LIST"
+check_contains "list: an image is shown from the same origin" "src=\"/$P1\"" "$LIST"
+check_contains "list: usage in the header" "Uploads: 3 (11 B)" "$LIST"
+b=$(views_of "$P1")
+curl -s -m 5 -o /dev/null -b "$B" -H "$H" -H 'X-Forwarded-For: 9.6.0.1' "$U/$P1"
+check "list: the owner's image load is not a view" "$b" "$(views_of "$P1")"
+
+check "preferences: saved" "303 /u/preferences?done=saved" "$(upost /u/preferences --data-urlencode timezone=Asia/Tokyo --data-urlencode pagination-items=4)"
+check "preferences: saved again" "303 /u/preferences?done=saved" "$(upost /u/preferences --data-urlencode timezone=Asia/Tokyo --data-urlencode pagination-items=4)"
+check "preferences: still one row" "1" "$(sql "SELECT COUNT(*) FROM preferences WHERE user_id = 4" | tail -1)"
+check_contains "list: dates are in the chosen zone" " JST" "$(page /u/uploads)"
+
+check "delete: GET only asks" "200" "$(code "/u/uploads/$P2/delete")"
+check "delete: ... the file is still served" "200" "$(public "$P2")"
+check "delete: a POST without the token is refused" "403" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -b "$B" -H "$H" -d x=1 "$U/u/uploads/$P2/delete")"
+check "delete: POST" "303 /u/uploads?done=deleted" "$(upost "/u/uploads/$P2/delete")"
+check "delete: no longer served" "404" "$(public "$P2")"
+check "delete: the file is gone" "no" "$([ -f "$ST/uploads/$(dir_of "$P2")/$P2" ] && echo yes || echo no)"
+check "delete: another user's upload is a 404" "404 " "$(upost /u/uploads/old.txt/delete)"
+check "delete: ... and still there" "200" "$(public old.txt)"
+check "delete all" "303 /u/uploads?done=deleted_all" "$(upost /u/uploads/delete)"
+check "delete all: no rows left" "0" "$(sql "SELECT COUNT(*) FROM uploads WHERE user_id = 4" | tail -1)"
+check "delete all: files and PHP's thumbnail are gone" "0" "$(ls "$ST/uploads/$(dir_of "$P1")/$P1" "$ST/uploads/$(dir_of "$P3")/$P3" "$ST/thumbnails/$(dir_of "$P3")/$P3" 2>/dev/null | wc -l | tr -d ' ')"
+check "delete all: others keep theirs" "200" "$(public old.txt)"
+
+check "reset key" "303 /?done=apikey" "$(upost /u/resetkey)"
+NEWKEY=$(sql "SELECT apikey FROM users WHERE id = 4" | tail -1)
+check "reset key: 64 characters" "64" "${#NEWKEY}"
+check "reset key: the old one is refused" '["invalid_api_key"] 401' "$(curl -s -m 5 -w ' %{http_code}' -F key=WEBKEY -F "file=@$WORK/one.png" "$U/api/upload")"
+
+check "resources page" "200" "$(code /u/resources)"
+check "FAQ page" "200" "$(code /u/faq)"
+check "the /u pages need a session" "303" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/u/uploads")"
+
+# The served script, run as a user would, with the API and the files on one host as in production.
+page /u/resources/scripts/bash > "$WORK/pstepw"
+mkdir -p "$WORK/home/.config"
+printf "key='%s'\nlog=false\nclipboard=false\nnotify=false\nbrowser=false\n" "$NEWKEY" > "$WORK/home/.config/pstepw"
+printf 'from the script' > "$WORK/script-upload.txt"
+OUT=$(HOME="$WORK/home" timeout 20 bash "$WORK/pstepw" "$WORK/script-upload.txt" 2>&1)
+check "script: prints exactly one line" "1" "$(printf '%s\n' "$OUT" | wc -l | tr -d ' ')"
+check_contains "script: the line is the URL of the upload" "http://files.localhost:$PORT/" "$OUT"
+check "script: that URL serves the file" "from the script" "$(curl -s -m 5 -H "$H" "$U/${OUT##*/}")"
+
 # Outage: the database goes away, zup answers 503 (not 500, not a hang), and recovers by itself.
 printf 'z' > "$WORK/three"
 "$HERE/test-db.sh" down

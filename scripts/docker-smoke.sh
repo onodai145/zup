@@ -76,6 +76,12 @@ b=$(views)
 for ip in 9.9.5.1 9.9.5.2 9.9.5.3; do curl -s -m 5 -o /dev/null -b "$JAR" -H "$H" -H "X-Forwarded-For: $ip" "$U/$NAME"; done
 check "web UI: the signed-in owner's views are not counted" "0" "$(($(views) - b))"
 check_contains "web UI: Secure cookie behind a trusted proxy that says https" "; Secure" "$(curl -s -m 5 -D - -o /dev/null -H "$H" -H 'X-Forwarded-Proto: https' "$U/login" | tr -d '\r')"
+# Stage 2b in the image: its tzdata, and deleting a file from the mounted storage.
+sql "DELETE FROM preferences; INSERT INTO preferences (user_id, timezone, pagination_items) VALUES (1, 'Asia/Tokyo', 6);" >/dev/null
+check_contains "web UI: dates are converted with the image's tzdata" " JST" "$(curl -s -m 5 -b "$JAR" -H "$H" "$U/u/uploads")"
+TK=$(curl -s -m 5 -b "$JAR" -H "$H" "$U/" | token_of)
+check "web UI: delete an upload" "303" "$(curl -s -m 5 -b "$JAR" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "csrf=$TK" "$U/u/uploads/$NAME/delete")"
+check "web UI: the file is gone from the mounted storage" "0" "$(find "$ST/uploads" -name "$NAME" | wc -l | tr -d ' ')"
 
 t0=$(date +%s)
 docker stop "$APP" >/dev/null
