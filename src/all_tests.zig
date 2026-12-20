@@ -17,4 +17,6 @@ comptime {
     _ = @import("upload.zig");
     _ = @import("web/forms.zig");
     _ = @import("web/html.zig");
+    _ = @import("web/password.zig");
+    _ = @import("web/throttle.zig");
 }
