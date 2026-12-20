@@ -72,7 +72,7 @@ GRANT UPDATE (password, updated_at) ON upste.users TO 'zup'@'127.0.0.1';
   ログインの入口を zup に切り替えると、PHP のままの画面(アップロードの一覧、管理画面)に、PHP のセッションなしで入れなくなるため。
   Traefik は `PathPrefix(`/z/`)` と `Path(`/z`)` を zup に振る(`docs/docker.md`)。最終の切り替え(2d の後)で `UI_BASE_PATH` を空にする。
 - **セッションはプロセスのメモリにある。再起動すると、全員がログインし直す。** 件数には上限がある(ログイン済み 4096、未ログイン 4096。未ログインの洪水が、ログイン済みを押し出さない)。
-  期限はアイドル `SESSION_LIFETIME` 分と、絶対 24 時間。旧 PHP のセッション(`upste_session`)とは共有しない(Cookie 名は `zup_session`)。
+  期限はアイドル `SESSION_LIFETIME` 分と、絶対 24 時間。旧 PHP のセッション(`upste_session`)とは共有しない(Cookie 名は、HTTPS では `__Host-zup_session`、HTTP では `zup_session`)。
 - ログインは、メールと接続元の組ごとに、60 秒に 5 回まで失敗できる(超えると 429 と `Retry-After`)。接続元は `TRUSTED_PROXIES` の規則で決まる(`docs/docker.md`)。
   これはプロセスのメモリ上の制限なので、前段のレート制限(Traefik、Cloudflare)も併用する。
 - パスワードは bcrypt。旧 PHP の `$2y$` をそのまま検証し、`PASSWORD_HASH_ROUNDS` と違うコストのハッシュは、ログイン時に `$2y$` で書き直す(PHP に戻しても検証できる)。

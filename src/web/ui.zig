@@ -19,13 +19,20 @@ const throttle = @import("throttle.zig");
 const log = std.log.scoped(.ui);
 
 pub const cookie_name = "zup_session";
+/// The name over https. Browsers take a `__Host-` cookie only from this very host (Secure,
+/// `Path=/`, no `Domain`), so a sibling host of the same domain cannot plant a second one.
+pub const secure_cookie_name = "__Host-" ++ cookie_name;
+
+fn cookieName(secure: bool) []const u8 {
+    return if (secure) secure_cookie_name else cookie_name;
+}
 
 /// Spec section 10. `img-src data:` is for the icons Pico CSS draws with data: URIs.
 pub const csp = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 const cookie_attrs = "; Path=/; HttpOnly; SameSite=Lax";
 const clear_cookie_plain = cookie_name ++ "=" ++ cookie_attrs ++ "; Max-Age=0";
-const clear_cookie_secure = clear_cookie_plain ++ "; Secure";
+const clear_cookie_secure = secure_cookie_name ++ "=" ++ cookie_attrs ++ "; Max-Age=0; Secure";
 
 const msg_bad_credentials = "These credentials do not match our records.";
 const msg_not_confirmed = "Your account has not been confirmed. Please check your email for a confirmation code.";
@@ -127,7 +134,10 @@ pub const State = struct {
     /// the owner's own views (spec section 11). Reads only: the idle timer is not renewed and the
     /// database is not asked.
     pub fn ownerIsViewing(self: *State, io: Io, now_ms: i64, cookie_header: ?[]const u8, owner_id: u64) bool {
-        const id = forms.cookie(cookie_header, cookie_name) orelse return false;
+        // A download does not say whether it came over https, so both names are looked at. Nothing
+        // depends on this beyond a view count.
+        const id = forms.cookie(cookie_header, secure_cookie_name) orelse
+            forms.cookie(cookie_header, cookie_name) orelse return false;
         const s = self.sessions.lookup(io, now_ms, id, false) orelse return false;
         return s.isAuthenticated() and s.user_id == owner_id;
     }
@@ -152,7 +162,7 @@ pub fn matches(cfg: *const Config, path: []const u8) bool {
 }
 
 fn sessionCookie(arena: Allocator, id: []const u8, secure: bool) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "{s}={s}{s}{s}", .{ cookie_name, id, cookie_attrs, if (secure) "; Secure" else "" });
+    return std.fmt.allocPrint(arena, "{s}={s}{s}{s}", .{ cookieName(secure), id, cookie_attrs, if (secure) "; Secure" else "" });
 }
 
 fn clearCookie(secure: bool) []const u8 {
@@ -233,7 +243,7 @@ pub fn Ui(comptime Db: type) type {
 
         fn authenticate(self: Self, arena: Allocator, req: Request, now_ms: i64) !Auth {
             var a: Auth = .{};
-            const sid = forms.cookie(req.cookie, cookie_name) orelse return a;
+            const sid = forms.cookie(req.cookie, cookieName(req.secure)) orelse return a;
             a.sid = sid;
             const s = self.state.sessions.lookup(self.io, now_ms, sid, true) orelse {
                 a.stale_cookie = true;
@@ -388,7 +398,7 @@ pub fn Ui(comptime Db: type) type {
         }
 
         fn logout(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
-            const sid = forms.cookie(req.cookie, cookie_name) orelse return self.toLogin(arena, .{}, req.secure);
+            const sid = forms.cookie(req.cookie, cookieName(req.secure)) orelse return self.toLogin(arena, .{}, req.secure);
             const s = self.state.sessions.lookup(self.io, now_ms, sid, false) orelse return self.toLogin(arena, .{ .stale_cookie = true }, req.secure);
             if (!csrf.originOk(req.origin, req.host)) return self.forbidden(arena, .{}, req.secure);
             if (!csrf.tokenMatches(&s.csrf, try forms.field(arena, req.body, "csrf"))) return self.forbidden(arena, .{}, req.secure);
@@ -563,6 +573,51 @@ test "the login form makes an anonymous session; cookie flags; security headers"
 
     const secure = try fx.call(.{ .method = .GET, .path = "/login", .host = host, .client_ip = "1.2.3.4", .secure = true }, t0);
     try testing.expect(has(secure.set_cookie.?, "; Secure"));
+}
+
+test "over https the session cookie has the __Host- prefix, and a planted plain one is ignored" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const a = fx.arena_state.allocator();
+    // Another host of the same domain can set "zup_session" for the parent domain, but no
+    // "__Host-" cookie: the browser then sends both.
+    const id: [session.id_len]u8 = @splat('A');
+    const planted = "zup_session=" ++ id;
+    const https = struct {
+        fn get(cookie: ?[]const u8) Request {
+            return .{ .method = .GET, .path = "/login", .host = host, .cookie = cookie, .client_ip = "1.2.3.4", .secure = true };
+        }
+    };
+
+    const page = try fx.call(https.get(planted), t0);
+    const set = page.set_cookie.?;
+    try testing.expect(std.mem.startsWith(u8, set, "__Host-zup_session="));
+    try testing.expect(has(set, "; Path=/;") and has(set, "; Secure") and !has(set, "Domain"));
+
+    const both = try std.fmt.allocPrint(a, "{s}; {s}", .{ planted, cookiePair(set) });
+    var post: Request = https.get(both);
+    post.method = .POST;
+    post.body = try fx.form(tokenIn(page.body), "me%40example.com", "correct+horse");
+    const signed_in = try fx.call(post, t0);
+    try testing.expectEqual(http.Status.see_other, signed_in.status);
+    const mine = cookiePair(signed_in.set_cookie.?);
+    try testing.expect(std.mem.startsWith(u8, mine, "__Host-zup_session="));
+
+    const account: Request = .{ .method = .GET, .path = "/", .host = host, .cookie = try std.fmt.allocPrint(a, "{s}; {s}", .{ planted, mine }), .client_ip = "1.2.3.4", .secure = true };
+    const acct = try fx.call(account, t0 + 1);
+    try testing.expectEqual(http.Status.ok, acct.status);
+    try testing.expect(fx.state.ownerIsViewing(testing.io, t0 + 1, account.cookie, 7));
+
+    // The unprefixed name is not a session over https, even with a live id.
+    var unprefixed = account;
+    unprefixed.cookie = mine["__Host-".len..];
+    try testing.expectEqual(http.Status.see_other, (try fx.call(unprefixed, t0 + 1)).status);
+
+    const out = try fx.call(.{ .method = .POST, .path = "/logout", .host = host, .cookie = mine, .body = try std.fmt.allocPrint(a, "csrf={s}", .{tokenIn(acct.body)}), .client_ip = "1.2.3.4", .secure = true }, t0 + 2);
+    try testing.expectEqual(http.Status.see_other, out.status);
+    try testing.expect(std.mem.startsWith(u8, out.set_cookie.?, "__Host-zup_session=;"));
+    try testing.expect(has(out.set_cookie.?, "; Max-Age=0") and has(out.set_cookie.?, "; Secure"));
 }
 
 test "the referrer policy lets the UI's own forms send their Origin" {

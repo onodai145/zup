@@ -197,6 +197,14 @@ check "after logout the owner counts again" "1" "$(($(own_views) - b))"
 
 # Cookie flags follow the trust in the proxy; the prefix moves the UI.
 check_contains "trusted proxy, https: the cookie is Secure" "; Secure" "$(hdrs -H 'X-Forwarded-Proto: https' "$U/login")"
+# Over https the cookie is "__Host-"; curl's jar is not used (the test connection itself is http).
+https() { curl -s -m 5 -D - -o "$WORK/https.body" -H "$H" -H 'X-Forwarded-Proto: https' "$@" | tr -d '\r'; }
+cookie_of() { sed -n 's/^set-cookie: \([^;]*\).*/\1/Ip' | head -1; }
+SC=$(https "$U/login" | cookie_of)
+check_contains "https: the cookie name has the __Host- prefix" "__Host-zup_session=" "$SC"
+SC2=$(https -H "Cookie: zup_session=planted; $SC" --data-urlencode "csrf=$(token_of < "$WORK/https.body")" --data-urlencode "email=web@example.com" --data-urlencode "password=correct horse" "$U/login" | cookie_of)
+check_contains "https: signing in gives a __Host- cookie" "__Host-zup_session=" "$SC2"
+check_contains "https: a planted plain cookie does not lock the user out" "HTTP/1.1 200" "$(https -H "Cookie: zup_session=planted; $SC2" "$U/")"
 check "plain http: no Secure" "0" "$(hdrs "$U/login" | grep -c '; Secure')"
 start_extra 18081 TRUSTED_PROXIES=10.255.255.255/32
 check "untrusted peer: a forged X-Forwarded-Proto does not make the cookie Secure" "0" "$(hdrs -H 'X-Forwarded-Proto: https' "http://127.0.0.1:18081/login" | grep -c '; Secure')"
