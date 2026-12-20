@@ -300,6 +300,33 @@ check "script: prints exactly one line" "1" "$(printf '%s\n' "$OUT" | wc -l | tr
 check_contains "script: the line is the URL of the upload" "http://files.localhost:$PORT/" "$OUT"
 check "script: that URL serves the file" "from the script" "$(curl -s -m 5 -H "$H" "$U/${OUT##*/}")"
 
+# curl reads "," and ";" in an unquoted -F file name as a list and options.
+run_script() { HOME="$WORK/home" timeout 20 bash "$WORK/pstepw" "$1" 2>&1; }
+printf 'comma' > "$WORK/report, final; v2.txt"
+OUT=$(run_script "$WORK/report, final; v2.txt")
+check "script: a name with , and ; is uploaded" "comma" "$(curl -s -m 5 -H "$H" "$U/${OUT##*/}")"
+check "script: ... under its own name" "report, final; v2.txt" "$(sql "SELECT original_name FROM uploads WHERE name='${OUT##*/}'" | tail -1)"
+printf 'quote' > "$WORK/say \"hi\" \\ there.txt"
+OUT=$(run_script "$WORK/say \"hi\" \\ there.txt")
+check "script: a name with a quote and a backslash is uploaded" "quote" "$(curl -s -m 5 -H "$H" "$U/${OUT##*/}")"
+
+# A URL: its query and fragment are not part of the type. wget and curl are stand-ins, so
+# nothing is fetched and nothing is written to the real /tmp.
+mkdir -p "$WORK/stubs"
+cat > "$WORK/stubs/wget" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" > "$WORK/wget.args"
+EOF
+cat > "$WORK/stubs/curl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$@" > "$WORK/curl.args"
+echo '{"url":"http://stub.invalid/x"}'
+EOF
+chmod +x "$WORK/stubs/wget" "$WORK/stubs/curl"
+HOME="$WORK/home" PATH="$WORK/stubs:$PATH" timeout 20 bash "$WORK/pstepw" 'http://example.invalid/x.png?w=1,h=2#a.b' >/dev/null 2>&1
+check "script: the URL is fetched whole, into a name from its path" "--quiet http://example.invalid/x.png?w=1,h=2#a.b -O /tmp/url.png" "$(cat "$WORK/wget.args")"
+check "script: curl gets that one file, quoted" 'file=@"/tmp/url.png"' "$(grep '^file=' "$WORK/curl.args")"
+
 # Outage: the database goes away, zup answers 503 (not 500, not a hang), and recovers by itself.
 printf 'z' > "$WORK/three"
 "$HERE/test-db.sh" down

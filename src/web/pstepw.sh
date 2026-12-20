@@ -33,7 +33,8 @@ clipboard() {
 
 # This function sets $file an url
 url() {
-	type="$(echo "$location" | rev | cut -d "." -f 1 | rev)"
+	path="${location%%[?#]*}" # the type comes from the path, not from the query or fragment
+	type="$(echo "$path" | rev | cut -d "." -f 1 | rev)"
 	uploadme="/tmp/url.$type"
 
 	wget --quiet "$location" -O "$uploadme"
@@ -64,7 +65,10 @@ desktop() {
 
 # This function uploads the $file
 upload() {
-	url="$(curl --silent -F key="$key" -F file="@$uploadme" "$api_url" | grep -o '"url":"[^"]*"' | cut -d'"' -f4)"
+	# Quoted for curl, which otherwise splits the name at "," and ";".
+	quoted="${uploadme//\\/\\\\}"
+	quoted="${quoted//\"/\\\"}"
+	url="$(curl --silent -F key="$key" -F file="@\"$quoted\"" "$api_url" | grep -o '"url":"[^"]*"' | cut -d'"' -f4)"
 }
 
 # This function logs the url,  copies the url to the clipboard, and/or opens the url in your browser
