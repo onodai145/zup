@@ -115,6 +115,9 @@ pub const State = struct {
     dummy_hash: password.Hash,
     /// How often that happened (tests watch it; nothing else reads it).
     dummy_verifies: std.atomic.Value(usize) = .init(0),
+    /// One permit per password check that may run at the same time. Anyone can ask for a check,
+    /// and bcrypt is costly on purpose: without a bound they would starve the file serving.
+    verify_slots: Io.Semaphore,
 
     pub fn init(gpa: Allocator, io: Io, cfg: *const Config) !State {
         return .{
@@ -122,6 +125,7 @@ pub const State = struct {
             .throttle = throttle.Limiter.init(gpa),
             .assets = assets.Table.init(),
             .dummy_hash = try password.hash(io, "zup dummy password", cfg.password_hash_rounds),
+            .verify_slots = .{ .permits = @max(2, std.Thread.getCpuCount() catch 2) },
         };
     }
 
@@ -354,7 +358,7 @@ pub fn Ui(comptime Db: type) type {
             const usable = if (found) |u| password.isHash(u.password) else false;
             if (!usable) _ = self.state.dummy_verifies.fetchAdd(1, .monotonic);
             const stored_hash: []const u8 = if (usable) found.?.password else &self.state.dummy_hash;
-            const matched = password.verify(stored_hash, pw) and usable;
+            const matched = self.checkPassword(stored_hash, pw) and usable;
             if (!matched) return self.loginAgain(arena, &anon.csrf, email, .unauthorized, msg_bad_credentials);
             const user = found.?;
             // Only now, with the right password in hand, is the state of the account told.
@@ -386,6 +390,13 @@ pub fn Ui(comptime Db: type) type {
             var r = try self.redirect(arena, .see_other, "/");
             r.set_cookie = try sessionCookie(arena, &created.id, req.secure);
             return r;
+        }
+
+        /// `password.verify` in one of the few slots; the others wait their turn.
+        fn checkPassword(self: Self, stored: []const u8, pw: []const u8) bool {
+            self.state.verify_slots.waitUncancelable(self.io);
+            defer self.state.verify_slots.post(self.io);
+            return password.verify(stored, pw);
         }
 
         fn loginAgain(self: Self, arena: Allocator, token: *const session.Token, email: []const u8, status: http.Status, text: []const u8) !Response {
@@ -866,6 +877,31 @@ test "the dummy hash's own password signs nobody in" {
     const page = try fx.loginPage("/login", t0);
     const r = try fx.post("/login", try fx.form(page.token, "nobody%40example.com", "zup+dummy+password"), page.cookie, t0);
     try testing.expectEqual(http.Status.unauthorized, r.status);
+}
+
+test "a password check waits for a free slot and gives it back" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try testing.expect(fx.state.verify_slots.permits >= 2);
+    const page = try fx.loginPage("/login", t0);
+    const body = try fx.form(page.token, "me%40example.com", "bad");
+    const Attempt = struct {
+        fn run(f: *Fx, b: []const u8, cookie: []const u8, done: *std.atomic.Value(bool)) !Response {
+            defer done.store(true, .release);
+            return f.post("/login", b, cookie, t0);
+        }
+    };
+    var done: std.atomic.Value(bool) = .init(false);
+    fx.state.verify_slots.permits = 0; // every slot is taken
+    var attempt = try testing.io.concurrent(Attempt.run, .{ &fx, body, page.cookie, &done });
+    try testing.io.sleep(.fromMilliseconds(100), .awake);
+    const finished_early = done.load(.acquire);
+    fx.state.verify_slots.post(testing.io);
+    const r = try attempt.await(testing.io);
+    try testing.expect(!finished_early);
+    try testing.expectEqual(http.Status.unauthorized, r.status);
+    try testing.expectEqual(@as(usize, 1), fx.state.verify_slots.permits);
 }
 
 test "a database failure while signing in is the caller's error, and nothing is recorded" {
