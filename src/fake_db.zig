@@ -303,7 +303,7 @@ pub const FakeDb = struct {
     }
 
     pub fn findUploadByName(self: *FakeDb, arena: std.mem.Allocator, user_id: u64, name: []const u8) !?model.Upload {
-        for (self.uploads.items) |r| if (r.user_id == user_id and std.mem.eql(u8, r.name, name)) return try uploadOf(arena, r);
+        for (self.uploads.items) |r| if (r.user_id == user_id and self.nameMatches(r.name, name)) return try uploadOf(arena, r);
         return null;
     }
 

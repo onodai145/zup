@@ -81,8 +81,8 @@ fn removeFiles(io: Io, root: Io.Dir, user_id: u64, name: []const u8) void {
 pub fn deleteOne(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer, name: []const u8) !ui.Response {
     if (!names.isValidName(name)) return self.notFound(arena);
     const up = (try self.db.findUploadByName(arena, v.user.id, name)) orelse return self.notFound(arena);
-    // The stored name, not the requested one: a looser column collation may match another spelling.
-    if (!names.isValidName(up.name)) return self.notFound(arena);
+    // A looser column collation may match another spelling: only the exact name may be deleted.
+    if (!std.mem.eql(u8, up.name, name)) return self.notFound(arena);
     if (req.method != .POST) {
         return .{ .body = try view.confirmDelete(arena, self.ctx(), .{ .signed = try self.signed(v), .name = up.name, .original_name = up.original_name }) };
     }
@@ -321,4 +321,21 @@ test "delete all stopped by a database failure can be run again" {
     try testing.expectEqual(@as(usize, 3), fx.db.uploads.items.len);
     try testing.expectEqual(std.http.Status.see_other, (try fx.signedPost("/u/uploads/delete", me, "", t0)).status);
     try testing.expectEqual(@as(usize, 0), fx.db.uploads.items.len);
+}
+
+test "a looser collation must not let another spelling delete the upload" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try fx.db.seedUploadAt(7, "abc.png", "one.png", 4, 1);
+    try fx.putFile(7, "abc.png");
+    fx.db.loose_name_match = true;
+    const me = try fx.signIn(t0);
+    var a: [160]u8 = undefined;
+    const file = try storage_path.relativePath(&a, 7, "abc.png");
+    try testing.expectEqual(std.http.Status.not_found, (try fx.get("/u/uploads/ABC.PNG/delete", me, t0)).status);
+    try testing.expectEqual(std.http.Status.not_found, (try fx.signedPost("/u/uploads/ABC.PNG/delete", me, "", t0)).status);
+    try testing.expect(try exists(&fx, "abc.png") and fx.hasFile(file));
+    try testing.expectEqual(std.http.Status.see_other, (try fx.signedPost("/u/uploads/abc.png/delete", me, "", t0)).status);
+    try testing.expect(!fx.hasFile(file));
 }
