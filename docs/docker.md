@@ -38,7 +38,7 @@ docker compose -f deploy/docker/compose.example.yml up -d --build
 | `LISTEN` | `0.0.0.0:8080` | コンテナの中では、Traefik からつながる必要がある。起動時に「ループバックではない」警告が出る(正常) |
 | `SENDFILE_METHOD` | `null` | nginx がないので `X-Accel-Redirect` は使えない。zup が NFS から直接ストリームする |
 | `STORAGE_PATH` | `/data` | NFS ボリュームのマウント先 |
-| `TRUSTED_PROXIES` | Traefik のネットワークの Subnet(できれば Traefik のコンテナのアドレスだけ) | `docker network inspect traefik_traefik` で確認する。同じネットワークの他のコンテナ(旧 PHP など)も範囲に入るとクライアント IP を偽装できるので、広い範囲(`172.16.0.0/12` など)にしない。ここにない接続元の転送ヘッダは無視される |
+| `TRUSTED_PROXIES` | Traefik のネットワークの Subnet(できれば Traefik のコンテナのアドレスだけ) | `docker network inspect traefik_traefik` で確認する。同じネットワークの他のコンテナ(旧 PHP など)も範囲に入るとクライアント IP を偽装できるので、広い範囲(`172.16.0.0/12` など)にしない。ここにない接続元の転送ヘッダは無視される。**値が外れていてもログインは成功する**が、Cookie から `Secure` と `__Host-` が落ち、全員が同じ接続元になる。起動後にログの `not in TRUSTED_PROXIES` を確認する |
 | `CLIENT_IP_HEADER` | 既定(`X-Forwarded-For`)。条件を満たせば `CF-Connecting-IP` | 次の「Cloudflare とクライアント IP」 |
 | `DB_HOST` | MariaDB のアドレス | 旧 PHP の `.env` と同じ |
 
@@ -57,8 +57,8 @@ compose の例は、この条件を zup のルーター(`priority=100`)に書い
   旧 PHP の `public/` を確認し(`ls public | grep '\.'`)、該当するものは、zup より高い `priority` を持つ別のルーターで PHP に振る。
 - 切り替え前に、既存の名前に拡張子のないものがないか確認する(`docs/cutover.md` の事前確認)。
 
-**Traefik の版は、手元では未確認。** `PathRegexp`、`priority`、ラベルの書式は、使っている版の公式ドキュメントで確認する。
-compose の例は `docker compose config` で構文を確認した。Traefik で確認した範囲は、次の節の末尾に書く。
+**利用環境の Traefik の版は確認していない。** `PathRegexp`、`priority`、ラベルの書式は、使っている版の公式ドキュメントで確認する。
+compose の例は、Traefik v3.7 で確認した(範囲は次の節の末尾)。
 
 ## Traefik 側で補うもの(nginx が担っていた守り)
 
@@ -75,7 +75,7 @@ zup は、タイムアウトと同時接続数の上限を持たない(コア仕
 - ログインのレート制限(接続元ごと。`docs/ops.md` の「Web UI」)。**`TRUSTED_PROXIES` に Traefik のネットワークを正しく指定する**こと。漏れると全員が同じ接続元になる。
 
 **ミドルウェアの名前、オプション、既定値は、Traefik の版で異なる。** 版を確認して、公式ドキュメントから設定する。
-確認済みなのは、`compose.example.yml` のルーターだけ(Traefik v3.7。ラベルと同じ内容をファイルプロバイダで読ませ、振り分けと、zup が付けるヘッダ、`__Host-` の Cookie を確認した。Docker プロバイダでのラベルの読み込み、他の版、上のミドルウェアは未検証)。
+確認済みなのは、`compose.example.yml` のルーターだけ(Traefik v3.7 の Docker プロバイダにラベルを変えずに読ませ、振り分け、zup が付けるヘッダ、`__Host-` の Cookie、偽装した `X-Forwarded-For` でログイン制限を回避できないことを確認した。2026-12-20。他の版、証明書の設定、上のミドルウェアは未検証)。
 
 ## Cloudflare とクライアント IP
 
@@ -116,7 +116,7 @@ GRANT UPDATE (password, updated_at) ON upste.users TO 'zup'@'<Docker ホスト�
 
 - 既存の `upste` ユーザー(旧 PHP 用)を流用してもつながるが、権限が広いので、専用ユーザーを勧める。
 
-## Web UI の振り分け(2a。Traefik の書式は版に依存し、未検証)
+## Web UI の振り分け(2a。Traefik の書式は版に依存する。v3.7 で確認)
 
 共存の間は `UI_BASE_PATH=/z`(`docs/ops.md` の「Web UI」)。zup のルーターとは別に、画面用のルーターを足す(`deploy/docker/compose.example.yml` に例):
 
@@ -152,8 +152,11 @@ traefik.http.routers.zup-ui.priority=100
 | 非 root・読み取り専用・`cap_drop: ALL`・`init` での動作、アップロードと配信、`docker stop` の速さ | 検証済み(同上) |
 | 信頼リストによる転送ヘッダの扱い | 単体テストと `scripts/e2e.sh` で検証済み |
 | linux/arm64 | 未検証 |
-| Traefik での振り分け、優先度、ミドルウェア | 未検証(版が不明) |
+| Traefik での振り分けと優先度 | v3.7 の Docker プロバイダで、compose の例を確認済み。利用環境の版は未確認 |
+| Traefik のミドルウェア | 未検証 |
 | `CF-Connecting-IP` の上書き | ドキュメントに明記なし。実機で未確認 |
 | NFS 上の `rename`、`mtime`、UID | 実機で未確認 |
 | Docker の NAT 越しの MariaDB から見た接続元 | 実機で未確認 |
-| MariaDB 10.8.3 との接続 | 10.6 と 10.11 で確認。10.8.3 そのものは未確認 |
+| MariaDB 10.8.3 との接続 | 手元の 10.8.3 で確認済み(`mysql_native_password`、`utf8mb3_bin`。DB 結合、e2e、`scripts/docker-smoke.sh`)。本番のサーバーへの接続は未確認 |
+| PHP 7.2 とのパスワードハッシュの互換 | `php:7.2-apache`(7.2.34)と双方向で確認済み |
+| Firefox 162 での画面と配信ファイル | 確認済み。Safari は未検証 |

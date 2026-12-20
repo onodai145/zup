@@ -78,6 +78,7 @@ GRANT UPDATE (password, updated_at) ON upste.users TO 'zup'@'127.0.0.1';
 - **`POST /login` は、接続元ごとに 60 秒に `LOGIN_RATE_LIMIT` 回(既定 20)まで**(成功も数える。超えると 429)。接続元は IPv4 アドレスか IPv6 の /64。
   パスワードの検証の順番待ちが 32 を超えると、503 で断る。
 - **前段にプロキシを置くときは、`TRUSTED_PROXIES` を必ず正しく設定する。** 漏れると全員が同じ接続元になり、誰か1人の大量送信で全員がログインできなくなる。ログインは普通に通るので気づきにくい。
+  `X-Forwarded-Proto` も無視されるので、HTTPS でも Cookie に `Secure` と `__Host-` が付かず、アップロードの応答の `delete_url` は `http` になる。
   信頼していない接続元から `X-Forwarded-*` か `CLIENT_IP_HEADER` が届くと、zup は起動後に1回だけ、`not in TRUSTED_PROXIES` を含む警告を接続元のアドレス付きで出す。**設定したら、ログにこの警告がないことを確認する。**
 - これらはメモリ上の制限で、数百以上の接続元に分散した総当たりは止めきれない。前段のレート制限(Traefik、Cloudflare など)は、あれば併用する(必須ではない)。
 - パスワードは bcrypt。旧 PHP の `$2y$` をそのまま検証し、`PASSWORD_HASH_ROUNDS` と違うコストのハッシュは、ログイン時に `$2y$` で書き直す(PHP に戻しても検証できる)。
@@ -122,5 +123,5 @@ scripts/test-db.sh stop
 
 - `Content-Type` が `text/plain` に固定される拡張子は、zup(`src/download.zig` の `contentTypeFor`)と nginx の `types`(`deploy/nginx.conf.example`)の**両方**に同じ一覧がある。片方に足したら、もう片方にも足す。
 - nginx は、`X-Accel-Redirect` への応答の `Content-Type` を、バックエンド(zup)の値のまま採用する(zup が付けた場合)。zup が付けない拡張子は、nginx の `types` で決まる。`mime.types` と `types` の重複は、nginx の警告(`duplicate extension`)が出るだけで、後の定義が優先される。
-- `Content-Security-Policy: sandbox` は、PDF・動画・音声以外に付く(zup の `src/download.zig` の `sandboxed` と、nginx の `map $zup_csp`)。`X-Accel-Redirect` を使わない構成で nginx を前段に置くと、同じヘッダが2つ付くが、害はない。Chrome 159 では、`.html` `.xhtml` `.svg` のスクリプトは実行されず、`.png` `.pdf` `.mp4` `.mp3` は表示・再生できた(PDF と動画に付けても同様。除外は他のブラウザへの保険)。Firefox と Safari は未検証。確認:
+- `Content-Security-Policy: sandbox` は、PDF・動画・音声以外に付く(zup の `src/download.zig` の `sandboxed` と、nginx の `map $zup_csp`)。`X-Accel-Redirect` を使わない構成で nginx を前段に置くと、同じヘッダが2つ付くが、害はない。Chrome 159 では、`.html` `.xhtml` `.svg` のスクリプトは実行されず、`.png` `.pdf` `.mp4` `.mp3` は表示・再生できた(PDF と動画に付けても同様。除外は他のブラウザへの保険)。Firefox 162 では、`.html` `.svg` `.png` は `sandbox` の効いた状態(origin が `null`)でテキストか画像として表示され、`.pdf` `.mp4` も表示・再生できた(2026-12-20。`.mp3` は未確認)。Safari は未検証。確認:
   `curl -k -sD - -o /dev/null --resolve a.example.com:443:127.0.0.1 https://a.example.com/<name>.xhtml | grep -i -E 'content-type|content-security'`

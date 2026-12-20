@@ -134,12 +134,12 @@ PHP 側が返す静的ファイル(`/robots.txt`、`/favicon.ico` など)は、z
 
 | 項目 | 状況 |
 |---|---|
-| Traefik の版、ルーティングの優先度の書式、タイムアウトの既定値、`buffering` の挙動 | 未検証(版が不明) |
+| Traefik の版、ルーティングの優先度の書式、タイムアウトの既定値、`buffering` の挙動 | 優先度の書式は v3.7 で確認済み(2026-12-20)。利用環境の版、タイムアウト、`buffering` は未検証 |
 | `CF-Connecting-IP` が、クライアントが送った値を上書きするか | 公式ドキュメントに明記なし。未確認 |
 | Authenticated Origin Pulls / Tunnel の導入 | 利用者側の作業。この仕様の前提条件 |
 | Docker の NAT 越しで、MariaDB から見た接続元が、ホストのアドレスになること | 一般的な挙動だが、実機で未確認 |
 | NFS 上での `rename` の置換、`mtime`、UID の対応 | 実機で未確認 |
-| `debian:bookworm-slim` の `libmariadb3` と、MariaDB 10.8.3 への接続 | コンテナから、テスト用 DB(`scripts/test-db.sh` の既定)への接続と、アップロード・配信を確認済み(`scripts/docker-smoke.sh`)。MariaDB 10.8.3 そのものは未確認 |
+| `debian:bookworm-slim` の `libmariadb3` と、MariaDB 10.8.3 への接続 | 手元の 10.8.3 で確認済み(2026-12-20。DB 結合、e2e、`scripts/docker-smoke.sh`)。本番のサーバーへの接続は未確認 |
 | PID 1 の SIGTERM(`init: true` で回避) | 測定済み: `init` なしの `docker stop` は 10 秒(SIGKILL)、ありは 5 秒以内 |
 | Zig 0.17.1 のサーバー側 TLS | 未確認(使わない) |
 
