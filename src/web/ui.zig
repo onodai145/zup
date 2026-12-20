@@ -137,6 +137,7 @@ pub const Viewer = struct { user: model.LoginUser, csrf: []const u8 };
 /// The pages under `/u` (2b spec, section 3).
 const Route = union(enum) {
     home_alias,
+    preferences,
     reset_key,
     uploads,
     delete_all,
@@ -148,7 +149,7 @@ const Route = union(enum) {
     fn methods(self: Route) Methods {
         return switch (self) {
             .home_alias, .uploads => .get,
-            .delete_all, .delete_one => .both,
+            .delete_all, .delete_one, .preferences => .both,
             .reset_key => .post,
         };
     }
@@ -156,6 +157,7 @@ const Route = union(enum) {
 
 fn route(rel: []const u8) ?Route {
     if (std.mem.eql(u8, rel, "/u")) return .home_alias;
+    if (std.mem.eql(u8, rel, "/u/preferences")) return .preferences;
     if (std.mem.eql(u8, rel, "/u/resetkey")) return .reset_key;
     const uploads = "/u/uploads";
     if (std.mem.eql(u8, rel, uploads)) return .uploads;
@@ -192,6 +194,8 @@ pub const State = struct {
     login_key: csrf.LoginKey,
     /// The system's tzdata; null when there is none (dates are then shown in UTC).
     zone_dir: ?Io.Dir,
+    /// The time zones the preferences page offers.
+    zones: tz.Zones,
     io: Io,
 
     pub fn init(gpa: Allocator, io: Io, cfg: *const Config) !State {
@@ -200,6 +204,9 @@ pub const State = struct {
         const slots = @max(2, std.Thread.getCpuCount() catch 2);
         const dummy_hash = try password.hash(io, "zup dummy password", cfg.password_hash_rounds);
         const zone_dir: ?Io.Dir = Io.Dir.openDirAbsolute(io, tz.zoneinfo_dir, .{}) catch null;
+        errdefer if (zone_dir) |d| d.close(io);
+        const zones = try tz.Zones.load(gpa, io, zone_dir);
+        if (zones.names.len <= 1) log.warn("no time zone list in {s}: only UTC can be chosen", .{tz.zoneinfo_dir});
         return .{
             .login_key = login_key,
             .sessions = session.Store.init(gpa, @as(i64, cfg.session_lifetime_min) * 60 * 1000),
@@ -210,6 +217,7 @@ pub const State = struct {
             .verify_slots = .{ .permits = slots },
             .max_places = @as(u32, @intCast(slots)) + max_verify_queue,
             .zone_dir = zone_dir,
+            .zones = zones,
             .io = io,
         };
     }
@@ -218,6 +226,7 @@ pub const State = struct {
         self.sessions.deinit();
         self.throttle.deinit();
         self.sources.deinit();
+        self.zones.deinit();
         if (self.zone_dir) |d| d.close(self.io);
     }
 
@@ -338,6 +347,7 @@ pub fn Ui(comptime Db: type) type {
             return switch (r) {
                 .home_alias => self.redirect(arena, .see_other, "/"),
                 .reset_key => account_ui.resetKey(self, arena, viewer, now_ms),
+                .preferences => account_ui.preferences(self, arena, req, viewer, now_ms),
                 .uploads => uploads_ui.list(self, arena, req, viewer),
                 .delete_all => uploads_ui.deleteAll(self, arena, req, viewer),
                 .delete_one => |name| uploads_ui.deleteOne(self, arena, req, viewer, name),
