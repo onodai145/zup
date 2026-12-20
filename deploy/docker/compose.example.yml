@@ -32,6 +32,17 @@ services:
       - traefik.http.routers.zup.tls=true
       - traefik.http.routers.zup.service=zup
       - traefik.http.services.zup.loadbalancer.server.port=8080
+      # Required where the web UI is exposed: uploads share its origin, so served files are sandboxed.
+      # Only the file router gets this; on the UI it would block its scripts and forms.
+      - traefik.http.middlewares.zup-sandbox.headers.customresponseheaders.Content-Security-Policy=sandbox
+      - traefik.http.routers.zup.middlewares=zup-sandbox
+      # PDF, video and audio go without it (some browsers cannot show them sandboxed): the same files,
+      # matched first. The list is zup's application/pdf, video/* and audio/* extensions.
+      - traefik.http.routers.zup-media.rule=Host(`files.example.com`) && PathRegexp(`^/[A-Za-z0-9]+\.([A-Za-z0-9.]*\.)?(?i:pdf|mp4|webm|mp3|ogg|wav|flac)$$`)
+      - traefik.http.routers.zup-media.priority=110
+      - traefik.http.routers.zup-media.entrypoints=websecure
+      - traefik.http.routers.zup-media.tls=true
+      - traefik.http.routers.zup-media.service=zup
       # Web UI (2a), while UI_BASE_PATH=/z: /z/... and /z go to zup, everything else of the UI stays with PHP.
       - traefik.http.routers.zup-ui.rule=Host(`files.example.com`) && (PathPrefix(`/z/`) || Path(`/z`))
       - traefik.http.routers.zup-ui.priority=100

@@ -69,9 +69,11 @@ zup は、タイムアウト、同時接続数、レート制限を持たない(
 - 同時接続数の制限(`inFlightReq`)とレート制限(`rateLimit`)。
 - 配信レスポンスの `Content-Security-Policy: sandbox`(nginx の例では PDF・動画・音声を除いて付けていた)。
   zup は、HTML、SVG、JS などを `text/plain` に固定し、`X-Content-Type-Options: nosniff` を付ける。CSP はその上の多層防御。
-  Traefik の `headers` ミドルウェアは、Content-Type で出し分けられないので、PDF・動画・音声の拡張子を別のルーターに分けて、CSP なしにする。
+  Traefik の `headers` ミドルウェアは、Content-Type で出し分けられないので、`compose.example.yml` は、PDF・動画・音声の拡張子を別のルーター(`zup-media`)に分けて、CSP なしにしている。
+  **Web UI を出す環境では、このヘッダは必須**(2a 仕様 第10節)。画面のルーター(`zup-ui`)には付けない(画面のスクリプトとフォームが動かなくなる)。
 
-**ミドルウェアの名前、オプション、既定値は、Traefik の版で異なる。未検証。** 版を確認して、公式ドキュメントから設定する。
+**ミドルウェアの名前、オプション、既定値は、Traefik の版で異なる。** 版を確認して、公式ドキュメントから設定する。
+確認済みなのは、`compose.example.yml` のルーターと `zup-sandbox` ミドルウェアだけ(Traefik v3.7。ラベルと同じ内容をファイルプロバイダで読ませ、ヘッダの有無と `__Host-` の Cookie を確認した。Docker プロバイダでのラベルの読み込み、他の版、上の他のミドルウェアは未検証)。
 
 ## Cloudflare とクライアント IP
 
