@@ -145,6 +145,21 @@ check "the session is gone" "303" "$(curl -s -m 5 -o /dev/null -w '%{http_code}'
 check_contains "logged-out notice" "You have been logged out." "$(curl -s -m 5 -H "$H" "$U/login?msg=loggedout")"
 check "the upload API still answers next to the UI" "201" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -F key=devkey -F "file=@$WORK/hello.txt;filename=after-ui.txt" "$U/api/upload")"
 
+# An Expect value other than 100-continue gets an answer (417), on every route.
+expect_code() { curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$@"; }
+check "unknown Expect: a UI page" "417" "$(expect_code -H 'Expect: foo' "$U/login")"
+check "unknown Expect: a served file" "417" "$(expect_code -H 'Expect: foo' "$U/$NAME")"
+check "unknown Expect: no such route" "417" "$(expect_code -H 'Expect: foo' "$U/")"
+check "unknown Expect: the upload API" "417" "$(expect_code -H 'Expect: foo' -F key=devkey -F "file=@$WORK/hello.txt" "$U/api/upload")"
+check "100-continue is matched without regard to case" "201" "$(expect_code -H 'Expect: 100-Continue' -F key=devkey -F "file=@$WORK/hello.txt;filename=case.txt" "$U/api/upload")"
+
+# A client may split its cookies over several Cookie lines: they are one list.
+curl -s -m 5 -c "$WORK/jar2" -o "$WORK/login2.html" -H "$H" "$U/login"
+curl -s -m 5 -b "$WORK/jar2" -c "$WORK/jar2" -o /dev/null -H "$H" --data-urlencode "csrf=$(token_of < "$WORK/login2.html")" --data-urlencode "email=dev@example.com" --data-urlencode "password=devpass" "$U/login"
+SESSION2=$(sed -n 's/.*zup_session\t//p' "$WORK/jar2" | head -1)
+check "a session on the second Cookie line is seen" "200" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" -H 'Cookie: a=1' -H "Cookie: zup_session=$SESSION2" "$U/")"
+check "the same cookie on two lines is no session" "303" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: zup_session=$SESSION2" -H "Cookie: zup_session=$SESSION2" "$U/")"
+
 check "server survived everything" "alive" "$(kill -0 "$PID" 2>/dev/null && echo alive || echo dead)"
 check "no error lines in the server log" "0" "$(grep -c -E '\(err\)|panic' "$WORK/server.log")"
 summary

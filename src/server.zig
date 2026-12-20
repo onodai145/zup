@@ -99,6 +99,10 @@ pub fn App(comptime Db: type) type {
             // buffer keeps the memory linear in the header size, however many lines the peer sends.
             var ip_lines: std.ArrayList(u8) = .empty;
             var ip_seen = false;
+            // Cookie lines are one list too: the UI must see them all, or a second line could hide
+            // a duplicate of the session cookie.
+            var cookie_lines: std.ArrayList(u8) = .empty;
+            var cookie_seen = false;
             var it = req.iterateHeaders();
             while (it.next()) |hd| {
                 if (std.ascii.eqlIgnoreCase(hd.name, "host")) h.host = try arena.dupe(u8, hd.value);
@@ -109,16 +113,31 @@ pub fn App(comptime Db: type) type {
                     ip_seen = true;
                 }
                 if (std.ascii.eqlIgnoreCase(hd.name, "range")) h.range = try arena.dupe(u8, hd.value);
-                if (std.ascii.eqlIgnoreCase(hd.name, "cookie") and h.cookie == null) h.cookie = try arena.dupe(u8, hd.value);
+                if (std.ascii.eqlIgnoreCase(hd.name, "cookie")) {
+                    if (cookie_seen) try cookie_lines.appendSlice(arena, "; ");
+                    try cookie_lines.appendSlice(arena, hd.value);
+                    cookie_seen = true;
+                }
                 if (std.ascii.eqlIgnoreCase(hd.name, "origin")) h.origin = try arena.dupe(u8, hd.value);
                 if (std.ascii.eqlIgnoreCase(hd.name, "if-none-match")) h.if_none_match = try arena.dupe(u8, hd.value);
             }
+            if (cookie_seen) h.cookie = cookie_lines.items;
             h.client_ip = try proxy.clientAddress(arena, self.cfg.trusted_proxies, peer, self.cfg.client_ip_header, if (ip_seen) ip_lines.items else null);
             return h;
         }
 
         /// Returns whether the connection may be reused.
         fn handle(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, peer: ?Io.net.IpAddress) !bool {
+            // std fails every response to a request with an Expect it does not know, which would
+            // drop the connection unanswered. Checked here, before any route responds.
+            if (req.head.expect) |expect| {
+                if (!std.ascii.eqlIgnoreCase(expect, "100-continue")) {
+                    req.head.expect = null;
+                    try req.respond("Expectation Failed\n", .{ .status = .expectation_failed, .keep_alive = false });
+                    return false;
+                }
+                req.head.expect = "100-continue"; // std compares it case-sensitively
+            }
             const headers = try self.copyHeaders(arena, req, peer);
             const target = try arena.dupe(u8, req.head.target);
             const q = std.mem.indexOfScalar(u8, target, '?');
