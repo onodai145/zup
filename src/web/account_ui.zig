@@ -204,13 +204,23 @@ test "preferences: defaults without a row, save, and the list page follows" {
     const me = try fx.signIn(t0);
     const fresh = try fx.get("/u/preferences", me, t0);
     try testing.expectEqual(std.http.Status.ok, fresh.status);
-    try testing.expect(has(fresh.body, "<option selected>UTC</option>") and has(fresh.body, "value=\"6\""));
+    try testing.expect(has(fresh.body, "<option value=\"UTC\" selected>UTC</option>") and has(fresh.body, "value=\"6\""));
     const saved = try fx.signedPost("/u/preferences", me, "timezone=Asia%2FTokyo&pagination-items=50", t0);
     try testing.expectEqualStrings("/u/preferences?done=saved", saved.location.?);
     const again = try fx.getQuery("/u/preferences", "done=saved", me, t0);
-    try testing.expect(has(again.body, "<option selected>Asia/Tokyo</option>") and has(again.body, "value=\"50\""));
+    try testing.expect(has(again.body, "<option value=\"Asia/Tokyo\" selected>Asia/Tokyo</option>") and has(again.body, "value=\"50\""));
     try testing.expect(has(again.body, "Your preferences have been saved."));
     try testing.expect(has((try fx.get("/u/uploads", me, t0)).body, "2026-12-20 21:00:00 JST"));
+}
+
+test "preferences: a stored zone with stray spaces is sent back as it is" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try fx.db.seedPreferences(7, "UTC ", 6);
+    const me = try fx.signIn(t0);
+    // Without a value attribute a browser would send the text with the space trimmed.
+    try testing.expect(has((try fx.get("/u/preferences", me, t0)).body, "<option value=\"UTC \" selected>"));
 }
 
 test "preferences: what is not allowed is a 400 and changes nothing" {

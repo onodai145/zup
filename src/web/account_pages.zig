@@ -14,7 +14,10 @@ pub const PreferencesView = struct {
 };
 
 fn option(h: *Html, name: []const u8, selected: bool) pages.Error!void {
-    try h.raw(if (selected) "<option selected>" else "<option>");
+    // With a value attribute the browser sends it as it is; the text alone would be trimmed.
+    try h.raw("<option");
+    try h.attr("value", name);
+    try h.raw(if (selected) " selected>" else ">");
     try h.text(name);
     try h.raw("</option>\n");
 }
@@ -125,10 +128,10 @@ test "preferences: the stored zone is selected, also when the list does not have
     const a = arena_state.allocator();
     const zones = [_][]const u8{ "Asia/Tokyo", "UTC" };
     const listed = try preferences(a, test_ctx, .{ .signed = .{ .csrf = "T" }, .zones = &zones, .timezone = "Asia/Tokyo", .items = 9 });
-    try testing.expect(has(listed, "<option selected>Asia/Tokyo</option>"));
-    try testing.expect(has(listed, "<option>UTC</option>"));
+    try testing.expect(has(listed, "<option value=\"Asia/Tokyo\" selected>Asia/Tokyo</option>"));
+    try testing.expect(has(listed, "<option value=\"UTC\">UTC</option>"));
     try testing.expect(has(listed, "name=\"pagination-items\" min=\"4\" max=\"50\" required value=\"9\""));
     try testing.expect(has(listed, "action=\"/z/u/preferences\""));
     const odd = try preferences(a, test_ctx, .{ .signed = .{ .csrf = "T" }, .zones = &zones, .timezone = "US/Old<x>", .items = 6 });
-    try testing.expect(has(odd, "<option selected>US/Old&lt;x&gt;</option>"));
+    try testing.expect(has(odd, "<option value=\"US/Old&lt;x&gt;\" selected>US/Old&lt;x&gt;</option>"));
 }
