@@ -90,6 +90,59 @@ check "path traversal" "404" "$(curl -s -m 5 --path-as-is -o /dev/null -w '%{htt
 check "encoded slash" "404" "$(curl -s -m 5 --path-as-is -o /dev/null -w '%{http_code}' -H "$H" "$U/a%2f..%2fb.txt")"
 check "unknown name" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/nope.png")"
 
+# ---- web UI (spec 2a): sign in as dev@example.com / devpass ----------------------------------
+JAR="$WORK/jar"
+hdrs() { curl -s -m 5 -D - -o /dev/null -H "$H" "$@" | tr -d '\r'; }
+token_of() { sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -1; }
+LOGIN_PAGE=$(curl -s -m 5 -c "$JAR" -H "$H" "$U/login")
+check_contains "login page has a form" '<form method="post" action="/login">' "$LOGIN_PAGE"
+TOKEN=$(printf '%s' "$LOGIN_PAGE" | token_of)
+check "the csrf token is 43 characters" "43" "${#TOKEN}"
+LH=$(hdrs "$U/login")
+check_contains "login page: CSP" "content-security-policy: default-src 'none'" "$LH"
+check_contains "login page: nosniff" "x-content-type-options: nosniff" "$LH"
+check_contains "login page: not cached" "cache-control: no-store" "$LH"
+check_contains "session cookie flags" "set-cookie: zup_session=" "$LH"
+check_contains "session cookie is HttpOnly and SameSite" "; HttpOnly; SameSite=Lax" "$LH"
+check "no cookie, no account page" "303 /login" "$(curl -s -m 5 -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" "$U/" | sed 's|http://[^/]*||')"
+
+WRONG=$(curl -s -m 5 -b "$JAR" -c "$JAR" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "csrf=$TOKEN" --data-urlencode "email=dev@example.com" --data-urlencode "password=nope" "$U/login")
+check "wrong password" "401" "$WRONG"
+check "no token" "403" "$(curl -s -m 5 -b "$JAR" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "email=dev@example.com" --data-urlencode "password=devpass" "$U/login")"
+check "foreign origin" "403" "$(curl -s -m 5 -b "$JAR" -o /dev/null -w '%{http_code}' -H "$H" -H 'Origin: https://evil.example' --data-urlencode "csrf=$TOKEN" --data-urlencode "email=dev@example.com" --data-urlencode "password=devpass" "$U/login")"
+check "body over 8 KiB" "413" "$(head -c 9000 /dev/zero | tr '\0' 'a' | curl -s -m 5 -b "$JAR" -o /dev/null -w '%{http_code}' -H "$H" --data-binary @- "$U/login")"
+check "GET /logout" "405" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/logout")"
+
+SIGNIN=$(curl -s -m 5 -b "$JAR" -c "$JAR" -D - -o /dev/null -H "$H" --data-urlencode "csrf=$TOKEN" --data-urlencode "email=dev@example.com" --data-urlencode "password=devpass" "$U/login" | tr -d '\r')
+check_contains "sign in redirects to the account page" "location: /" "$SIGNIN"
+check_contains "sign in sets a new session cookie" "set-cookie: zup_session=" "$SIGNIN"
+ACCOUNT=$(curl -s -m 5 -b "$JAR" -H "$H" "$U/")
+check_contains "account page greets the user" "Welcome to uPste, dev." "$ACCOUNT"
+check_contains "account page shows the API key" 'id="apikey" class="apikey" type="text" readonly value="devkey"' "$ACCOUNT"
+check "no inline script in the account page" "0" "$(printf '%s' "$ACCOUNT" | grep -c -E '<script[^>]*>[^<]' )"
+SESSION=$(sed -n 's/.*zup_session\t//p' "$JAR" | head -1)
+check "the session id was taken from the cookie jar" "43" "${#SESSION}"
+check "the cookie alone is a session" "200" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: zup_session=$SESSION" "$U/")"
+check "the same cookie twice is no session" "303" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: zup_session=$SESSION; zup_session=$SESSION" "$U/")"
+check "HEAD works" "200" "$(curl -s -m 5 -I -o /dev/null -w '%{http_code}' -H "$H" -b "$JAR" "$U/")"
+
+A1=$(hdrs "$U/assets/app.css")
+check_contains "asset is served" "HTTP/1.1 200" "$A1"
+check_contains "asset type" "content-type: text/css" "$A1"
+ETAG=$(printf '%s' "$A1" | sed -n 's/^etag: //Ip')
+check "asset revalidation" "304" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" -H "If-None-Match: $ETAG" "$U/assets/app.css")"
+check "unknown asset" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/assets/nope.css")"
+check "upload.js is there" "200" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/assets/upload.js")"
+
+ACCOUNT_TOKEN=$(printf '%s' "$ACCOUNT" | token_of)
+check "logout without the token is refused" "403" "$(curl -s -m 5 -b "$JAR" -o /dev/null -w '%{http_code}' -H "$H" -X POST "$U/logout")"
+check "still signed in" "200" "$(curl -s -m 5 -b "$JAR" -o /dev/null -w '%{http_code}' -H "$H" "$U/")"
+OUT=$(curl -s -m 5 -b "$JAR" -c "$JAR" -D - -o /dev/null -H "$H" --data-urlencode "csrf=$ACCOUNT_TOKEN" "$U/logout" | tr -d '\r')
+check_contains "logout redirects to the login page" "location: /login?msg=loggedout" "$OUT"
+check "the session is gone" "303" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: zup_session=$SESSION" "$U/")"
+check_contains "logged-out notice" "You have been logged out." "$(curl -s -m 5 -H "$H" "$U/login?msg=loggedout")"
+check "the upload API still answers next to the UI" "201" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -F key=devkey -F "file=@$WORK/hello.txt;filename=after-ui.txt" "$U/api/upload")"
+
 check "server survived everything" "alive" "$(kill -0 "$PID" 2>/dev/null && echo alive || echo dead)"
 check "no error lines in the server log" "0" "$(grep -c -E '\(err\)|panic' "$WORK/server.log")"
 summary

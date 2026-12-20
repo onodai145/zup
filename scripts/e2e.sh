@@ -20,11 +20,14 @@ md5() { printf '%s' "$1" | md5sum | cut -d' ' -f1; }
 H='Host: files.localhost'
 
 mkdir -p "$ST"
+# A hash as PHP writes it (`password_hash('correct horse', PASSWORD_BCRYPT, ['cost' => 4])`, PHP 8.5).
+PWHASH='$2y$04$t2ineQWtS3RL9.YJ9fJvmOkL3GTuc8zsTNqKjttx9pHTaQzvJ4tt2'
 sql "DELETE FROM uploads; DELETE FROM users;
 INSERT INTO users (id,name,email,apikey,password,admin,enabled,banned,confirmed) VALUES
- (1,'me','me@example.com','E2EKEY','x',1,1,0,1),
- (2,'bad','b@example.com','BADKEY','x',0,1,1,1),
- (3,'wait','w@example.com','WAITKEY','x',0,0,0,1);" >/dev/null
+ (1,'me','me@example.com','E2EKEY','$PWHASH',1,1,0,1),
+ (2,'bad','b@example.com','BADKEY','$PWHASH',0,1,1,1),
+ (3,'wait','w@example.com','WAITKEY','$PWHASH',0,0,0,1),
+ (4,'web','web@example.com','WEBKEY','$PWHASH',0,1,0,1);" >/dev/null
 
 # Rows and files as the PHP application would have left them.
 mkdir -p "$ST/uploads/$(md5 1)/$(md5 o)" "$ST/uploads/$(md5 2)/$(md5 b)"
@@ -132,11 +135,89 @@ stop_extra
 # (without DB settings a start would fail anyway).
 check "a name instead of an IP in LISTEN is refused for that reason" "1" "$(env DB_CONNECTION=mysql DB_DATABASE=upste DB_USERNAME=zup STORAGE_PATH="$ST" LISTEN=example.com:18084 "$BIN" 2>&1 | grep -c 'LISTEN must be an IP address')"
 
+# ---- web UI (spec 2a) ----------------------------------------------------------------------------
+JAR="$WORK/ui-jar"
+hdrs() { curl -s -m 5 -D - -o /dev/null -H "$H" "$@" | tr -d '\r'; }
+token_of() { sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -1; }
+# ui_login jar email password [port [path prefix]] -> prints "<status> <location>"; the jar keeps the cookies
+ui_login() {
+  rm -f "$1"
+  tk=$(curl -s -m 5 -c "$1" -H "$H" "http://127.0.0.1:${4:-$PORT}${5:-}/login" | token_of)
+  curl -s -m 5 -b "$1" -c "$1" -o "$WORK/ui-body" -w '%{http_code} %{redirect_url}' -H "$H" \
+    --data-urlencode "csrf=$tk" --data-urlencode "email=$2" --data-urlencode "password=$3" "http://127.0.0.1:${4:-$PORT}${5:-}/login" | sed 's|http://[^/]*||'
+}
+check "PHP-made hash: sign in" "303 /" "$(ui_login "$JAR" web@example.com 'correct horse')"
+check_contains "account page shows the stored API key" 'value="WEBKEY"' "$(curl -s -m 5 -b "$JAR" -H "$H" "$U/")"
+check "the cost-4 hash was upgraded to the configured cost 10 (PHP prefix kept)" '$2y$10$' "$(sql "SELECT LEFT(password, 7) FROM users WHERE id = 4" | tail -1)"
+check "the upgrade stamps updated_at" "1" "$(sql "SELECT updated_at IS NOT NULL FROM users WHERE id = 4" | tail -1)"
+check "the other users were not touched" '$2y$04$' "$(sql "SELECT LEFT(password, 7) FROM users WHERE id = 1" | tail -1)"
+if command -v php >/dev/null 2>&1; then
+  check "PHP password_verify accepts the hash zup wrote" "ok" "$(php -r 'echo password_verify("correct horse", $argv[1]) ? "ok" : "bad";' -- "$(sql "SELECT password FROM users WHERE id = 4" | tail -1)")"
+else
+  echo "skip - PHP is not installed: cannot cross-check the hash zup wrote"
+fi
+check "signing in again with the upgraded hash" "303 /" "$(ui_login "$WORK/ui-jar2" web@example.com 'correct horse')"
+check "wrong password" "401 " "$(ui_login "$WORK/ui-jar3" web@example.com 'Correct horse')"
+check "unknown email gives the same answer" "401 " "$(ui_login "$WORK/ui-jar3" nobody@example.com 'correct horse')"
+check "banned user, right password" "403 " "$(ui_login "$WORK/ui-jar3" b@example.com 'correct horse')"
+check_contains "banned user is told" "You have been banned." "$(cat "$WORK/ui-body")"
+check "unapproved user, right password" "403 " "$(ui_login "$WORK/ui-jar3" w@example.com 'correct horse')"
+check_contains "unapproved user is told" "has not been approved yet" "$(cat "$WORK/ui-body")"
+check "banned user, wrong password is not told" "401 " "$(ui_login "$WORK/ui-jar3" b@example.com 'nope')"
+
+# Rate limit: 5 failures per (email, address) per minute, then 429 with Retry-After.
+for i in 1 2 3 4 5; do ui_login "$WORK/ui-jar3" throttle@example.com bad >/dev/null; done
+check "sixth attempt is a 429" "429 " "$(ui_login "$WORK/ui-jar3" throttle@example.com bad)"
+check_contains "429 carries Retry-After" "retry-after: " "$(tk=$(curl -s -m 5 -c "$WORK/ui-jar3" -H "$H" "$U/login" | token_of); curl -s -m 5 -D - -o /dev/null -b "$WORK/ui-jar3" -H "$H" --data-urlencode "csrf=$tk" --data-urlencode "email=throttle@example.com" --data-urlencode "password=bad" "$U/login" | tr -d '\r')"
+check "another email is not affected" "401 " "$(ui_login "$WORK/ui-jar3" other-throttle@example.com bad)"
+
+# The owner's own views are not counted (spec 2a, section 11); anybody else's are.
+printf 'owner view test' > "$WORK/own.txt"
+OWN=$(json_name "$(curl -s -m 5 -F key=WEBKEY -F "file=@$WORK/own.txt;filename=own.txt" "$U/api/upload")")
+own_views() { sql "SELECT views FROM uploads WHERE name='$OWN'" | tail -1; }
+ui_login "$JAR" web@example.com 'correct horse' >/dev/null
+b=$(own_views)
+for ip in 9.7.0.1 9.7.0.2 9.7.0.3; do curl -s -m 5 -o /dev/null -b "$JAR" -H "$H" -H "X-Forwarded-For: $ip" "$U/$OWN"; done
+check "three views by the signed-in owner count nothing" "0" "$(($(own_views) - b))"
+ui_login "$WORK/ui-jar-me" me@example.com 'correct horse' >/dev/null
+b=$(own_views)
+for ip in 9.7.1.1 9.7.1.2 9.7.1.3; do curl -s -m 5 -o /dev/null -b "$WORK/ui-jar-me" -H "$H" -H "X-Forwarded-For: $ip" "$U/$OWN"; done
+check "a signed-in user who is not the owner counts" "3" "$(($(own_views) - b))"
+b=$(own_views)
+for ip in 9.7.2.1 9.7.2.2 9.7.2.3; do curl -s -m 5 -o /dev/null -H "$H" -H "X-Forwarded-For: $ip" "$U/$OWN"; done
+check "anonymous visitors count" "3" "$(($(own_views) - b))"
+SES=$(sed -n 's/.*zup_session\t//p' "$JAR" | head -1)
+b=$(own_views)
+curl -s -m 5 -o /dev/null -H "$H" -H "X-Forwarded-For: 9.7.3.1" -H "Cookie: zup_session=$SES; zup_session=$SES" "$U/$OWN"
+check "a doubled cookie is no session: the view counts" "1" "$(($(own_views) - b))"
+curl -s -m 5 -o /dev/null -b "$JAR" -c "$JAR" -H "$H" --data-urlencode "csrf=$(curl -s -m 5 -b "$JAR" -H "$H" "$U/" | token_of)" "$U/logout"
+b=$(own_views)
+curl -s -m 5 -o /dev/null -b "$JAR" -H "$H" -H "X-Forwarded-For: 9.7.4.1" -H "Cookie: zup_session=$SES" "$U/$OWN"
+check "after logout the owner counts again" "1" "$(($(own_views) - b))"
+
+# Cookie flags follow the trust in the proxy; the prefix moves the UI.
+check_contains "trusted proxy, https: the cookie is Secure" "; Secure" "$(hdrs -H 'X-Forwarded-Proto: https' "$U/login")"
+check "plain http: no Secure" "0" "$(hdrs "$U/login" | grep -c '; Secure')"
+start_extra 18081 TRUSTED_PROXIES=10.255.255.255/32
+check "untrusted peer: a forged X-Forwarded-Proto does not make the cookie Secure" "0" "$(hdrs -H 'X-Forwarded-Proto: https' "http://127.0.0.1:18081/login" | grep -c '; Secure')"
+stop_extra
+start_extra 18085 UI_BASE_PATH=/z
+check "prefix: the login page is under it" "200" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "http://127.0.0.1:18085/z/login")"
+check "prefix: the bare prefix redirects" "301 /z/" "$(curl -s -m 5 -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" "http://127.0.0.1:18085/z" | sed 's|http://[^/]*||')"
+check "prefix: the root login is not the UI" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "http://127.0.0.1:18085/login")"
+check "prefix: sign in lands under the prefix" "303 /z/" "$(ui_login "$WORK/ui-jar-z" web@example.com 'correct horse' 18085 /z)"
+check_contains "prefix: the account page links stay under it" 'action="/z/logout"' "$(curl -s -m 5 -b "$WORK/ui-jar-z" -H "$H" "http://127.0.0.1:18085/z/")"
+check "prefix: another Host is not served the UI (single domain only)" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'Host: other.example' "http://127.0.0.1:18085/z/login")"
+check "prefix: files and the API are where they were" "200" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "http://127.0.0.1:18085/old.txt")"
+stop_extra
+check "a bad UI_BASE_PATH is refused" "1" "$(env DB_CONNECTION=mysql DB_DATABASE=upste DB_USERNAME=zup STORAGE_PATH="$ST" UI_BASE_PATH=/a/b "$BIN" 2>&1 | grep -c 'invalid configuration: InvalidSetting')"
+
 # Outage: the database goes away, zup answers 503 (not 500, not a hang), and recovers by itself.
 printf 'z' > "$WORK/three"
 "$HERE/test-db.sh" down
 check "database outage is a 503" '["Service Unavailable"] 503' "$(curl -s -m 20 -w ' %{http_code}' -F key=E2EKEY -F "file=@$WORK/three" "$U/api/upload")"
 check "download during an outage is a 503" "503" "$(curl -s -m 20 -o /dev/null -w '%{http_code}' -H "$H" "$U/old.txt")"
+check "the account page during an outage is a 503" "503" "$(curl -s -m 20 -o /dev/null -w '%{http_code}' -H "$H" -b "$WORK/ui-jar2" "$U/")"
 "$HERE/test-db.sh" up
 check "upload works again after the database returns" "201" "$(curl -s -m 20 -o /dev/null -w '%{http_code}' -F key=E2EKEY -F "file=@$WORK/three;filename=back.txt" "$U/api/upload")"
 check "no temp files after the outage" "0" "$(ls "$ST/tmp" 2>/dev/null | wc -l | tr -d ' ')"
