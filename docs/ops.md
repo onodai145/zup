@@ -80,6 +80,7 @@ GRANT UPDATE (password, updated_at) ON upste.users TO 'zup'@'127.0.0.1';
   配信ファイルを `text/plain` に固定する、`nosniff`、プロキシで `Content-Security-Policy: sandbox` を付ける(`deploy/nginx.conf.example`、`docs/docker.md`)を、**画面を出す環境では必須**とする。
   セッション Cookie は `HttpOnly; SameSite=Lax`。信頼する接続元が `X-Forwarded-Proto: https` を付けるときは `Secure` も付く。
 - 画面の応答には、`Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; ...` などを付ける。画面は外部のスクリプトや CDN を使わない。
+- **前段のプロキシで、画面の応答の `Referrer-Policy` を `no-referrer` に書き換えない。** ブラウザがフォーム送信に `Origin: null` を付け、zup が 403 で断るので、ログインもログアウトもできなくなる。
 
 ## ファイルの権限(旧 PHP と共存するために必須)
 

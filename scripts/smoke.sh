@@ -102,6 +102,8 @@ LH=$(hdrs "$U/login")
 check_contains "login page: CSP" "content-security-policy: default-src 'none'" "$LH"
 check_contains "login page: nosniff" "x-content-type-options: nosniff" "$LH"
 check_contains "login page: not cached" "cache-control: no-store" "$LH"
+# "no-referrer" would make browsers send "Origin: null" with the form, which is refused.
+check_contains "login page: the form may send its Origin" "referrer-policy: same-origin" "$LH"
 check_contains "session cookie flags" "set-cookie: zup_session=" "$LH"
 check_contains "session cookie is HttpOnly and SameSite" "; HttpOnly; SameSite=Lax" "$LH"
 check "no cookie, no account page" "303 /login" "$(curl -s -m 5 -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" "$U/" | sed 's|http://[^/]*||')"

@@ -171,7 +171,7 @@ CSRF トークンと `Origin` の検査(上と同じ)を通ったら、セッシ
 ## 10. レスポンスのヘッダ(画面のみ)
 
 - `Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`(`img-src` の `data:` は、Pico CSS が CSS の中のアイコンに `data:` の URI を使うため。実装時にブラウザで違反が出ないことを確認する)
-- `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`X-Frame-Options: DENY`。認証が要るページ(とログインフォーム)は `Cache-Control: no-store`。
+- `X-Content-Type-Options: nosniff`、`Referrer-Policy: same-origin`、`X-Frame-Options: DENY`。(`no-referrer` は使わない。ブラウザは、このポリシーのページからの同一オリジンのフォーム送信に `Origin: null` を付けるので、第8節の検査で、誰もログインできなくなる。`same-origin` なら、外部のサイトへは何も送らない。)認証が要るページ(とログインフォーム)は `Cache-Control: no-store`。
 - **単一ドメインの注意**: ファイルの配信と画面が同じオリジンにある。アップロードされた HTML などが同じオリジンで実行されると、画面の CSRF トークンを読めてしまう。このため、コア仕様 第10節の対策(実行され得る種類を `text/plain` に固定、`nosniff`、nginx や Traefik での `Content-Security-Policy: sandbox`)を、**画面を出す環境では必須**とする。Cookie は `HttpOnly`。
 
 ## 11. 所有者の閲覧除外(コア仕様 第7.4節の拡張)

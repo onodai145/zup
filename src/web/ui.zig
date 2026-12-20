@@ -74,7 +74,7 @@ pub const Response = struct {
             .{ .name = "content-type", .value = self.content_type },
             .{ .name = "content-security-policy", .value = csp },
             .{ .name = "x-content-type-options", .value = "nosniff" },
-            .{ .name = "referrer-policy", .value = "no-referrer" },
+            .{ .name = "referrer-policy", .value = "same-origin" },
             .{ .name = "x-frame-options", .value = "DENY" },
             .{ .name = "cache-control", .value = self.cache_control },
         };
@@ -558,6 +558,21 @@ test "the login form makes an anonymous session; cookie flags; security headers"
 
     const secure = try fx.call(.{ .method = .GET, .path = "/login", .host = host, .client_ip = "1.2.3.4", .secure = true }, t0);
     try testing.expect(has(secure.set_cookie.?, "; Secure"));
+}
+
+test "the referrer policy lets the UI's own forms send their Origin" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const r = try fx.get("/login", null, t0);
+    var buf: [Response.max_headers]http.Header = undefined;
+    var policy: []const u8 = "";
+    for (r.headers(&buf)) |h| {
+        if (std.mem.eql(u8, h.name, "referrer-policy")) policy = h.value;
+    }
+    // With "no-referrer" a browser sends `Origin: null` on a same-origin form post (Fetch
+    // standard), which `csrf.originOk` refuses: nobody could sign in.
+    try testing.expectEqualStrings("same-origin", policy);
 }
 
 test "a second visit to the login form reuses the anonymous session" {
