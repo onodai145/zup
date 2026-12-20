@@ -114,6 +114,50 @@ pub fn list(arena: std.mem.Allocator, ctx: pages.Ctx, v: ListView) pages.Error![
     return h.finish();
 }
 
+pub const ConfirmView = struct {
+    signed: pages.Signed,
+    name: []const u8,
+    original_name: []const u8,
+};
+
+/// The form that does it, and the way back.
+fn confirmForm(h: *Html, ctx: pages.Ctx, action: []const u8, csrf: []const u8) pages.Error!void {
+    try h.raw("<form method=\"post\"");
+    try pages.path(h, ctx, "action", action);
+    try h.raw("><input type=\"hidden\" name=\"csrf\"");
+    try h.attr("value", csrf);
+    try h.raw("><button type=\"submit\" class=\"contrast\">Delete</button></form>\n<p><a");
+    try pages.path(h, ctx, "href", "/u/uploads");
+    try h.raw(">Back to My Uploads</a></p>\n");
+}
+
+/// `name` satisfies names.isValidName (the handler checked).
+pub fn confirmDelete(arena: std.mem.Allocator, ctx: pages.Ctx, v: ConfirmView) pages.Error![]const u8 {
+    var h = Html.init(arena);
+    try pages.begin(&h, ctx, "Delete upload", v.signed);
+    try h.raw("<article>\n<h1>Delete upload</h1>\n<p>Delete <strong>");
+    try h.text(v.original_name);
+    try h.raw("</strong> (");
+    try h.text(v.name);
+    try h.raw(")? This cannot be undone.</p>\n");
+    try confirmForm(&h, ctx, try std.fmt.allocPrint(arena, "/u/uploads/{s}/delete", .{v.name}), v.signed.csrf);
+    try h.raw("</article>\n");
+    try pages.end(&h);
+    return h.finish();
+}
+
+pub fn confirmDeleteAll(arena: std.mem.Allocator, ctx: pages.Ctx, signed: pages.Signed) pages.Error![]const u8 {
+    var h = Html.init(arena);
+    try pages.begin(&h, ctx, "Delete all uploads", signed);
+    try h.raw("<article>\n<h1>Delete all uploads</h1>\n<p>Delete all ");
+    try number(&h, signed.upload_count);
+    try h.raw(" uploads? This cannot be undone.</p>\n");
+    try confirmForm(&h, ctx, "/u/uploads/delete", signed.csrf);
+    try h.raw("</article>\n");
+    try pages.end(&h);
+    return h.finish();
+}
+
 // ---- tests -----------------------------------------------------------------------------------
 
 const testing = std.testing;
@@ -170,4 +214,17 @@ test "list: pagination links, and the empty list" {
     const empty = try list(a, test_ctx, view(&.{}, 1, 1));
     try testing.expect(has(empty, "No uploads found."));
     try testing.expect(!has(empty, "<table") and !has(empty, "/u/uploads/delete"));
+}
+
+test "confirmations: the name is escaped, the form posts with the token" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const one = try confirmDelete(a, test_ctx, .{ .signed = .{ .csrf = "TOKEN" }, .name = "aB3.png", .original_name = "\"><script>x</script>" });
+    try testing.expect(has(one, "action=\"/z/u/uploads/aB3.png/delete\""));
+    try testing.expect(has(one, "name=\"csrf\" value=\"TOKEN\""));
+    try testing.expect(!has(one, "<script>x"));
+    const all = try confirmDeleteAll(a, test_ctx, .{ .csrf = "TOKEN", .upload_count = 250 });
+    try testing.expect(has(all, "Delete all 250 uploads?"));
+    try testing.expect(has(all, "action=\"/z/u/uploads/delete\""));
 }

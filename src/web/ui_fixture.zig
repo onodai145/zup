@@ -8,6 +8,7 @@ const Config = @import("../config.zig").Config;
 const FakeDb = @import("../fake_db.zig").FakeDb;
 const password = @import("password.zig");
 const session = @import("session.zig");
+const storage_path = @import("../storage_path.zig");
 const ui = @import("ui.zig");
 
 pub const t0: i64 = 1_800_000_000_000;
@@ -110,6 +111,21 @@ pub const Fx = struct {
     pub fn signedPost(self: *Fx, path: []const u8, cookie: []const u8, fields: []const u8, now_ms: i64) !ui.Response {
         const body = try std.fmt.allocPrint(self.arena(), "csrf={s}&{s}", .{ try self.csrfOf(cookie, now_ms), fields });
         return self.post(path, body, cookie, now_ms);
+    }
+
+    /// The file of an upload and the thumbnail PHP would have made, in this test's storage.
+    pub fn putFile(self: *Fx, user_id: u64, name: []const u8) !void {
+        var a: [160]u8 = undefined;
+        var b: [160]u8 = undefined;
+        for ([_][]const u8{ try storage_path.relativePath(&a, user_id, name), try storage_path.thumbnailPath(&b, user_id, name) }) |rel| {
+            try self.tmp.dir.createDirPath(testing.io, std.fs.path.dirname(rel).?);
+            try self.tmp.dir.writeFile(testing.io, .{ .sub_path = rel, .data = "data" });
+        }
+    }
+
+    pub fn hasFile(self: *Fx, rel: []const u8) bool {
+        self.tmp.dir.access(testing.io, rel, .{}) catch return false;
+        return true;
     }
 };
 

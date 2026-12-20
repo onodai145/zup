@@ -2,10 +2,13 @@
 //! and, for a POST, the Origin and the token before anything here runs.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 const format = @import("../format.zig");
 const forms = @import("forms.zig");
 const model = @import("../model.zig");
+const names = @import("../names.zig");
 const pages = @import("pages.zig");
+const storage_path = @import("../storage_path.zig");
 const tz = @import("tz.zig");
 const ui = @import("ui.zig");
 const view = @import("uploads_pages.zig");
@@ -49,6 +52,63 @@ pub fn list(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer) !ui.
         .page = page,
         .last_page = last,
     }) };
+}
+
+/// Rows handled between two queries of "delete all".
+const delete_batch = 100;
+
+const log = std.log.scoped(.ui);
+
+fn unlink(io: Io, root: Io.Dir, rel: []const u8) void {
+    root.deleteFile(io, rel) catch |err| switch (err) {
+        error.FileNotFound => {},
+        // The row is gone, so the file is not served; it only takes up space.
+        else => log.warn("could not delete {s}: {s}", .{ rel, @errorName(err) }),
+    };
+}
+
+/// The upload's file and the thumbnail PHP may have made. Directories stay: removing an empty
+/// one could make a concurrent upload into it fail (2b spec, section 5).
+fn removeFiles(io: Io, root: Io.Dir, user_id: u64, name: []const u8) void {
+    if (!names.isValidName(name)) return;
+    var a: [160]u8 = undefined;
+    var b: [160]u8 = undefined;
+    if (storage_path.relativePath(&a, user_id, name)) |rel| unlink(io, root, rel) else |_| {}
+    if (storage_path.thumbnailPath(&b, user_id, name)) |rel| unlink(io, root, rel) else |_| {}
+}
+
+/// GET asks; POST deletes the row first (which stops zup serving it), then the files.
+pub fn deleteOne(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer, name: []const u8) !ui.Response {
+    if (!names.isValidName(name)) return self.notFound(arena);
+    const up = (try self.db.findUploadByName(arena, v.user.id, name)) orelse return self.notFound(arena);
+    // The stored name, not the requested one: a looser column collation may match another spelling.
+    if (!names.isValidName(up.name)) return self.notFound(arena);
+    if (req.method != .POST) {
+        return .{ .body = try view.confirmDelete(arena, self.ctx(), .{ .signed = try self.signed(v), .name = up.name, .original_name = up.original_name }) };
+    }
+    try self.db.deleteUpload(up.id, v.user.id);
+    removeFiles(self.io, self.root, v.user.id, up.name);
+    return self.redirect(arena, .see_other, "/u/uploads?done=deleted");
+}
+
+/// GET asks; POST deletes what existed when it started, a batch at a time.
+pub fn deleteAll(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer) !ui.Response {
+    if (req.method != .POST) return .{ .body = try view.confirmDeleteAll(arena, self.ctx(), try self.signed(v)) };
+    const max_id = try self.db.maxUploadId(v.user.id);
+    var batch_arena = std.heap.ArenaAllocator.init(arena);
+    defer batch_arena.deinit();
+    var after: u64 = 0;
+    while (true) {
+        _ = batch_arena.reset(.retain_capacity);
+        const batch = try self.db.listUploadsBetween(batch_arena.allocator(), v.user.id, after, max_id, delete_batch);
+        if (batch.len == 0) break;
+        for (batch) |up| {
+            try self.db.deleteUpload(up.id, v.user.id);
+            removeFiles(self.io, self.root, v.user.id, up.name);
+            after = up.id;
+        }
+    }
+    return self.redirect(arena, .see_other, "/u/uploads?done=deleted_all");
 }
 
 // ---- tests -----------------------------------------------------------------------------------
@@ -129,4 +189,136 @@ test "the list needs a session and shows only the known messages" {
     try testing.expect(has((try fx.getQuery("/u/uploads", "done=deleted_all", me, t0)).body, "All your uploads have been deleted."));
     const unknown = try fx.getQuery("/u/uploads", "done=%3Cscript%3E", me, t0);
     try testing.expect(!has(unknown.body, "<script>") and !has(unknown.body, "role=\"status\""));
+}
+
+const FakeDb = @import("../fake_db.zig").FakeDb;
+
+fn exists(fx: *Fx, name: []const u8) !bool {
+    return (try fx.db.findUploadByName(fx.arena(), 7, name)) != null;
+}
+
+test "GET asks and changes nothing; POST deletes the row, the file and PHP's thumbnail" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try fx.db.seedUploadAt(7, "aaa.png", "one.png", 4, 1);
+    try fx.putFile(7, "aaa.png");
+    var a: [160]u8 = undefined;
+    var b: [160]u8 = undefined;
+    const file = try storage_path.relativePath(&a, 7, "aaa.png");
+    const thumb = try storage_path.thumbnailPath(&b, 7, "aaa.png");
+    const me = try fx.signIn(t0);
+    const asked = try fx.get("/u/uploads/aaa.png/delete", me, t0);
+    try testing.expectEqual(std.http.Status.ok, asked.status);
+    try testing.expect(has(asked.body, "one.png"));
+    try testing.expect(try exists(&fx, "aaa.png") and fx.hasFile(file) and fx.hasFile(thumb));
+    const done = try fx.signedPost("/u/uploads/aaa.png/delete", me, "", t0);
+    try testing.expectEqual(std.http.Status.see_other, done.status);
+    try testing.expectEqualStrings("/u/uploads?done=deleted", done.location.?);
+    try testing.expect(!try exists(&fx, "aaa.png") and !fx.hasFile(file) and !fx.hasFile(thumb));
+    try testing.expect(fx.hasFile(std.fs.path.dirname(file).?)); // the directory stays
+    try testing.expectEqual(std.http.Status.not_found, (try fx.signedPost("/u/uploads/aaa.png/delete", me, "", t0)).status);
+}
+
+test "someone else's upload, an unknown one and a name outside the allowlist are all 404" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try fx.db.seedUploadAt(8, "oth.png", "theirs.png", 4, 1);
+    try fx.putFile(8, "oth.png");
+    var a: [160]u8 = undefined;
+    const theirs = try storage_path.relativePath(&a, 8, "oth.png");
+    const me = try fx.signIn(t0);
+    for ([_][]const u8{ "/u/uploads/oth.png/delete", "/u/uploads/nope.png/delete", "/u/uploads/..png/delete", "/u/uploads/a%2Fb/delete", "/u/uploads//delete", "/u/uploads/a/b/delete" }) |path| {
+        try testing.expectEqual(std.http.Status.not_found, (try fx.get(path, me, t0)).status);
+        try testing.expectEqual(std.http.Status.not_found, (try fx.signedPost(path, me, "", t0)).status);
+    }
+    try testing.expect(fx.hasFile(theirs));
+    try testing.expectEqual(@as(usize, 1), fx.db.uploads.items.len);
+}
+
+test "a deletion needs the session, the token and the Origin" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try fx.db.seedUploadAt(7, "aaa.png", "one.png", 4, 1);
+    const me = try fx.signIn(t0);
+    const token = try fx.csrfOf(me, t0);
+    const good = try std.fmt.allocPrint(fx.arena(), "csrf={s}", .{token});
+    for ([_][]const u8{ "/u/uploads/aaa.png/delete", "/u/uploads/delete" }) |path| {
+        const bad = try std.fmt.allocPrint(fx.arena(), "csrf={s}", .{try fixture.wrongToken(fx.arena(), token)});
+        try testing.expectEqual(std.http.Status.forbidden, (try fx.post(path, bad, me, t0)).status);
+        try testing.expectEqual(std.http.Status.forbidden, (try fx.post(path, "", me, t0)).status);
+        try testing.expectEqual(std.http.Status.forbidden, (try fx.call(.{ .method = .POST, .path = path, .host = fixture.host, .origin = "https://evil.example", .cookie = me, .body = good, .client_ip = "1.2.3.4" }, t0)).status);
+        try testing.expectEqualStrings("/login", (try fx.post(path, good, null, t0)).location.?);
+    }
+    // The session ends while the confirmation page is open.
+    _ = try fx.post("/logout", good, me, t0);
+    const late = try fx.post("/u/uploads/aaa.png/delete", good, me, t0);
+    try testing.expectEqualStrings("/login", late.location.?);
+    try testing.expect(try exists(&fx, "aaa.png"));
+}
+
+test "a row whose file is already gone can still be deleted" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try fx.db.seedUploadAt(7, "aaa.png", "orphan.png", 4, 1);
+    const me = try fx.signIn(t0);
+    try testing.expect(has((try fx.get("/u/uploads", me, t0)).body, "orphan.png"));
+    try testing.expectEqual(std.http.Status.see_other, (try fx.signedPost("/u/uploads/aaa.png/delete", me, "", t0)).status);
+    try testing.expectEqual(@as(usize, 0), fx.db.uploads.items.len);
+}
+
+test "delete all: this user's rows in batches, nothing of others, nothing added meanwhile" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    for (0..250) |i| {
+        const name = try std.fmt.allocPrint(fx.arena(), "n{d}.txt", .{i});
+        try fx.db.seedUploadAt(7, name, name, 1, 1);
+    }
+    try fx.db.seedUploadAt(8, "oth.png", "theirs.png", 4, 1);
+    try fx.putFile(7, "n0.txt");
+    try fx.putFile(7, "n249.txt");
+    var a: [160]u8 = undefined;
+    var b: [160]u8 = undefined;
+    const first = try storage_path.relativePath(&a, 7, "n0.txt");
+    const last = try storage_path.thumbnailPath(&b, 7, "n249.txt");
+    const Late = struct {
+        db: *FakeDb,
+        added: bool = false,
+        fn run(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.added) return;
+            self.added = true;
+            self.db.seedUploadAt(7, "late.txt", "late.txt", 1, 2) catch unreachable;
+        }
+    };
+    var late: Late = .{ .db = &fx.db };
+    fx.db.during_delete = .{ .ctx = &late, .run = Late.run };
+    const me = try fx.signIn(t0);
+    try testing.expect(has((try fx.get("/u/uploads/delete", me, t0)).body, "Delete all 250 uploads?"));
+    const done = try fx.signedPost("/u/uploads/delete", me, "", t0);
+    try testing.expectEqualStrings("/u/uploads?done=deleted_all", done.location.?);
+    try testing.expectEqual(@as(usize, 2), fx.db.uploads.items.len); // theirs and the late one
+    try testing.expect(try exists(&fx, "late.txt"));
+    try testing.expect(fx.db.list_batches >= 3);
+    try testing.expect(!fx.hasFile(first) and !fx.hasFile(last));
+}
+
+test "delete all stopped by a database failure can be run again" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    for (0..5) |i| {
+        const name = try std.fmt.allocPrint(fx.arena(), "n{d}.txt", .{i});
+        try fx.db.seedUploadAt(7, name, name, 1, 1);
+    }
+    const me = try fx.signIn(t0);
+    fx.db.fail_delete_after = 2;
+    try testing.expectError(error.ConnectionLost, fx.signedPost("/u/uploads/delete", me, "", t0));
+    try testing.expectEqual(@as(usize, 3), fx.db.uploads.items.len);
+    try testing.expectEqual(std.http.Status.see_other, (try fx.signedPost("/u/uploads/delete", me, "", t0)).status);
+    try testing.expectEqual(@as(usize, 0), fx.db.uploads.items.len);
 }

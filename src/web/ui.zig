@@ -137,19 +137,32 @@ pub const Viewer = struct { user: model.LoginUser, csrf: []const u8 };
 const Route = union(enum) {
     home_alias,
     uploads,
+    delete_all,
+    /// The name as it came in the path; the handler checks it.
+    delete_one: []const u8,
 
     const Methods = enum { get, post, both };
 
     fn methods(self: Route) Methods {
         return switch (self) {
             .home_alias, .uploads => .get,
+            .delete_all, .delete_one => .both,
         };
     }
 };
 
 fn route(rel: []const u8) ?Route {
     if (std.mem.eql(u8, rel, "/u")) return .home_alias;
-    if (std.mem.eql(u8, rel, "/u/uploads")) return .uploads;
+    const uploads = "/u/uploads";
+    if (std.mem.eql(u8, rel, uploads)) return .uploads;
+    if (std.mem.startsWith(u8, rel, uploads ++ "/")) {
+        const rest = rel[uploads.len + 1 ..];
+        if (std.mem.eql(u8, rest, "delete")) return .delete_all;
+        if (std.mem.endsWith(u8, rest, "/delete")) {
+            const name = rest[0 .. rest.len - "/delete".len];
+            if (name.len > 0 and std.mem.indexOfScalar(u8, name, '/') == null) return .{ .delete_one = name };
+        }
+    }
     return null;
 }
 
@@ -321,6 +334,8 @@ pub fn Ui(comptime Db: type) type {
             return switch (r) {
                 .home_alias => self.redirect(arena, .see_other, "/"),
                 .uploads => uploads_ui.list(self, arena, req, viewer),
+                .delete_all => uploads_ui.deleteAll(self, arena, req, viewer),
+                .delete_one => |name| uploads_ui.deleteOne(self, arena, req, viewer, name),
             };
         }
 
