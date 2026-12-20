@@ -54,6 +54,9 @@ const msg_not_confirmed = "Your account has not been confirmed. Please check you
 const msg_not_activated = "Your account has not been approved yet. You will be notified via email when your account status changes.";
 const msg_banned = "You have been banned. Contact an admin if you believe that this is an error.";
 const msg_logged_out = "You have been logged out.";
+/// Password checks that may wait for a slot; past them a sign-in is turned away (spec section 6).
+const max_verify_queue: u32 = 32;
+const msg_busy = "The server is busy. Please try again in a few seconds.";
 const msg_form_expired = "The form could not be verified. Your session may have expired: go back to the login page and try again.";
 
 const max_email_len = 255;
@@ -140,12 +143,16 @@ pub const State = struct {
     /// One permit per password check that may run at the same time. Anyone can ask for a check,
     /// and bcrypt is costly on purpose: without a bound they would starve the file serving.
     verify_slots: Io.Semaphore,
+    /// Sign-ins being checked or waiting for a slot, and how many there may be.
+    verify_places: std.atomic.Value(u32) = .init(0),
+    max_places: u32,
     /// Makes the login forms' tokens (spec section 8). New at every start.
     login_key: csrf.LoginKey,
 
     pub fn init(gpa: Allocator, io: Io, cfg: *const Config) !State {
         var login_key: csrf.LoginKey = undefined;
         try io.randomSecure(&login_key);
+        const slots = @max(2, std.Thread.getCpuCount() catch 2);
         return .{
             .login_key = login_key,
             .sessions = session.Store.init(gpa, @as(i64, cfg.session_lifetime_min) * 60 * 1000),
@@ -153,7 +160,8 @@ pub const State = struct {
             .sources = .{ .gpa = gpa, .max = cfg.login_rate_limit },
             .assets = assets.Table.init(),
             .dummy_hash = try password.hash(io, "zup dummy password", cfg.password_hash_rounds),
-            .verify_slots = .{ .permits = @max(2, std.Thread.getCpuCount() catch 2) },
+            .verify_slots = .{ .permits = slots },
+            .max_places = @as(u32, @intCast(slots)) + max_verify_queue,
         };
     }
 
@@ -161,6 +169,17 @@ pub const State = struct {
         self.sessions.deinit();
         self.throttle.deinit();
         self.sources.deinit();
+    }
+
+    /// Takes a place in the line for a password check; false when it is full.
+    fn takePlace(self: *State) bool {
+        if (self.verify_places.fetchAdd(1, .monotonic) < self.max_places) return true;
+        self.leavePlace();
+        return false;
+    }
+
+    fn leavePlace(self: *State) void {
+        _ = self.verify_places.fetchSub(1, .monotonic);
     }
 
     /// Is the visitor with this `Cookie` header the signed-in owner of an upload? Used to not count
@@ -369,6 +388,14 @@ pub fn Ui(comptime Db: type) type {
             // check or the table below (spec section 18).
             const source = throttle.sourceKey(req.client_ip);
             if (self.state.sources.tryAcquire(self.io, now_ms, source)) |seconds| return self.tooMany(arena, &token, email, seconds);
+            // Then a place in the line for the password check. Waiting has an end: a flood from
+            // many sources is turned away instead of piling up.
+            if (!self.state.takePlace()) {
+                var r = try self.loginAgain(arena, &token, email, .service_unavailable, msg_busy);
+                r.retry_after = "5";
+                return r;
+            }
+            defer self.state.leavePlace();
             const key = throttle.keyFor(email, &source);
             // The attempt is counted here, before the password is checked: attempts still in flight
             // count against the limit too.
@@ -1095,6 +1122,59 @@ test "a password check waits for a free slot and gives it back" {
     try testing.expect(!finished_early);
     try testing.expectEqual(http.Status.unauthorized, r.status);
     try testing.expectEqual(@as(usize, 1), fx.state.verify_slots.permits);
+}
+
+test "the line for a password check has an end: 503, and the email is not counted" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    // one place for each check that may run, and 32 to wait in
+    try testing.expectEqual(@as(u32, @intCast(fx.state.verify_slots.permits)) + 32, fx.state.max_places);
+    fx.state.max_places = 1;
+    const page = try fx.loginPage("/login", t0);
+    const Second = struct {
+        fx: *Fx,
+        body: []const u8,
+        cookie: []const u8,
+        answer: ?Response = null,
+
+        // Runs while the first request looks up its user, so that one holds the only place.
+        fn send(ctx: *anyopaque) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.answer = s.fx.post("/login", s.body, s.cookie, t0) catch unreachable;
+        }
+    };
+    var second: Second = .{ .fx = &fx, .body = try fx.form(page.token, "other%40example.com", "x"), .cookie = page.cookie };
+    fx.db.during_find_login = .{ .ctx = &second, .run = Second.send };
+    const first = try fx.post("/login", try fx.form(page.token, "me%40example.com", "bad"), page.cookie, t0);
+    try testing.expectEqual(http.Status.unauthorized, first.status);
+    const r = second.answer.?;
+    try testing.expectEqual(http.Status.service_unavailable, r.status);
+    try testing.expectEqualStrings("5", r.retry_after.?);
+    try testing.expect(has(r.body, "The server is busy. Please try again in a few seconds."));
+    try testing.expect(has(r.body, "value=\"other@example.com\""));
+    try testing.expectEqual(@as(usize, 1), fx.state.throttle.map.count()); // the first one only
+}
+
+test "a place in the line is given back however the sign-in ends" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    fx.state.max_places = 1;
+    const page = try fx.loginPage("/login", t0);
+    const good = try fx.form(page.token, "me%40example.com", "correct+horse");
+    const bad = try fx.form(page.token, "me%40example.com", "bad");
+
+    fx.db.fail_find_login_once = error.ConnectionLost;
+    try testing.expectError(error.ConnectionLost, fx.post("/login", good, page.cookie, t0));
+    fx.db.logins.items[0].banned = true;
+    try testing.expectEqual(http.Status.forbidden, (try fx.post("/login", good, page.cookie, t0)).status);
+    fx.db.logins.items[0].banned = false;
+    try testing.expectEqual(http.Status.see_other, (try fx.post("/login", good, page.cookie, t0)).status);
+    // five wrong passwords, then the refusal by the table of emails
+    for (0..5) |_| try testing.expectEqual(http.Status.unauthorized, (try fx.post("/login", bad, page.cookie, t0)).status);
+    try testing.expectEqual(http.Status.too_many_requests, (try fx.post("/login", bad, page.cookie, t0)).status);
+    try testing.expectEqual(@as(u32, 0), fx.state.verify_places.load(.monotonic));
 }
 
 test "a database failure while signing in is the caller's error, and nothing is recorded" {
