@@ -15,9 +15,11 @@ comptime {
     _ = @import("storage.zig");
     _ = @import("storage_path.zig");
     _ = @import("upload.zig");
+    _ = @import("web/assets.zig");
     _ = @import("web/csrf.zig");
     _ = @import("web/forms.zig");
     _ = @import("web/html.zig");
+    _ = @import("web/pages.zig");
     _ = @import("web/password.zig");
     _ = @import("web/session.zig");
     _ = @import("web/throttle.zig");
