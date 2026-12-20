@@ -123,6 +123,8 @@ check "trusted peer: X-Forwarded-Proto https is used" "https" "$(curl -s -m 5 -H
 start_extra 18081 TRUSTED_PROXIES=10.255.255.255/32
 check "peer not trusted: forged X-Forwarded-For does not create extra viewers" "1" "$(view_delta 18081 X-Forwarded-For 9.8.1.1 9.8.1.2 9.8.1.3)"
 check "peer not trusted: X-Forwarded-Proto is ignored" "http" "$(curl -s -m 5 -H 'X-Forwarded-Proto: https' -F key=E2EKEY -F "file=@$WORK/proto.txt" "http://127.0.0.1:18081/api/upload" | sed 's/.*"delete_url":"\([a-z]*\):.*/\1/')"
+check "peer not trusted: ignored forwarding headers are warned about, once" "1" "$(grep -c 'not in TRUSTED_PROXIES' "$WORK/server-18081.log")"
+check "peer trusted: no such warning" "0" "$(grep -c 'not in TRUSTED_PROXIES' "$WORK/server.log")"
 stop_extra
 start_extra 18082 TRUSTED_PROXIES=127.0.0.0/8 CLIENT_IP_HEADER=CF-Connecting-IP
 check "CLIENT_IP_HEADER: three CF-Connecting-IP values count three times" "3" "$(view_delta 18082 CF-Connecting-IP 9.8.2.1 9.8.2.2 9.8.2.3)"

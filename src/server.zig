@@ -37,6 +37,8 @@ pub fn App(comptime Db: type) type {
         debounce: *debounce_mod.ViewDebounce,
         /// Sessions and login limits of the web UI.
         ui: *ui.State,
+        /// Set once the warning about ignored forwarding headers is out.
+        warned_untrusted_forwarding: std.atomic.Value(bool) = .init(false),
 
         /// Accepts connections until cancelled. Each connection runs in its
         /// own `Io.Group` task (a thread under the default Threaded backend).
@@ -103,9 +105,14 @@ pub fn App(comptime Db: type) type {
             // a duplicate of the session cookie.
             var cookie_lines: std.ArrayList(u8) = .empty;
             var cookie_seen = false;
+            // A forwarding header from a peer that is not trusted: often a proxy TRUSTED_PROXIES misses.
+            var forwarding_ignored = false;
             var it = req.iterateHeaders();
             while (it.next()) |hd| {
                 if (std.ascii.eqlIgnoreCase(hd.name, "host")) h.host = try arena.dupe(u8, hd.value);
+                if (!trusted and (std.ascii.eqlIgnoreCase(hd.name, "x-forwarded-proto") or
+                    std.ascii.eqlIgnoreCase(hd.name, "x-forwarded-for") or
+                    std.ascii.eqlIgnoreCase(hd.name, self.cfg.client_ip_header))) forwarding_ignored = true;
                 if (trusted and std.ascii.eqlIgnoreCase(hd.name, "x-forwarded-proto")) h.forwarded_proto = try arena.dupe(u8, hd.value);
                 if (trusted and std.ascii.eqlIgnoreCase(hd.name, self.cfg.client_ip_header)) {
                     if (ip_seen) try ip_lines.appendSlice(arena, ", ");
@@ -123,6 +130,11 @@ pub fn App(comptime Db: type) type {
             }
             if (cookie_seen) h.cookie = cookie_lines.items;
             h.client_ip = try proxy.clientAddress(arena, self.cfg.trusted_proxies, peer, self.cfg.client_ip_header, if (ip_seen) ip_lines.items else null);
+            // Nothing else shows the mistake: sign-in works, but everyone is one source to the login limit.
+            // Once, because anyone who reaches zup directly can send these headers.
+            if (forwarding_ignored and !self.warned_untrusted_forwarding.swap(true, .monotonic)) {
+                log.warn("ignoring forwarding headers from {s}, which is not in TRUSTED_PROXIES: if that is your reverse proxy, every visitor counts as this one address (logged once)", .{h.client_ip});
+            }
             return h;
         }
 
