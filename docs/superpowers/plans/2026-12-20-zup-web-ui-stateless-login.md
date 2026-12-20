@@ -975,11 +975,16 @@ Expected: `77 passed, 0 failed`
 |---|---|
 | `loginCookie` の `if (!session.isWellFormed(value)) return null;` を `if (value.len < session.id_len) return null;` にする | `a form without the right token, cookie or origin is refused` |
 | `csrf.loginToken` の鍵を `&@as(LoginKey, @splat(0))` にする(`_ = key;` を足す) | `loginToken is the HMAC-SHA256…`、`the login form has no expiry of its own…` |
-| `loginForm` の `const value = loginCookie(req) orelse fresh: {` を `const value = fresh: {` にする | `a second visit to the login form keeps the cookie and the token` |
+| `loginForm` の `const value = loginCookie(req) orelse fresh: {` を `const value = fresh: {` にする | `a second visit to the login form keeps the cookie and the token`、`two first visits at once…`、`the login form has no expiry of its own…` |
 | `loginForm` の `if (a.stale_cookie) r.set_cookie = clearCookie(req.secure);` を消す | `a stale session cookie is dropped while the form cookie is set` |
 
 戻した後の Run: `git diff --stat src/web/csrf.zig`
 Expected: 出力なし
+
+`ui.zig` はまだコミット前なので、差分では戻し忘れが分からない。どの変異もテストが検出するので、もう一度通して確かめる。
+
+Run: `zig fmt --check src build.zig && zig build test --summary all "${OPT[@]}" 2>&1 | grep -E "^error: '|Build Summary"`
+Expected: `169/169 tests passed`
 
 - [ ] **Step 9: コミットする**
 
@@ -1350,7 +1355,7 @@ git commit -m "refactor: drop the anonymous sessions from the store" -m "Co-Auth
    ログインの入口を zup に切り替えると、PHP のままの画面(アップロードの一覧、管理画面)に、PHP のセッションなしで入れなくなるため。
    Traefik は `PathPrefix(`/z/`)` と `Path(`/z`)` を zup に振る(`docs/docker.md`)。最終の切り替え(2d の後)で `UI_BASE_PATH` を空にする。
 -- **セッションはプロセスのメモリにある。再起動すると、全員がログインし直す。** 件数には上限がある(ログイン済み 4096、未ログイン 4096。未ログインの洪水が、ログイン済みを押し出さない)。
-+- **セッションはプロセスのメモリにある。再起動すると、全員がログインし直す。** 同時に持てるセッションは、1ユーザーあたり 16 件(超えると、そのユーザーの最も長く使っていないものが消える)、全体で 4096 件。
++- **セッションはプロセスのメモリにある。再起動すると、全員がログインし直す。** 同時に持てるセッションは、1ユーザーあたり 16 件(超えると、そのユーザーの最も長く使っていないものが消える)、全体で 4096 件(満杯なら期限切れを消し、それでも満杯なら、誰のものでも最も長く使っていないものが消える)。
 +  ログインしていない訪問者の状態は持たない。ログインフォームは、専用の Cookie(HTTPS では `__Host-zup_login`)から作ったトークンを使う。
    期限はアイドル `SESSION_LIFETIME` 分と、絶対 24 時間。旧 PHP のセッション(`upste_session`)とは共有しない(Cookie 名は、HTTPS では `__Host-zup_session`、HTTP では `zup_session`)。
  - ログインは、メールと接続元の組ごとに、60 秒に 5 回まで失敗できる(超えると 429 と `Retry-After`)。接続元は `TRUSTED_PROXIES` の規則で決まる(`docs/docker.md`)。
