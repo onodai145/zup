@@ -257,7 +257,7 @@ check_contains "list: shows the original name" "one.png" "$LIST"
 check_contains "list: an image is shown from the same origin" "src=\"/$P1\"" "$LIST"
 check_contains "list: usage in the header" "Uploads: 3 (11 B)" "$LIST"
 b=$(views_of "$P1")
-curl -s -m 5 -o /dev/null -b "$B" -H "$H" -H 'X-Forwarded-For: 9.6.0.1' "$U/$P1"
+curl -s -m 5 -o /dev/null -b "$B" -H "$H" -H 'X-Forwarded-For: 198.51.100.1' "$U/$P1"
 check "list: the owner's image load is not a view" "$b" "$(views_of "$P1")"
 
 check "preferences: saved" "303 /u/preferences?done=saved" "$(upost /u/preferences --data-urlencode timezone=Asia/Tokyo --data-urlencode pagination-items=4)"

@@ -253,7 +253,7 @@ test "a deletion needs the session, the token and the Origin" {
         const bad = try std.fmt.allocPrint(fx.arena(), "csrf={s}", .{try fixture.wrongToken(fx.arena(), token)});
         try testing.expectEqual(std.http.Status.forbidden, (try fx.post(path, bad, me, t0)).status);
         try testing.expectEqual(std.http.Status.forbidden, (try fx.post(path, "", me, t0)).status);
-        try testing.expectEqual(std.http.Status.forbidden, (try fx.call(.{ .method = .POST, .path = path, .host = fixture.host, .origin = "https://evil.example", .cookie = me, .body = good, .client_ip = "1.2.3.4" }, t0)).status);
+        try testing.expectEqual(std.http.Status.forbidden, (try fx.call(.{ .method = .POST, .path = path, .host = fixture.host, .origin = "https://evil.example", .cookie = me, .body = good, .client_ip = "198.51.100.1" }, t0)).status);
         try testing.expectEqualStrings("/login", (try fx.post(path, good, null, t0)).location.?);
     }
     // The session ends while the confirmation page is open.
