@@ -75,8 +75,8 @@ zup は、タイムアウト、同時接続数、レート制限を持たない(
 
 ## Cloudflare とクライアント IP
 
-クライアント IP は、ビューカウンタの重複排除(同じ IP から同じファイルを60分に1回だけ数える)とログにだけ使う。
-偽装されても、影響は閲覧数の増減にとどまる。
+クライアント IP は、ビューカウンタの重複排除(同じ IP から同じファイルを60分に1回だけ数える)、Web UI のログイン試行の制限(メールと IP の組ごと)、ログに使う。
+偽装されると、閲覧数が増減するだけでなく、**ログイン試行の制限を回避して、パスワードを何度も試せる**。Web UI を出すときは、下の条件を守る。
 
 Cloudflare のドキュメント(https://developers.cloudflare.com/fundamentals/reference/http-headers/ )で確認した点:
 
@@ -92,6 +92,7 @@ Cloudflare のドキュメント(https://developers.cloudflare.com/fundamentals/
 - **Authenticated Origin Pulls か Tunnel を導入していないあいだ**は、`CLIENT_IP_HEADER` を既定(`X-Forwarded-For`)のままにする。
   `TRUSTED_PROXIES` には Traefik のネットワークだけを入れる。クライアント IP は Cloudflare のエッジのアドレスになり、
   閲覧数は、エッジごとに60分に1回しか増えない(不正確になるだけで、安全側)。
+  ログイン試行の制限もエッジの単位になるので、同じエッジを通る第三者が失敗を重ねると、そのメールのログインが60秒の間止まることがある。
 - 導入したあとは、`CLIENT_IP_HEADER=CF-Connecting-IP` にできる。Traefik が `CF-Connecting-IP` を書き換えないこと(通過させること)を、
   実機で確認する。
 
@@ -105,9 +106,25 @@ Cloudflare のドキュメント(https://developers.cloudflare.com/fundamentals/
 CREATE USER 'zup'@'<Docker ホストのアドレス>' IDENTIFIED BY '<password>';
 GRANT SELECT ON upste.users TO 'zup'@'<Docker ホストのアドレス>';
 GRANT SELECT, INSERT, UPDATE, DELETE ON upste.uploads TO 'zup'@'<Docker ホストのアドレス>';
+-- Web UI(2a): ログイン時のパスワードの再ハッシュだけ。users の他の列は書けない。
+GRANT UPDATE (password, updated_at) ON upste.users TO 'zup'@'<Docker ホストのアドレス>';
 ```
 
 - 既存の `upste` ユーザー(旧 PHP 用)を流用してもつながるが、権限が広いので、専用ユーザーを勧める。
+
+## Web UI の振り分け(2a。Traefik の書式は版に依存し、未検証)
+
+共存の間は `UI_BASE_PATH=/z`(`docs/ops.md` の「Web UI」)。zup のルーターとは別に、画面用のルーターを足す(`deploy/docker/compose.example.yml` に例):
+
+```
+traefik.http.routers.zup-ui.rule=Host(`files.example.com`) && (PathPrefix(`/z/`) || Path(`/z`))
+traefik.http.routers.zup-ui.priority=100
+```
+
+- 画面の `/z/...` は、2階層以上のパス(と、拡張子を持たない `/z`)なので、ファイルの URL(拡張子を含む1階層)とは衝突しない。
+- セッションの Cookie は `Path=/` で、ファイルの URL にも付く(所有者の閲覧を数えないため)。
+- 画面は、ファイルと同じホストにある。配信ファイルを画面と同じオリジンで実行されないように、`docs/ops.md` の「Web UI」の守りを必ず入れる。
+- ログイン試行の制限は、zup のメモリ上のもの(メールと接続元の組ごと)。Cloudflare の前段のレート制限(ルール)も、`/z/login` に掛けることを勧める(**未検証**)。
 
 ## Redis(旧 PHP のキャッシュ)
 

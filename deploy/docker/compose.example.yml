@@ -30,7 +30,14 @@ services:
       - traefik.http.routers.zup.priority=100
       - traefik.http.routers.zup.entrypoints=websecure
       - traefik.http.routers.zup.tls=true
+      - traefik.http.routers.zup.service=zup
       - traefik.http.services.zup.loadbalancer.server.port=8080
+      # Web UI (2a), while UI_BASE_PATH=/z: /z/... and /z go to zup, everything else of the UI stays with PHP.
+      - traefik.http.routers.zup-ui.rule=Host(`files.example.com`) && (PathPrefix(`/z/`) || Path(`/z`))
+      - traefik.http.routers.zup-ui.priority=100
+      - traefik.http.routers.zup-ui.entrypoints=websecure
+      - traefik.http.routers.zup-ui.tls=true
+      - traefik.http.routers.zup-ui.service=zup
 
 networks:
   traefik:

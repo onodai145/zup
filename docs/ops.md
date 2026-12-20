@@ -35,6 +35,8 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
   **nginx の `upstream zup` のポートは `LISTEN` のポートと同じにする**(`deploy/nginx.conf.example` は 8080)。
 - `TRUSTED_PROXIES`(CIDR のカンマ区切り。既定 `127.0.0.0/8,::1`)は、`X-Forwarded-Proto` と `CLIENT_IP_HEADER` を信じる接続元。ここにない接続元のヘッダは無視する。
   `CLIENT_IP_HEADER` の既定は `X-Forwarded-For`(右から見て、信頼リストにない最初の要素を使う)。Docker と Cloudflare の構成は `docs/docker.md`。
+- Web UI(第2段階の 2a。`docs/ops.md` の「Web UI」の節)の設定: `UI_BASE_PATH`(既定は空。共存の間は `/z`)、`PASSWORD_HASH_ROUNDS`(bcrypt のコスト。既定 10、4〜31)、
+  `SESSION_LIFETIME`(セッションのアイドル期限、分。既定 120、1〜1440)、`SITE_NAME`(既定 `uPste`)、`OWNER_NAME` / `OWNER_EMAIL`(アカウントのトップのサポート連絡先)。
 - zup は**作業ディレクトリの `.env`** も読む(実環境の変数が優先)。`deploy/zup.service` は `WorkingDirectory=/` を指定するので、
   systemd で動かすときに効くのは `EnvironmentFile`(`/etc/zup/zup.env`)だけ。手元で動かすときは、起動するディレクトリに `.env` を置ける。
 - 次の 2 組は手で揃える(自動では検査されない)。
@@ -54,7 +56,30 @@ zup は専用ユーザーで動かす(スキーマは変更しない)。
 CREATE USER 'zup'@'127.0.0.1' IDENTIFIED BY '<password>';
 GRANT SELECT ON upste.users TO 'zup'@'127.0.0.1';
 GRANT SELECT, INSERT, UPDATE, DELETE ON upste.uploads TO 'zup'@'127.0.0.1';
+-- Web UI(2a): ログイン時のパスワードの再ハッシュだけ。users の他の列は書けない。
+GRANT UPDATE (password, updated_at) ON upste.users TO 'zup'@'127.0.0.1';
 ```
+
+既存の環境で、Web UI を使い始めるときは、最後の `GRANT UPDATE (password, updated_at)` を足す。
+
+## Web UI(第2段階の 2a)
+
+設計: `docs/superpowers/specs/2026-12-18-zup-web-ui-2a-design.md`。
+
+- 2a でできること: ログイン、ログアウト、アカウントのトップ(API キーの表示、ブラウザからのアップロード)、所有者の閲覧を数えない処理。
+  **登録、メール確認、承認、パスワードリセット、アップロードの一覧・削除、管理画面は、旧 PHP のまま**(2b〜2d で zup に移す)。
+- **共存の間は `UI_BASE_PATH=/z`** にする。画面は `/z/`、`/z/login`、`/z/assets/...` に出る。ルートの `/`、`/login`、`/u/...`、`/a/...` は PHP のまま。
+  ログインの入口を zup に切り替えると、PHP のままの画面(アップロードの一覧、管理画面)に、PHP のセッションなしで入れなくなるため。
+  Traefik は `PathPrefix(`/z/`)` と `Path(`/z`)` を zup に振る(`docs/docker.md`)。最終の切り替え(2d の後)で `UI_BASE_PATH` を空にする。
+- **セッションはプロセスのメモリにある。再起動すると、全員がログインし直す。** 件数には上限がある(ログイン済み 4096、未ログイン 4096。未ログインの洪水が、ログイン済みを押し出さない)。
+  期限はアイドル `SESSION_LIFETIME` 分と、絶対 24 時間。旧 PHP のセッション(`upste_session`)とは共有しない(Cookie 名は `zup_session`)。
+- ログインは、メールと接続元の組ごとに、60 秒に 5 回まで失敗できる(超えると 429 と `Retry-After`)。接続元は `TRUSTED_PROXIES` の規則で決まる(`docs/docker.md`)。
+  これはプロセスのメモリ上の制限なので、前段のレート制限(Traefik、Cloudflare)も併用する。
+- パスワードは bcrypt。旧 PHP の `$2y$` をそのまま検証し、`PASSWORD_HASH_ROUNDS` と違うコストのハッシュは、ログイン時に `$2y$` で書き直す(PHP に戻しても検証できる)。
+- 画面は、配信するファイルと**同じホスト**にある(`UPLOAD_URL` のホスト)。同じオリジンのため、配信するファイルが画面の Cookie を読めないことが前提になる:
+  配信ファイルを `text/plain` に固定する、`nosniff`、プロキシで `Content-Security-Policy: sandbox` を付ける(`deploy/nginx.conf.example`、`docs/docker.md`)を、**画面を出す環境では必須**とする。
+  セッション Cookie は `HttpOnly; SameSite=Lax`。信頼する接続元が `X-Forwarded-Proto: https` を付けるときは `Secure` も付く。
+- 画面の応答には、`Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; ...` などを付ける。画面は外部のスクリプトや CDN を使わない。
 
 ## ファイルの権限(旧 PHP と共存するために必須)
 
