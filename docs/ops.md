@@ -36,7 +36,7 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
 - `TRUSTED_PROXIES`(CIDR のカンマ区切り。既定 `127.0.0.0/8,::1`)は、`X-Forwarded-Proto` と `CLIENT_IP_HEADER` を信じる接続元。ここにない接続元のヘッダは無視する。
   `CLIENT_IP_HEADER` の既定は `X-Forwarded-For`(右から見て、信頼リストにない最初の要素を使う)。Docker と Cloudflare の構成は `docs/docker.md`。
 - Web UI(第2段階の 2a。`docs/ops.md` の「Web UI」の節)の設定: `UI_BASE_PATH`(既定は空。共存の間は `/z`)、`PASSWORD_HASH_ROUNDS`(bcrypt のコスト。既定 10、4〜31)、
-  `SESSION_LIFETIME`(セッションのアイドル期限、分。既定 120、1〜1440)、`SITE_NAME`(既定 `uPste`)、`OWNER_NAME` / `OWNER_EMAIL`(アカウントのトップのサポート連絡先)。
+  `SESSION_LIFETIME`(セッションのアイドル期限、分。既定 120、1〜1440)、`LOGIN_RATE_LIMIT`(1つの接続元が 60 秒に送れる `POST /login` の回数。既定 20、1〜10000)、`SITE_NAME`(既定 `uPste`)、`OWNER_NAME` / `OWNER_EMAIL`(アカウントのトップのサポート連絡先)。
 - zup は**作業ディレクトリの `.env`** も読む(実環境の変数が優先)。`deploy/zup.service` は `WorkingDirectory=/` を指定するので、
   systemd で動かすときに効くのは `EnvironmentFile`(`/etc/zup/zup.env`)だけ。手元で動かすときは、起動するディレクトリに `.env` を置ける。
 - 次の 2 組は手で揃える(自動では検査されない)。
@@ -71,16 +71,21 @@ GRANT UPDATE (password, updated_at) ON upste.users TO 'zup'@'127.0.0.1';
 - **共存の間は `UI_BASE_PATH=/z`** にする。画面は `/z/`、`/z/login`、`/z/assets/...` に出る。ルートの `/`、`/login`、`/u/...`、`/a/...` は PHP のまま。
   ログインの入口を zup に切り替えると、PHP のままの画面(アップロードの一覧、管理画面)に、PHP のセッションなしで入れなくなるため。
   Traefik は `PathPrefix(`/z/`)` と `Path(`/z`)` を zup に振る(`docs/docker.md`)。最終の切り替え(2d の後)で `UI_BASE_PATH` を空にする。
-- **セッションはプロセスのメモリにある。再起動すると、全員がログインし直す。** 件数には上限がある(ログイン済み 4096、未ログイン 4096。未ログインの洪水が、ログイン済みを押し出さない)。
+- **セッションはプロセスのメモリにある。再起動すると、全員がログインし直す。** 同時に持てるセッションは、1ユーザーあたり 16 件(超えると、そのユーザーの最も長く使っていないものが消える)、全体で 4096 件(満杯なら期限切れを消し、それでも満杯なら、誰のものでも最も長く使っていないものが消える)。
+  ログインしていない訪問者の状態は持たない。ログインフォームは、専用の Cookie(HTTPS では `__Host-zup_login`)から作ったトークンを使う。
   期限はアイドル `SESSION_LIFETIME` 分と、絶対 24 時間。旧 PHP のセッション(`upste_session`)とは共有しない(Cookie 名は、HTTPS では `__Host-zup_session`、HTTP では `zup_session`)。
 - ログインは、メールと接続元の組ごとに、60 秒に 5 回まで失敗できる(超えると 429 と `Retry-After`)。接続元は `TRUSTED_PROXIES` の規則で決まる(`docs/docker.md`)。
-  これはプロセスのメモリ上の制限なので、前段のレート制限(Traefik、Cloudflare)も併用する。
+- **`POST /login` は、接続元ごとに 60 秒に `LOGIN_RATE_LIMIT` 回(既定 20)まで**(成功も数える。超えると 429)。接続元は IPv4 アドレスか IPv6 の /64。
+  パスワードの検証の順番待ちが 32 を超えると、503 で断る。
+- **前段にプロキシを置くときは、`TRUSTED_PROXIES` を必ず正しく設定する。** 漏れると全員が同じ接続元になり、誰か1人の大量送信で全員がログインできなくなる。
+- これらはメモリ上の制限で、数百以上の接続元に分散した総当たりは止めきれない。前段のレート制限(Traefik、Cloudflare など)は、あれば併用する(必須ではない)。
 - パスワードは bcrypt。旧 PHP の `$2y$` をそのまま検証し、`PASSWORD_HASH_ROUNDS` と違うコストのハッシュは、ログイン時に `$2y$` で書き直す(PHP に戻しても検証できる)。
 - **PHP と zup の `PASSWORD_HASH_ROUNDS` は、同じ値にする**(どちらも既定は 10)。違うと、片方でログインするたびに、もう片方がハッシュを書き直す。zup のセッションは保存されたハッシュに結び付くので、そのたびに、そのユーザーの zup の他のセッションが失効する。
   両方の値を変えたときも、次のログインで1回失効する。コストが設定と違うアカウントは、応答時間の差で、存在を推測されうる(ログインすると解消する)。
-- パスワードの検証を同時に実行するのは、CPU の数(最低2)まで。超える分は順番を待つ。
+- パスワードの検証を同時に実行するのは、CPU の数(最低2)まで。超える分は順番を待つ(待てるのは 32 まで)。
 - 画面は、配信するファイルと**同じホスト**にある(`UPLOAD_URL` のホスト)。同じオリジンのため、配信するファイルが画面の Cookie を読めないことが前提になる:
-  配信ファイルを `text/plain` に固定する、`nosniff`、プロキシで `Content-Security-Policy: sandbox` を付ける(`deploy/nginx.conf.example`、`docs/docker.md`)を、**画面を出す環境では必須**とする。
+  配信ファイルを `text/plain` に固定する、`nosniff`、`Content-Security-Policy: sandbox`(PDF・動画・音声を除く)の3つが、**画面を出す環境では必須**。zup が付けるので、前段の設定は要らない。
+  ただし **`SENDFILE_METHOD=x-accel` では、nginx が応答を作り直して zup のヘッダを落とす**ので、`deploy/nginx.conf.example` の `add_header` が必要(`x-sendfile` は未検証)。
   セッション Cookie は `HttpOnly; SameSite=Lax`。信頼する接続元が `X-Forwarded-Proto: https` を付けるときは `Secure` も付く。
 - 画面の応答には、`Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; ...` などを付ける。画面は外部のスクリプトや CDN を使わない。
 - **前段のプロキシで、画面の応答の `Referrer-Policy` を `no-referrer` に書き換えない。** ブラウザがフォーム送信に `Origin: null` を付け、zup が 403 で断るので、ログインもログアウトもできなくなる。
@@ -116,5 +121,5 @@ scripts/test-db.sh stop
 
 - `Content-Type` が `text/plain` に固定される拡張子は、zup(`src/download.zig` の `contentTypeFor`)と nginx の `types`(`deploy/nginx.conf.example`)の**両方**に同じ一覧がある。片方に足したら、もう片方にも足す。
 - nginx は、`X-Accel-Redirect` への応答の `Content-Type` を、バックエンド(zup)の値のまま採用する(zup が付けた場合)。zup が付けない拡張子は、nginx の `types` で決まる。`mime.types` と `types` の重複は、nginx の警告(`duplicate extension`)が出るだけで、後の定義が優先される。
-- `Content-Security-Policy: sandbox` は、PDF・動画・音声以外に付く(`map $zup_csp`)。Chrome 159 では、`.html` `.xhtml` `.svg` のスクリプトは実行されず、`.png` `.pdf` `.mp4` `.mp3` は表示・再生できた(PDF と動画に付けても同様。除外は他のブラウザへの保険)。Firefox と Safari は未検証。確認:
+- `Content-Security-Policy: sandbox` は、PDF・動画・音声以外に付く(zup の `src/download.zig` の `sandboxed` と、nginx の `map $zup_csp`)。`X-Accel-Redirect` を使わない構成で nginx を前段に置くと、同じヘッダが2つ付くが、害はない。Chrome 159 では、`.html` `.xhtml` `.svg` のスクリプトは実行されず、`.png` `.pdf` `.mp4` `.mp3` は表示・再生できた(PDF と動画に付けても同様。除外は他のブラウザへの保険)。Firefox と Safari は未検証。確認:
   `curl -k -sD - -o /dev/null --resolve a.example.com:443:127.0.0.1 https://a.example.com/<name>.xhtml | grep -i -E 'content-type|content-security'`

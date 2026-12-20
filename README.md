@@ -52,7 +52,7 @@ DB 層、HTTP 層、本番バイナリの end-to-end のテストは、`docs/ops
 ## セキュリティ
 
 - **zup を、nginx なしで、インターネットに直接公開しないでください。** タイムアウトや接続数の上限は、nginx に任せています。
-- 配信ホストは、アプリ本体と別のドメインにすることを推奨します。配信レスポンスには、`X-Content-Type-Options: nosniff` を付けます。`deploy/nginx.conf.example` では、`Content-Security-Policy: sandbox` も付けます(PDF・動画・音声を除く)。
+- 配信ホストは、アプリ本体と別のドメインにすることを推奨します。配信レスポンスには、zup が `X-Content-Type-Options: nosniff` と `Content-Security-Policy: sandbox` を付けます(sandbox は PDF・動画・音声を除く)。
 
 ## 未検証の点
 
