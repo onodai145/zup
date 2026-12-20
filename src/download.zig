@@ -10,6 +10,8 @@ const storage_path = @import("storage_path.zig");
 
 pub const Found = struct {
     upload_id: u64,
+    /// The uploader (a signed-in owner viewing their own file is not counted).
+    user_id: u64,
     /// Relative to STORAGE_PATH: uploads/<md5>/<md5>/<name>
     rel_path: []const u8,
     original_name: []const u8,
@@ -35,6 +37,7 @@ pub fn resolve(arena: std.mem.Allocator, io: Io, db: anytype, root: Io.Dir, name
     if (target.user_banned) return .not_found;
     return .{ .found = .{
         .upload_id = target.upload_id,
+        .user_id = target.user_id,
         .rel_path = try arena.dupe(u8, rel),
         .original_name = target.original_name,
         .name = target.name,
@@ -86,6 +89,15 @@ pub fn contentTypeFor(ext: []const u8) []const u8 {
     const texty = [_][]const u8{ "txt", "html", "htm", "svg", "js", "mjs", "css", "json", "xml", "md", "log", "sh", "py", "c", "h", "zig", "rs", "go", "php", "yml", "yaml", "toml", "ini", "conf", "csv", "diff", "patch", "shtml", "xhtml", "xht", "mml", "svgz", "atom", "rss", "kml", "xspf", "xsl", "xslt" };
     for (texty) |t| if (std.mem.eql(u8, lower, t)) return "text/plain; charset=utf-8";
     return "application/octet-stream";
+}
+
+/// Whether a served file gets `Content-Security-Policy: sandbox`: all of them but PDF, video and
+/// audio, which some browsers cannot show sandboxed (spec 2a, section 18). The web UI shares the
+/// origin of the files, so this does not depend on what stands in front of zup.
+pub fn sandboxed(name: []const u8) bool {
+    const ct = contentTypeFor(names.extensionOf(name));
+    if (std.mem.eql(u8, ct, "application/pdf")) return false;
+    return !std.mem.startsWith(u8, ct, "video/") and !std.mem.startsWith(u8, ct, "audio/");
 }
 
 pub const Range = struct { start: u64, end_inclusive: u64 };
@@ -166,6 +178,7 @@ test "resolve finds files, hides banned owners, missing files and bad names" {
 
     const ok = try resolve(arena, testing.io, &db, tmp.dir, "aB3.png");
     try testing.expectEqualStrings("cat.png", ok.found.original_name);
+    try testing.expectEqual(@as(u64, 7), ok.found.user_id);
     try testing.expect(std.mem.startsWith(u8, ok.found.rel_path, "uploads/"));
     try testing.expect((try resolve(arena, testing.io, &db, tmp.dir, "gone.png")) == .not_found);
     try testing.expect((try resolve(arena, testing.io, &db, tmp.dir, "bad.png")) == .not_found);
@@ -212,7 +225,7 @@ test "prepare builds the three sendfile variants" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const f: Found = .{ .upload_id = 1, .rel_path = "uploads/aa/bb/x.png", .original_name = "my \"cat\"\r\n.png", .name = "x.png" };
+    const f: Found = .{ .upload_id = 1, .user_id = 1, .rel_path = "uploads/aa/bb/x.png", .original_name = "my \"cat\"\r\n.png", .name = "x.png" };
 
     const accel = try prepare(arena, &cfgFor(.x_accel), f);
     try testing.expectEqualStrings("/uploads/aa/bb/x.png", accel.body.x_accel);
@@ -236,6 +249,15 @@ test "contentTypeFor never lets markup through" {
     }
     try testing.expectEqualStrings("application/octet-stream", contentTypeFor("exe"));
     try testing.expectEqualStrings("application/octet-stream", contentTypeFor(""));
+}
+
+test "sandboxed: everything but PDF, video and audio" {
+    for ([_][]const u8{ "a.txt", "a.html", "a.SVG", "a.png", "a.zip", "a.exe", "a", "a.pdf.html" }) |name| {
+        try testing.expect(sandboxed(name));
+    }
+    for ([_][]const u8{ "a.pdf", "a.PDF", "a.mp4", "a.webm", "a.mp3", "a.ogg", "a.wav", "a.flac", "a.b.Mp4" }) |name| {
+        try testing.expect(!sandboxed(name));
+    }
 }
 
 test "parseRange" {

@@ -26,8 +26,10 @@ mkdir -p "$ST"
 
 [ -z "${ZUP_IMAGE:-}" ] && docker build -q -t "$IMAGE" "$HERE/.." >/dev/null
 docker network create "$NET" >/dev/null && docker network connect "$NET" "$DB"
+# A hash as PHP writes it (`password_hash('correct horse', PASSWORD_BCRYPT, ['cost' => 4])`, PHP 8.5).
+PWHASH='$2y$04$t2ineQWtS3RL9.YJ9fJvmOkL3GTuc8zsTNqKjttx9pHTaQzvJ4tt2'
 sql "DELETE FROM uploads; DELETE FROM users;
-INSERT INTO users (id,name,email,apikey,password,admin,enabled,banned,confirmed) VALUES (1,'me','me@example.com','DKEY','x',1,1,0,1);" >/dev/null
+INSERT INTO users (id,name,email,apikey,password,admin,enabled,banned,confirmed) VALUES (1,'me','me@example.com','DKEY','$PWHASH',1,1,0,1);" >/dev/null
 
 # run_app [extra docker run args...] [-- VAR=value ...]
 run_app() {
@@ -62,6 +64,18 @@ check "default TRUSTED_PROXIES: forged X-Forwarded-For from the gateway adds no 
 
 run_app -e TRUSTED_PROXIES=172.16.0.0/12,192.168.0.0/16,10.0.0.0/8 || exit 1
 check "gateway in TRUSTED_PROXIES: X-Forwarded-For is honoured" "3" "$(view_delta)"
+
+# Web UI inside the container (spec 2a): sign in, the account page, the owner's views are not counted.
+JAR="$WORK/jar"
+token_of() { sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -1; }
+TK=$(curl -s -m 5 -c "$JAR" -H "$H" "$U/login" | token_of)
+check "web UI: sign in with a PHP-made hash through the published port" "303 /" "$(curl -s -m 5 -b "$JAR" -c "$JAR" -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" --data-urlencode "csrf=$TK" --data-urlencode "email=me@example.com" --data-urlencode "password=correct horse" "$U/login" | sed 's|http://[^/]*||')"
+check_contains "web UI: the account page shows the API key" 'value="DKEY"' "$(curl -s -m 5 -b "$JAR" -H "$H" "$U/")"
+check "web UI: the hash was upgraded (the grant allows exactly that)" '$2y$10$' "$(sql "SELECT LEFT(password, 7) FROM users WHERE id = 1" | tail -1)"
+b=$(views)
+for ip in 9.9.5.1 9.9.5.2 9.9.5.3; do curl -s -m 5 -o /dev/null -b "$JAR" -H "$H" -H "X-Forwarded-For: $ip" "$U/$NAME"; done
+check "web UI: the signed-in owner's views are not counted" "0" "$(($(views) - b))"
+check_contains "web UI: Secure cookie behind a trusted proxy that says https" "; Secure" "$(curl -s -m 5 -D - -o /dev/null -H "$H" -H 'X-Forwarded-Proto: https' "$U/login" | tr -d '\r')"
 
 t0=$(date +%s)
 docker stop "$APP" >/dev/null

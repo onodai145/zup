@@ -7,6 +7,7 @@ const listen = @import("listen.zig");
 const mysql = @import("db/mysql.zig");
 const server = @import("server.zig");
 const storage = @import("storage.zig");
+const web = @import("web/ui.zig");
 
 const log = std.log.scoped(.zup);
 
@@ -64,9 +65,12 @@ pub fn main(init: std.process.Init) !void {
     var debounce = debounce_mod.ViewDebounce.init(init.gpa);
     defer debounce.deinit();
 
-    var app: server.App(mysql.Db) = .{ .gpa = init.gpa, .io = io, .cfg = &cfg, .db = &db, .root = root, .debounce = &debounce };
+    var ui_state = try web.State.init(init.gpa, io, &cfg);
+    defer ui_state.deinit();
+
+    var app: server.App(mysql.Db) = .{ .gpa = init.gpa, .io = io, .cfg = &cfg, .db = &db, .root = root, .debounce = &debounce, .ui = &ui_state };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
-    log.info("listening on {s}:{d}, uploads at {s}", .{ cfg.listen_host, cfg.listen_port, cfg.upload_url });
+    log.info("listening on {s}:{d}, uploads at {s}, web UI at {s}/", .{ cfg.listen_host, cfg.listen_port, cfg.upload_url, cfg.ui_base_path });
     app.serve(&listener);
 }

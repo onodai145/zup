@@ -58,25 +58,29 @@ compose の例は、この条件を zup のルーター(`priority=100`)に書い
 - 切り替え前に、既存の名前に拡張子のないものがないか確認する(`docs/cutover.md` の事前確認)。
 
 **Traefik の版は、手元では未確認。** `PathRegexp`、`priority`、ラベルの書式は、使っている版の公式ドキュメントで確認する。
-compose の例は `docker compose config` で構文だけを確認した。Traefik での振り分けは、実機で確認していない。
+compose の例は `docker compose config` で構文を確認した。Traefik で確認した範囲は、次の節の末尾に書く。
 
 ## Traefik 側で補うもの(nginx が担っていた守り)
 
-zup は、タイムアウト、同時接続数、レート制限を持たない(コア仕様 第10節)。nginx がなくなるので、Traefik 側で補う。
+zup は、タイムアウトと同時接続数の上限を持たない(コア仕様 第10節)。nginx がなくなるので、Traefik 側で補う。
 
 - エントリポイントの読み取り・書き込みのタイムアウト(スロークライアント対策)。
 - リクエスト本文のバッファリング(`buffering` ミドルウェア)と、本文の上限(`PER_UPLOAD_LIMIT` に合わせる)。
-- 同時接続数の制限(`inFlightReq`)とレート制限(`rateLimit`)。
-- 配信レスポンスの `Content-Security-Policy: sandbox`(nginx の例では PDF・動画・音声を除いて付けていた)。
-  zup は、HTML、SVG、JS などを `text/plain` に固定し、`X-Content-Type-Options: nosniff` を付ける。CSP はその上の多層防御。
-  Traefik の `headers` ミドルウェアは、Content-Type で出し分けられないので、PDF・動画・音声の拡張子を別のルーターに分けて、CSP なしにする。
+- 同時接続数の制限(`inFlightReq`)。
+- `/api/upload` のレート制限(`rateLimit`)。
 
-**ミドルウェアの名前、オプション、既定値は、Traefik の版で異なる。未検証。** 版を確認して、公式ドキュメントから設定する。
+次の2つは **zup が行うので、Traefik の設定は要らない**。
+
+- 配信レスポンスの `Content-Security-Policy: sandbox`(PDF・動画・音声を除く)。zup は、あわせて HTML、SVG、JS などを `text/plain` に固定し、`X-Content-Type-Options: nosniff` を付ける。
+- ログインのレート制限(接続元ごと。`docs/ops.md` の「Web UI」)。**`TRUSTED_PROXIES` に Traefik のネットワークを正しく指定する**こと。漏れると全員が同じ接続元になる。
+
+**ミドルウェアの名前、オプション、既定値は、Traefik の版で異なる。** 版を確認して、公式ドキュメントから設定する。
+確認済みなのは、`compose.example.yml` のルーターだけ(Traefik v3.7。ラベルと同じ内容をファイルプロバイダで読ませ、振り分けと、zup が付けるヘッダ、`__Host-` の Cookie を確認した。Docker プロバイダでのラベルの読み込み、他の版、上のミドルウェアは未検証)。
 
 ## Cloudflare とクライアント IP
 
-クライアント IP は、ビューカウンタの重複排除(同じ IP から同じファイルを60分に1回だけ数える)とログにだけ使う。
-偽装されても、影響は閲覧数の増減にとどまる。
+クライアント IP は、ビューカウンタの重複排除(同じ IP から同じファイルを60分に1回だけ数える)、Web UI のログインの制限(接続元ごとと、メールと接続元の組ごと)、ログに使う。
+偽装されると、閲覧数が増減するだけでなく、**ログイン試行の制限を回避して、パスワードを何度も試せる**。Web UI を出すときは、下の条件を守る。
 
 Cloudflare のドキュメント(https://developers.cloudflare.com/fundamentals/reference/http-headers/ )で確認した点:
 
@@ -92,6 +96,7 @@ Cloudflare のドキュメント(https://developers.cloudflare.com/fundamentals/
 - **Authenticated Origin Pulls か Tunnel を導入していないあいだ**は、`CLIENT_IP_HEADER` を既定(`X-Forwarded-For`)のままにする。
   `TRUSTED_PROXIES` には Traefik のネットワークだけを入れる。クライアント IP は Cloudflare のエッジのアドレスになり、
   閲覧数は、エッジごとに60分に1回しか増えない(不正確になるだけで、安全側)。
+  ログイン試行の制限もエッジの単位になるので、同じエッジを通る第三者が失敗を重ねると、そのメールのログインが60秒の間止まることがある。
 - 導入したあとは、`CLIENT_IP_HEADER=CF-Connecting-IP` にできる。Traefik が `CF-Connecting-IP` を書き換えないこと(通過させること)を、
   実機で確認する。
 
@@ -105,9 +110,25 @@ Cloudflare のドキュメント(https://developers.cloudflare.com/fundamentals/
 CREATE USER 'zup'@'<Docker ホストのアドレス>' IDENTIFIED BY '<password>';
 GRANT SELECT ON upste.users TO 'zup'@'<Docker ホストのアドレス>';
 GRANT SELECT, INSERT, UPDATE, DELETE ON upste.uploads TO 'zup'@'<Docker ホストのアドレス>';
+-- Web UI(2a): ログイン時のパスワードの再ハッシュだけ。users の他の列は書けない。
+GRANT UPDATE (password, updated_at) ON upste.users TO 'zup'@'<Docker ホストのアドレス>';
 ```
 
 - 既存の `upste` ユーザー(旧 PHP 用)を流用してもつながるが、権限が広いので、専用ユーザーを勧める。
+
+## Web UI の振り分け(2a。Traefik の書式は版に依存し、未検証)
+
+共存の間は `UI_BASE_PATH=/z`(`docs/ops.md` の「Web UI」)。zup のルーターとは別に、画面用のルーターを足す(`deploy/docker/compose.example.yml` に例):
+
+```
+traefik.http.routers.zup-ui.rule=Host(`files.example.com`) && (PathPrefix(`/z/`) || Path(`/z`))
+traefik.http.routers.zup-ui.priority=100
+```
+
+- 画面の `/z/...` は、2階層以上のパス(と、拡張子を持たない `/z`)なので、ファイルの URL(拡張子を含む1階層)とは衝突しない。
+- セッションの Cookie は `Path=/` で、ファイルの URL にも付く(所有者の閲覧を数えないため)。
+- 画面は、ファイルと同じホストにある。配信ファイルを画面と同じオリジンで実行されないように、`docs/ops.md` の「Web UI」の守りを必ず入れる。
+- ログインの制限は、zup が持つ(接続元ごとと、メールと接続元の組ごと。`docs/ops.md`)。Cloudflare の背後では、`CLIENT_IP_HEADER` の設定がないと接続元がエッジの IP になる(下の「Cloudflare とクライアント IP」)。Cloudflare のレート制限(ルール)の併用は任意(**未検証**)。
 
 ## Redis(旧 PHP のキャッシュ)
 

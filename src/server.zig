@@ -8,10 +8,12 @@ const clock = @import("clock.zig");
 const Config = @import("config.zig").Config;
 const debounce_mod = @import("debounce.zig");
 const download = @import("download.zig");
+const forms = @import("web/forms.zig");
 const json = @import("json.zig");
 const multipart = @import("multipart.zig");
 const names = @import("names.zig");
 const proxy = @import("proxy.zig");
+const ui = @import("web/ui.zig");
 const upload = @import("upload.zig");
 
 const log = std.log.scoped(.zup);
@@ -33,6 +35,10 @@ pub fn App(comptime Db: type) type {
         db: *Db,
         root: Io.Dir,
         debounce: *debounce_mod.ViewDebounce,
+        /// Sessions and login limits of the web UI.
+        ui: *ui.State,
+        /// Set once the warning about ignored forwarding headers is out.
+        warned_untrusted_forwarding: std.atomic.Value(bool) = .init(false),
 
         /// Accepts connections until cancelled. Each connection runs in its
         /// own `Io.Group` task (a thread under the default Threaded backend).
@@ -83,6 +89,9 @@ pub fn App(comptime Db: type) type {
             /// The client address (view counter, logs), see proxy.clientAddress.
             client_ip: []const u8 = proxy.unknown,
             range: ?[]const u8 = null,
+            cookie: ?[]const u8 = null,
+            origin: ?[]const u8 = null,
+            if_none_match: ?[]const u8 = null,
         };
 
         fn copyHeaders(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, peer: ?Io.net.IpAddress) !Headers {
@@ -92,9 +101,18 @@ pub fn App(comptime Db: type) type {
             // buffer keeps the memory linear in the header size, however many lines the peer sends.
             var ip_lines: std.ArrayList(u8) = .empty;
             var ip_seen = false;
+            // Cookie lines are one list too: the UI must see them all, or a second line could hide
+            // a duplicate of the session cookie.
+            var cookie_lines: std.ArrayList(u8) = .empty;
+            var cookie_seen = false;
+            // A forwarding header from a peer that is not trusted: often a proxy TRUSTED_PROXIES misses.
+            var forwarding_ignored = false;
             var it = req.iterateHeaders();
             while (it.next()) |hd| {
                 if (std.ascii.eqlIgnoreCase(hd.name, "host")) h.host = try arena.dupe(u8, hd.value);
+                if (!trusted and (std.ascii.eqlIgnoreCase(hd.name, "x-forwarded-proto") or
+                    std.ascii.eqlIgnoreCase(hd.name, "x-forwarded-for") or
+                    std.ascii.eqlIgnoreCase(hd.name, self.cfg.client_ip_header))) forwarding_ignored = true;
                 if (trusted and std.ascii.eqlIgnoreCase(hd.name, "x-forwarded-proto")) h.forwarded_proto = try arena.dupe(u8, hd.value);
                 if (trusted and std.ascii.eqlIgnoreCase(hd.name, self.cfg.client_ip_header)) {
                     if (ip_seen) try ip_lines.appendSlice(arena, ", ");
@@ -102,13 +120,36 @@ pub fn App(comptime Db: type) type {
                     ip_seen = true;
                 }
                 if (std.ascii.eqlIgnoreCase(hd.name, "range")) h.range = try arena.dupe(u8, hd.value);
+                if (std.ascii.eqlIgnoreCase(hd.name, "cookie")) {
+                    if (cookie_seen) try cookie_lines.appendSlice(arena, "; ");
+                    try cookie_lines.appendSlice(arena, hd.value);
+                    cookie_seen = true;
+                }
+                if (std.ascii.eqlIgnoreCase(hd.name, "origin")) h.origin = try arena.dupe(u8, hd.value);
+                if (std.ascii.eqlIgnoreCase(hd.name, "if-none-match")) h.if_none_match = try arena.dupe(u8, hd.value);
             }
+            if (cookie_seen) h.cookie = cookie_lines.items;
             h.client_ip = try proxy.clientAddress(arena, self.cfg.trusted_proxies, peer, self.cfg.client_ip_header, if (ip_seen) ip_lines.items else null);
+            // Nothing else shows the mistake: sign-in works, but everyone is one source to the login limit.
+            // Once, because anyone who reaches zup directly can send these headers.
+            if (forwarding_ignored and !self.warned_untrusted_forwarding.swap(true, .monotonic)) {
+                log.warn("ignoring forwarding headers from {s}, which is not in TRUSTED_PROXIES: if that is your reverse proxy, every visitor counts as this one address (logged once)", .{h.client_ip});
+            }
             return h;
         }
 
         /// Returns whether the connection may be reused.
         fn handle(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, peer: ?Io.net.IpAddress) !bool {
+            // std fails every response to a request with an Expect it does not know, which would
+            // drop the connection unanswered. Checked here, before any route responds.
+            if (req.head.expect) |expect| {
+                if (!std.ascii.eqlIgnoreCase(expect, "100-continue")) {
+                    req.head.expect = null;
+                    try req.respond("Expectation Failed\n", .{ .status = .expectation_failed, .keep_alive = false });
+                    return false;
+                }
+                req.head.expect = "100-continue"; // std compares it case-sensitively
+            }
             const headers = try self.copyHeaders(arena, req, peer);
             const target = try arena.dupe(u8, req.head.target);
             const q = std.mem.indexOfScalar(u8, target, '?');
@@ -119,6 +160,9 @@ pub fn App(comptime Db: type) type {
             if (req.head.method == .POST and std.mem.eql(u8, path, "/api/upload")) {
                 return self.handleUpload(arena, req, headers, query);
             }
+            if (ui.matches(self.cfg, path) and std.ascii.eqlIgnoreCase(host, self.cfg.upload_host)) {
+                return self.handleUi(arena, req, headers, path, query);
+            }
             if ((req.head.method == .GET or req.head.method == .HEAD) and
                 path.len > 1 and path[0] == '/' and std.ascii.eqlIgnoreCase(host, self.cfg.upload_host))
             {
@@ -126,6 +170,54 @@ pub fn App(comptime Db: type) type {
             }
             try req.respond("Not Found\n", .{ .status = .not_found });
             return true;
+        }
+
+        /// The web UI (spec 2a). The POST body is read here, bounded; the decisions are `ui.Ui.handle`'s.
+        fn handleUi(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, headers: Headers, path: []const u8, query: []const u8) !bool {
+            const method = req.head.method;
+            // Read what is needed from `head` first: creating the body reader invalidates its strings.
+            const content_length = req.head.content_length;
+            const has_body = (content_length orelse 0) > 0 or req.head.transfer_encoding != .none;
+            const expect_continue = req.head.expect != null;
+
+            var body: []const u8 = "";
+            if (method == .POST) {
+                if (content_length) |len| if (len > forms.max_body) return uiRefuse(req, .payload_too_large, "Payload Too Large\n");
+                var buf: [4096]u8 = undefined;
+                const reader = if (expect_continue) try req.readerExpectContinue(&buf) else req.readerExpectNone(&buf);
+                body = reader.allocRemaining(arena, .limited(forms.max_body)) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.StreamTooLong => return uiRefuse(req, .payload_too_large, "Payload Too Large\n"),
+                    error.ReadFailed => return uiRefuse(req, .bad_request, "Bad Request\n"),
+                };
+            }
+            // An unread body (a GET that carries one) must not be taken for the next request.
+            const body_consumed = method == .POST or !has_body;
+
+            const handler: ui.Ui(Db) = .{ .cfg = self.cfg, .db = self.db, .io = self.io, .state = self.ui };
+            const now_ms: i64 = Io.Timestamp.now(self.io, .real).toMilliseconds();
+            const resp = handler.handle(arena, .{
+                .method = method,
+                .path = path,
+                .query = query,
+                .host = headers.host,
+                .origin = headers.origin,
+                .cookie = headers.cookie,
+                .if_none_match = headers.if_none_match,
+                .body = body,
+                .client_ip = headers.client_ip,
+                .secure = if (headers.forwarded_proto) |p| std.ascii.eqlIgnoreCase(p, "https") else false,
+            }, now_ms) catch |err| {
+                if (isDbUnavailable(err)) {
+                    log.err("ui request failed, database unavailable: {s}", .{@errorName(err)});
+                    return uiRefuse(req, .service_unavailable, "Service Unavailable\n");
+                }
+                log.err("ui request failed: {s}", .{@errorName(err)});
+                return uiRefuse(req, .internal_server_error, "Internal Server Error\n");
+            };
+            var hbuf: [ui.Response.max_headers]http.Header = undefined;
+            try req.respond(resp.body, .{ .status = resp.status, .extra_headers = resp.headers(&hbuf), .keep_alive = body_consumed });
+            return body_consumed;
         }
 
         fn handleUpload(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, headers: Headers, query: []const u8) !bool {
@@ -205,32 +297,36 @@ pub fn App(comptime Db: type) type {
 
             const ip = headers.client_ip;
             const now_ms: i64 = Io.Timestamp.now(self.io, .real).toMilliseconds();
-            if (self.debounce.shouldCount(self.io, now_ms, ip, found.name)) {
+            // Not the owner looking at their own file (spec 2a, section 11).
+            const owner_viewing = self.ui.ownerIsViewing(self.io, now_ms, headers.cookie, found.user_id);
+            if (!owner_viewing and self.debounce.shouldCount(self.io, now_ms, ip, found.name)) {
                 self.db.incrementViews(found.upload_id) catch |err| log.warn("view counter failed: {s}", .{@errorName(err)});
             }
 
             const prepared = download.prepare(arena, self.cfg, found) catch |err| return respondServerError(req, err);
-            const common = [_]http.Header{
+            const all = [_]http.Header{
                 .{ .name = "content-disposition", .value = prepared.content_disposition },
                 .{ .name = "x-content-type-options", .value = "nosniff" },
+                .{ .name = "content-security-policy", .value = "sandbox" },
             };
+            const common: []const http.Header = all[0..if (download.sandboxed(found.name)) all.len else all.len - 1];
             switch (prepared.body) {
                 .x_accel => |p| {
-                    var buf: [4]http.Header = undefined;
-                    try req.respond("", .{ .extra_headers = proxyHeaders(&buf, &common, "x-accel-redirect", p, found.name) });
+                    var buf: [5]http.Header = undefined;
+                    try req.respond("", .{ .extra_headers = proxyHeaders(&buf, common, "x-accel-redirect", p, found.name) });
                 },
                 .x_sendfile => |p| {
-                    var buf: [4]http.Header = undefined;
-                    try req.respond("", .{ .extra_headers = proxyHeaders(&buf, &common, "x-sendfile", p, found.name) });
+                    var buf: [5]http.Header = undefined;
+                    try req.respond("", .{ .extra_headers = proxyHeaders(&buf, common, "x-sendfile", p, found.name) });
                 },
-                .direct => |content_type| return self.sendDirect(req, found.rel_path, content_type, &common, headers.range),
+                .direct => |content_type| return self.sendDirect(req, found.rel_path, content_type, common, headers.range),
             }
             return true;
         }
 
         /// Headers for the proxy-served modes. Content-Type is sent only when
         /// the file must be forced to text/plain; otherwise the proxy decides.
-        fn proxyHeaders(buf: *[4]http.Header, common: []const http.Header, accel_name: []const u8, accel_value: []const u8, name: []const u8) []const http.Header {
+        fn proxyHeaders(buf: *[5]http.Header, common: []const http.Header, accel_name: []const u8, accel_value: []const u8, name: []const u8) []const http.Header {
             var n: usize = 0;
             for (common) |h| {
                 buf[n] = h;
@@ -276,7 +372,7 @@ pub fn App(comptime Db: type) type {
                 fr.seekTo(start) catch |err| return respondServerError(req, err);
             }
 
-            var hs: [6]http.Header = undefined;
+            var hs: [7]http.Header = undefined;
             var n: usize = 0;
             for (common) |h| {
                 hs[n] = h;
@@ -318,6 +414,17 @@ pub fn App(comptime Db: type) type {
             return true;
         }
     };
+}
+
+/// A plain-text refusal of a UI request whose body may be unread: the connection is closed.
+fn uiRefuse(req: *http.Server.Request, status: http.Status, text: []const u8) !bool {
+    const hs = [_]http.Header{
+        .{ .name = "content-type", .value = "text/plain; charset=utf-8" },
+        .{ .name = "x-content-type-options", .value = "nosniff" },
+        .{ .name = "cache-control", .value = "no-store" },
+    };
+    try req.respond(text, .{ .status = status, .extra_headers = &hs, .keep_alive = false });
+    return false;
 }
 
 /// Generic 500 for faults hit before any response header was sent. Only the

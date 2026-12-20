@@ -1,0 +1,12 @@
+/* zup: small additions on top of Pico CSS. No inline styles are used anywhere (the CSP forbids them). */
+header.site { display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; }
+header.site form { margin: 0; }
+header.site button { margin: 0; width: auto; }
+.notice-error { border-left: 0.25rem solid var(--pico-del-color, #c62828); padding-left: 1rem; }
+.notice-info { border-left: 0.25rem solid var(--pico-ins-color, #2e7d32); padding-left: 1rem; }
+#drop { border: 2px dashed var(--pico-muted-border-color, #999); border-radius: var(--pico-border-radius, 0.25rem); padding: 2rem 1rem; text-align: center; cursor: pointer; }
+#drop.over { border-color: var(--pico-primary, #1976d2); }
+#results { list-style: none; padding: 0; }
+#results li { margin-bottom: 0.75rem; word-break: break-all; }
+#results progress { margin: 0.25rem 0 0; }
+.apikey { font-family: var(--pico-font-family-monospace, monospace); }

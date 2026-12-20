@@ -22,7 +22,7 @@
 | 段階 | 内容 |
 |---|---|
 | 1. コア(本書) | 設定、MySQL 層、HTTP の土台、`POST /api/upload`、`GET /{name}` の配信、保存レイアウト互換、ビューカウンタ |
-| 2. Web UI | 登録、ログイン、セッション、アカウント画面、管理画面、パスワードリセット、メール、所有者閲覧の除外 |
+| 2. Web UI | 登録、ログイン、セッション、アカウント画面、管理画面、パスワードリセット、メール、所有者閲覧の除外(2a〜2d に分ける。2a: `2026-12-18-zup-web-ui-2a-design.md`) |
 | 3. 付随機能 | サムネイル、EXIF 除去、reCAPTCHA、honeypot |
 
 ### 第1段階の非目標
@@ -238,7 +238,7 @@ multipart の補足(2026-12-18 追記):
 7. **配信ドメインの隔離**:
    - 配信ホストをアプリ本体と別にする2ドメイン構成を**推奨の既定**とし、`deploy/nginx.conf.example` もこの構成で書く。理由は、アップロードされたコンテンツがアプリ本体と同じオリジンで動くことを避けるため。
    - 単一ドメインも許可する(第7.1節)。そのため、**ドメイン構成に関係なく常に**、配信レスポンスに `X-Content-Type-Options: nosniff` を付け、セッション Cookie(第2段階)は `HttpOnly` と `SameSite` を付ける。
-   - 配信レスポンスには `Content-Security-Policy: sandbox` も付ける。ただし PDF・動画・音声は除く(Chrome 159 では、除外しなくても PDF と動画は表示・再生できた。Firefox、Safari、古い Chrome は未検証のため、除外は保険として残す)。除外は nginx の `map $sent_http_content_type` で行い、`X-Accel-Redirect` の後でも効くことを nginx 1.30.9 で確認した(`deploy/nginx.conf.example`)。
+   - 配信レスポンスには `Content-Security-Policy: sandbox` も付ける。zup 自身が付ける(2a 仕様 第18節。`X-Accel-Redirect` を使う構成では、nginx が応答を作るので nginx が付ける)。ただし PDF・動画・音声は除く(Chrome 159 では、除外しなくても PDF と動画は表示・再生できた。Firefox、Safari、古い Chrome は未検証のため、除外は保険として残す)。除外は nginx の `map $sent_http_content_type` で行い、`X-Accel-Redirect` の後でも効くことを nginx 1.30.9 で確認した(`deploy/nginx.conf.example`)。
 8. 成果物として、`deploy/nginx.conf.example`(`limit_req` による `/api` のブルートフォース対策、`client_max_body_size`、`internal` の `/uploads` を含む)と、`deploy/zup.service`(`NoNewPrivileges`、`ProtectSystem=strict`、`PrivateTmp`、書き込み許可は storage のみ、`Restart=always`)を用意する。
 9. 画像などの信頼できない入力をパースする C ライブラリは、第3段階で導入するときに、プロセス分離を含めて別途設計する。第1段階には含まれない。
 
@@ -272,4 +272,4 @@ multipart の補足(2026-12-18 追記):
 1. **稼働中の MySQL の版と認証方式**: **2026-12-18 検証済み**: libmariadb 3.4 系と `mysql:latest`(26.7.0)で、`caching_sha2_password` による接続と全クエリが動いた。実行環境に**クライアントプラグインのディレクトリが必要**(`docs/ops.md`)。稼働中の本番の版は未確認で、`docs/cutover.md` の手順で確認する。接続できない認証プラグインの場合は、DB ユーザーの認証方式を変えるか、接続ライブラリを変える。
 2. **`std.http.Server` の適合**: **2026-12-18 検証済み**(第4節)。アプリ側のタイムアウトがないことだけが残る制約で、nginx に任せる。
 3. **CSP `sandbox` の影響**: **2026-12-18 採用**(PDF・動画・音声を除く)。nginx で、`.xhtml` などは `sandbox`、PDF・動画・音声は付かないことを確認した。**ブラウザでの表示を Chrome 159 で確認した**(2026-12-18): `.html` `.xhtml` `.svg` はスクリプトが実行されずテキスト表示、`.png` は `sandbox` 付きで表示、`.pdf` `.mp4` `.mp3` は表示・再生できた(PDF と動画に `sandbox` を付けても同じ)。Firefox と Safari は未検証。
-4. **bcrypt の `$2y$`**(第2段階で必要。第1段階では使わない): Zig 0.17.1 の `std.crypto.pwhash.bcrypt` の `strVerify` が `$2y$` を受け付けるかを、標準ライブラリのソースで確認する。公式の一次情報はまだ見つかっていない。サードパーティの記事は、`$2y$` を受け付けない場合に接頭辞を `$2b$` へ読み替えれば同じハッシュが得られるとしている。受け付けない場合はこの読み替えを採用し、PHP が生成した実際のハッシュをテストベクタにする。
+4. **bcrypt の `$2y$`**(**解決済み**: 2a 仕様の第7節。`$2y$` は `$2b$` に読み替えて検証し、72 バイトで切り詰め、書き込みは `$2y$`。PHP 8.5.13 と双方向に確認した)。元の記述: Zig 0.17.1 の `std.crypto.pwhash.bcrypt` の `strVerify` が `$2y$` を受け付けるかを、標準ライブラリのソースで確認する。公式の一次情報はまだ見つかっていない。サードパーティの記事は、`$2y$` を受け付けない場合に接頭辞を `$2b$` へ読み替えれば同じハッシュが得られるとしている。受け付けない場合はこの読み替えを採用し、PHP が生成した実際のハッシュをテストベクタにする。

@@ -6,12 +6,13 @@
 
 ## 状況
 
-**第 1 段階(コア)だけが実装済みです。**
+**第 1 段階(コア)と、第 2 段階の 2a(ログイン、セッション、アカウントのトップ)が実装済みです。**
 
 | 段階 | 内容 | 状況 |
 |---|---|---|
 | 1 | `POST /api/upload` とファイル配信(Range、HEAD、閲覧数の加算) | 実装済み |
-| 2 | Web UI(ログイン、管理画面、メール、パスワードリセット) | 未実装。旧 PHP をそのまま使う |
+| 2a | Web UI: ログイン、ログアウト、アカウントのトップ(ブラウザからのアップロード) | 実装済み(`UI_BASE_PATH=/z` の下。旧 PHP と共存) |
+| 2b〜2d | アップロードの一覧と削除、管理画面、メール(登録、パスワードリセット) | 未実装。旧 PHP をそのまま使う |
 | 3 | サムネイル、EXIF の除去、reCAPTCHA、honeypot | 未実装 |
 
 第 1 段階では、nginx が `/api/upload` と配信だけを zup に振り分け、残りは旧 PHP に渡します(並行運用)。いつでも nginx の振り分けを戻せば、元の状態になります。
@@ -21,7 +22,8 @@
 - 単一のバイナリ。DB は MariaDB Connector/C(libmariadb)の prepared statement だけで触ります。
 - 旧 uPste と同名の環境変数(`DB_*`、`UPLOAD_URL`、`UPLOAD_SLUG_LENGTH` など)で設定します。
 - 配信は、`x-accel`、`x-sendfile`、または zup 自身のストリーム配信から選べます。マークアップ、SVG、JS などは `text/plain` に固定します。
-- 公開は nginx の背後に限る前提です。TLS、リクエストの大きさ、遅いクライアント対策は nginx が受け持ちます。zup は、ループバックでしか待ち受けません。
+- 公開は nginx の背後に限る前提です。TLS、リクエストの大きさ、遅いクライアント対策は nginx が受け持ちます。zup は、既定ではループバックでしか待ち受けません(`LISTEN`、`docs/docker.md`)。
+- Web UI は、外部のスクリプトや CDN を使いません(Pico CSS を埋め込んでいます)。セッションはメモリ上で、再起動すると全員がログインし直します(`docs/ops.md` の「Web UI」)。
 
 ## 必要なもの
 
@@ -50,7 +52,7 @@ DB 層、HTTP 層、本番バイナリの end-to-end のテストは、`docs/ops
 ## セキュリティ
 
 - **zup を、nginx なしで、インターネットに直接公開しないでください。** タイムアウトや接続数の上限は、nginx に任せています。
-- 配信ホストは、アプリ本体と別のドメインにすることを推奨します。配信レスポンスには、`X-Content-Type-Options: nosniff` を付けます。`deploy/nginx.conf.example` では、`Content-Security-Policy: sandbox` も付けます(PDF・動画・音声を除く)。
+- 配信ホストは、アプリ本体と別のドメインにすることを推奨します。配信レスポンスには、zup が `X-Content-Type-Options: nosniff` と `Content-Security-Policy: sandbox` を付けます(sandbox は PDF・動画・音声を除く)。
 
 ## 未検証の点
 
@@ -58,7 +60,8 @@ DB 層、HTTP 層、本番バイナリの end-to-end のテストは、`docs/ops
 
 - 稼働中の本番 MySQL の版、認証方式、文字セット(`docs/cutover.md` の手順で確認します)
 - systemd のサンドボックスを、`User=zup` と実パス(`/usr/local/bin`、`/srv/upste/...`)で動かした確認
-- Firefox と Safari での配信ファイルの表示(確認したのは Chrome 159 だけです)
+- Firefox と Safari での配信ファイルと画面の表示、画面の CSP(確認したのは Chrome 159 だけです)
+- Web UI の Traefik での振り分け(`PathPrefix(`/z/`)`)、本番の PHP の版での `password_verify` の確認(手元の PHP 8.5.13 では双方向に通っています)
 
 ## ライセンス
 

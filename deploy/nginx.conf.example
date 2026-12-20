@@ -9,6 +9,7 @@ limit_conn_zone $binary_remote_addr zone=zup_conn:10m;   # zup has no connection
 # PDFs, video and audio are left out (Chrome's PDF viewer does not work in a sandbox);
 # $sent_http_content_type is the type of the final response, also after X-Accel-Redirect.
 # An empty value makes add_header skip the header.
+# zup sends the same header itself, but nginx drops it after X-Accel-Redirect: keep this.
 map $sent_http_content_type $zup_csp {
     default                "sandbox";
     ~^application/pdf      "";

@@ -49,6 +49,58 @@ test "users: lookup by api key maps every flag" {
     try testing.expect((try db.findUserByApiKey(a, "KEY1' OR '1'='1")) == null);
 }
 
+test "users: lookup by email and id maps every field" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const by_email = (try db.findUserByEmail(a, "o@example.com")).?;
+    try testing.expectEqual(@as(u64, 1), by_email.id);
+    try testing.expectEqualStrings("owner", by_email.name);
+    try testing.expectEqualStrings("KEY1", by_email.apikey);
+    try testing.expectEqualStrings("x", by_email.password);
+    try testing.expect(by_email.admin and by_email.enabled and by_email.confirmed and !by_email.banned);
+
+    const by_id = (try db.findUserById(a, 2)).?;
+    try testing.expectEqualStrings("banned", by_id.name);
+    try testing.expect(by_id.banned and !by_id.admin);
+    const pending = (try db.findUserById(a, 3)).?;
+    try testing.expect(!pending.enabled and !pending.confirmed);
+
+    try testing.expect((try db.findUserByEmail(a, "nobody@example.com")) == null);
+    try testing.expect((try db.findUserById(a, 99)) == null);
+    // the email column is utf8mb3_bin: an exact match, case included, and quotes are data
+    try testing.expect((try db.findUserByEmail(a, "O@example.com")) == null);
+    try testing.expect((try db.findUserByEmail(a, "o@example.com' OR '1'='1")) == null);
+}
+
+test "users: updatePassword writes the hash and the time, and zup may change nothing else of users" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const hash = "$2y$10$.Os16OwYO6hly9lNKkns4.jrTGpjCc2LKjMezdvqxgUAMQpKXb1D6";
+    try db.updatePassword(1, hash, "2026-12-18 05:06:07");
+    try testing.expectEqualStrings(hash, (try db.findUserById(a, 1)).?.password);
+    try testing.expectEqualStrings("x", (try db.findUserById(a, 2)).?.password); // only that row
+
+    // least privilege (spec 2a, section 4): the grant is for two columns of users
+    try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET admin = 1 WHERE id = 3"));
+    try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET banned = 0 WHERE id = 2"));
+    try testing.expectError(error.QueryFailed, db.execRaw("DELETE FROM users WHERE id = 3"));
+    try testing.expectError(error.QueryFailed, db.execRaw("INSERT INTO users (name, email, apikey, password) VALUES ('n', 'n@example.com', 'KEYN', 'x')"));
+}
+
 test "uploads: full lifecycle and duplicate names" {
     var root = try connectAs("root", "zup-test-root");
     defer root.deinit();

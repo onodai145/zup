@@ -90,6 +90,94 @@ check "path traversal" "404" "$(curl -s -m 5 --path-as-is -o /dev/null -w '%{htt
 check "encoded slash" "404" "$(curl -s -m 5 --path-as-is -o /dev/null -w '%{http_code}' -H "$H" "$U/a%2f..%2fb.txt")"
 check "unknown name" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/nope.png")"
 
+# ---- web UI (spec 2a): sign in as dev@example.com / devpass ----------------------------------
+JAR="$WORK/jar"
+hdrs() { curl -s -m 5 -D - -o /dev/null -H "$H" "$@" | tr -d '\r'; }
+token_of() { sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -1; }
+LOGIN_PAGE=$(curl -s -m 5 -c "$JAR" -H "$H" "$U/login")
+check_contains "login page has a form" '<form method="post" action="/login">' "$LOGIN_PAGE"
+TOKEN=$(printf '%s' "$LOGIN_PAGE" | token_of)
+check "the csrf token is 43 characters" "43" "${#TOKEN}"
+LH=$(hdrs "$U/login")
+check_contains "login page: CSP" "content-security-policy: default-src 'none'" "$LH"
+check_contains "login page: nosniff" "x-content-type-options: nosniff" "$LH"
+check_contains "login page: not cached" "cache-control: no-store" "$LH"
+# "no-referrer" would make browsers send "Origin: null" with the form, which is refused.
+check_contains "login page: the form may send its Origin" "referrer-policy: same-origin" "$LH"
+check_contains "the login page sets a cookie for its form" "set-cookie: zup_login=" "$LH"
+check_contains "the form cookie is HttpOnly and SameSite" "; HttpOnly; SameSite=Lax" "$LH"
+check "no cookie, no account page" "303 /login" "$(curl -s -m 5 -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" "$U/" | sed 's|http://[^/]*||')"
+
+WRONG=$(curl -s -m 5 -b "$JAR" -c "$JAR" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "csrf=$TOKEN" --data-urlencode "email=dev@example.com" --data-urlencode "password=nope" "$U/login")
+check "wrong password" "401" "$WRONG"
+check "no token" "403" "$(curl -s -m 5 -b "$JAR" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "email=dev@example.com" --data-urlencode "password=devpass" "$U/login")"
+check "foreign origin" "403" "$(curl -s -m 5 -b "$JAR" -o /dev/null -w '%{http_code}' -H "$H" -H 'Origin: https://evil.example' --data-urlencode "csrf=$TOKEN" --data-urlencode "email=dev@example.com" --data-urlencode "password=devpass" "$U/login")"
+check "body over 8 KiB" "413" "$(head -c 9000 /dev/zero | tr '\0' 'a' | curl -s -m 5 -b "$JAR" -o /dev/null -w '%{http_code}' -H "$H" --data-binary @- "$U/login")"
+check "GET /logout" "405" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/logout")"
+
+SIGNIN=$(curl -s -m 5 -b "$JAR" -c "$JAR" -D - -o /dev/null -H "$H" --data-urlencode "csrf=$TOKEN" --data-urlencode "email=dev@example.com" --data-urlencode "password=devpass" "$U/login" | tr -d '\r')
+check_contains "sign in redirects to the account page" "location: /" "$SIGNIN"
+check_contains "sign in sets a new session cookie" "set-cookie: zup_session=" "$SIGNIN"
+ACCOUNT=$(curl -s -m 5 -b "$JAR" -H "$H" "$U/")
+check_contains "account page greets the user" "Welcome to uPste, dev." "$ACCOUNT"
+check_contains "account page shows the API key" 'id="apikey" class="apikey" type="text" readonly value="devkey"' "$ACCOUNT"
+check "no inline script in the account page" "0" "$(printf '%s' "$ACCOUNT" | grep -c -E '<script[^>]*>[^<]' )"
+SESSION=$(sed -n 's/.*zup_session\t//p' "$JAR" | head -1)
+check "the session id was taken from the cookie jar" "43" "${#SESSION}"
+check "the cookie alone is a session" "200" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: zup_session=$SESSION" "$U/")"
+check "the same cookie twice is no session" "303" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: zup_session=$SESSION; zup_session=$SESSION" "$U/")"
+check "HEAD works" "200" "$(curl -s -m 5 -I -o /dev/null -w '%{http_code}' -H "$H" -b "$JAR" "$U/")"
+
+A1=$(hdrs "$U/assets/app.css")
+check_contains "asset is served" "HTTP/1.1 200" "$A1"
+check_contains "asset type" "content-type: text/css" "$A1"
+ETAG=$(printf '%s' "$A1" | sed -n 's/^etag: //Ip')
+check "asset revalidation" "304" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" -H "If-None-Match: $ETAG" "$U/assets/app.css")"
+check "unknown asset" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/assets/nope.css")"
+check "upload.js is there" "200" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/assets/upload.js")"
+
+ACCOUNT_TOKEN=$(printf '%s' "$ACCOUNT" | token_of)
+check "logout without the token is refused" "403" "$(curl -s -m 5 -b "$JAR" -o /dev/null -w '%{http_code}' -H "$H" -X POST "$U/logout")"
+check "still signed in" "200" "$(curl -s -m 5 -b "$JAR" -o /dev/null -w '%{http_code}' -H "$H" "$U/")"
+OUT=$(curl -s -m 5 -b "$JAR" -c "$JAR" -D - -o /dev/null -H "$H" --data-urlencode "csrf=$ACCOUNT_TOKEN" "$U/logout" | tr -d '\r')
+check_contains "logout redirects to the login page" "location: /login?msg=loggedout" "$OUT"
+check "the session is gone" "303" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: zup_session=$SESSION" "$U/")"
+check_contains "logged-out notice" "You have been logged out." "$(curl -s -m 5 -H "$H" "$U/login?msg=loggedout")"
+check "the upload API still answers next to the UI" "201" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -F key=devkey -F "file=@$WORK/hello.txt;filename=after-ui.txt" "$U/api/upload")"
+
+# An Expect value other than 100-continue gets an answer (417), on every route.
+expect_code() { curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$@"; }
+check "unknown Expect: a UI page" "417" "$(expect_code -H 'Expect: foo' "$U/login")"
+check "unknown Expect: a served file" "417" "$(expect_code -H 'Expect: foo' "$U/$NAME")"
+check "unknown Expect: no such route" "417" "$(expect_code -H 'Expect: foo' "$U/")"
+check "unknown Expect: the upload API" "417" "$(expect_code -H 'Expect: foo' -F key=devkey -F "file=@$WORK/hello.txt" "$U/api/upload")"
+check "100-continue is matched without regard to case" "201" "$(expect_code -H 'Expect: 100-Continue' -F key=devkey -F "file=@$WORK/hello.txt;filename=case.txt" "$U/api/upload")"
+
+# A client may split its cookies over several Cookie lines: they are one list.
+curl -s -m 5 -c "$WORK/jar2" -o "$WORK/login2.html" -H "$H" "$U/login"
+curl -s -m 5 -b "$WORK/jar2" -c "$WORK/jar2" -o /dev/null -H "$H" --data-urlencode "csrf=$(token_of < "$WORK/login2.html")" --data-urlencode "email=dev@example.com" --data-urlencode "password=devpass" "$U/login"
+SESSION2=$(sed -n 's/.*zup_session\t//p' "$WORK/jar2" | head -1)
+check "a session on the second Cookie line is seen" "200" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" -H 'Cookie: a=1' -H "Cookie: zup_session=$SESSION2" "$U/")"
+check "the same cookie on two lines is no session" "303" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" -H "Cookie: zup_session=$SESSION2" -H "Cookie: zup_session=$SESSION2" "$U/")"
+
+# A flood of login pages from elsewhere cancels nobody's open form (spec section 17).
+curl -s -m 5 -c "$WORK/jar3" -o "$WORK/login3.html" -H "$H" "$U/login"
+check "4200 more login pages are served" "4200" "$(curl -s -m 60 -o /dev/null -w '\n%{http_code}\n' -H "$H" "$U/login?n=[1-4200]" | grep -c '^200$')"
+check "the form opened before them still signs in" "303" "$(curl -s -m 5 -b "$WORK/jar3" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "csrf=$(token_of < "$WORK/login3.html")" --data-urlencode "email=dev@example.com" --data-urlencode "password=devpass" "$U/login")"
+STALE=$(printf 'A%.0s' $(seq 43))
+check "a stale session cookie is dropped and the form cookie set, in one answer" "2" "$(hdrs -H "Cookie: zup_session=$STALE" "$U/login" | grep -c '^set-cookie: ')"
+
+# Served files are sandboxed by zup itself (spec 2a, section 18), except PDF, video and audio.
+up() { printf '%s\n' "$1" > "$WORK/up"; curl -s -m 5 -F key=devkey -F "file=@$WORK/up;filename=$1" "$U/api/upload" | sed 's/.*"url":"[^"]*\/\([^"\/]*\)".*/\1/'; }
+sandboxed() { hdrs "$@" | grep -c -x 'content-security-policy: sandbox'; }
+PAGE=$(up page.html)
+check "an uploaded page is sandboxed" "1" "$(sandboxed "$U/$PAGE")"
+check "on a range request too" "1" "$(sandboxed -H 'Range: bytes=0-1' "$U/$PAGE")"
+check "and on HEAD" "1" "$(sandboxed -I "$U/$PAGE")"
+check "so is an image" "1" "$(sandboxed "$U/$(up pic.png)")"
+check "a PDF is not sandboxed" "0" "$(sandboxed "$U/$(up doc.pdf)")"
+check "nor is a video, whatever the case of its extension" "0" "$(sandboxed "$U/$(up clip.MP4)")"
+
 check "server survived everything" "alive" "$(kill -0 "$PID" 2>/dev/null && echo alive || echo dead)"
 check "no error lines in the server log" "0" "$(grep -c -E '\(err\)|panic' "$WORK/server.log")"
 summary

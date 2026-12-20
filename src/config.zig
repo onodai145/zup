@@ -30,6 +30,17 @@ pub const Config = struct {
     trusted_proxies: []const proxy.Cidr = &proxy.loopback_default,
     /// Header that carries the client address when the peer is trusted.
     client_ip_header: []const u8 = "X-Forwarded-For",
+    /// Prefix of the web UI paths: empty, or one segment such as `/z` (spec 2a, section 3).
+    ui_base_path: []const u8 = "",
+    /// bcrypt cost for new hashes (`PASSWORD_HASH_ROUNDS`, uPste's name).
+    password_hash_rounds: u6 = 10,
+    /// Idle lifetime of a UI session in minutes (`SESSION_LIFETIME`).
+    session_lifetime_min: u32 = 120,
+    /// Sign-in posts one source may send in a minute (`LOGIN_RATE_LIMIT`, spec 2a, section 6).
+    login_rate_limit: u32 = 20,
+    site_name: []const u8 = "uPste",
+    owner_name: []const u8 = "Me",
+    owner_email: []const u8 = "me@example.com",
 };
 
 pub const Error = error{ MissingSetting, InvalidSetting, UnsupportedDb, OutOfMemory };
@@ -84,6 +95,14 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
     const client_ip_header = lookup.get("CLIENT_IP_HEADER") orelse "X-Forwarded-For";
     if (!proxy.isHeaderName(client_ip_header)) return error.InvalidSetting;
 
+    const ui_base_path = try parseUiBasePath(arena, lookup.get("UI_BASE_PATH"));
+    const password_hash_rounds = try parseBounded(u6, lookup.get("PASSWORD_HASH_ROUNDS"), 10, 4, 31);
+    const session_lifetime_min = try parseBounded(u32, lookup.get("SESSION_LIFETIME"), 120, 1, 1440);
+    const login_rate_limit = try parseBounded(u32, lookup.get("LOGIN_RATE_LIMIT"), 20, 1, 10000);
+    const site_name = try parseText(arena, lookup.get("SITE_NAME"), "uPste", 1, 100);
+    const owner_name = try parseText(arena, lookup.get("OWNER_NAME"), "Me", 1, 255);
+    const owner_email = try parseText(arena, lookup.get("OWNER_EMAIL"), "me@example.com", 1, 255);
+
     return .{
         .db_host = try arena.dupe(u8, lookup.get("DB_HOST") orelse "localhost"),
         .db_port = try parseInt(u16, lookup.get("DB_PORT"), 3306),
@@ -103,7 +122,41 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
         .listen_port = listen_port,
         .trusted_proxies = trusted_proxies,
         .client_ip_header = try arena.dupe(u8, client_ip_header),
+        .ui_base_path = ui_base_path,
+        .password_hash_rounds = password_hash_rounds,
+        .session_lifetime_min = session_lifetime_min,
+        .login_rate_limit = login_rate_limit,
+        .site_name = site_name,
+        .owner_name = owner_name,
+        .owner_email = owner_email,
     };
+}
+
+/// An integer setting that must lie in `min..max` (inclusive).
+fn parseBounded(comptime T: type, v: ?[]const u8, default: T, min: T, max: T) Error!T {
+    const n = try parseInt(T, v, default);
+    if (n < min or n > max) return error.InvalidSetting;
+    return n;
+}
+
+/// Free text shown on the pages (escaped there); only its length is checked.
+fn parseText(arena: std.mem.Allocator, v: ?[]const u8, default: []const u8, min: usize, max: usize) Error![]const u8 {
+    const s = v orelse default;
+    if (s.len < min or s.len > max) return error.InvalidSetting;
+    return arena.dupe(u8, s);
+}
+
+/// `UI_BASE_PATH`: empty, or `/` plus one segment of `[A-Za-z0-9_-]` (1..32 bytes).
+/// `/api` is refused: it would shadow `POST /api/upload`.
+fn parseUiBasePath(arena: std.mem.Allocator, v: ?[]const u8) Error![]const u8 {
+    const s = v orelse return "";
+    if (s.len == 0) return "";
+    if (s.len < 2 or s.len > 33 or s[0] != '/') return error.InvalidSetting;
+    for (s[1..]) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '-') return error.InvalidSetting;
+    }
+    if (std.ascii.eqlIgnoreCase(s, "/api")) return error.InvalidSetting;
+    return arena.dupe(u8, s);
 }
 
 fn parseInt(comptime T: type, v: ?[]const u8, default: T) Error!T {
@@ -207,6 +260,47 @@ test "TRUSTED_PROXIES and CLIENT_IP_HEADER" {
     try std.testing.expectError(error.InvalidSetting, loadWith(arena, "TRUSTED_PROXIES=10.0.0.0/8,nope\n"));
     try std.testing.expectError(error.InvalidSetting, loadWith(arena, "CLIENT_IP_HEADER=\n"));
     try std.testing.expectError(error.InvalidSetting, loadWith(arena, "CLIENT_IP_HEADER=X Bad\n"));
+}
+
+test "UI settings: defaults, and bounds" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const d = try loadWith(arena, "");
+    try std.testing.expectEqualStrings("", d.ui_base_path);
+    try std.testing.expectEqual(@as(u6, 10), d.password_hash_rounds);
+    try std.testing.expectEqual(@as(u32, 120), d.session_lifetime_min);
+    try std.testing.expectEqual(@as(u32, 20), d.login_rate_limit);
+    try std.testing.expectEqual(@as(u32, 5), (try loadWith(arena, "LOGIN_RATE_LIMIT=5\n")).login_rate_limit);
+    try std.testing.expectEqual(@as(u32, 10000), (try loadWith(arena, "LOGIN_RATE_LIMIT=10000\n")).login_rate_limit);
+    for ([_][]const u8{ "LOGIN_RATE_LIMIT=0\n", "LOGIN_RATE_LIMIT=10001\n", "LOGIN_RATE_LIMIT=many\n" }) |bad| {
+        try std.testing.expectError(error.InvalidSetting, loadWith(arena, bad));
+    }
+    try std.testing.expectEqualStrings("uPste", d.site_name);
+    try std.testing.expectEqualStrings("Me", d.owner_name);
+    try std.testing.expectEqualStrings("me@example.com", d.owner_email);
+
+    const c = try loadWith(arena, "UI_BASE_PATH=/z\nPASSWORD_HASH_ROUNDS=12\nSESSION_LIFETIME=30\nSITE_NAME=My Host\nOWNER_NAME=Taro\nOWNER_EMAIL=taro@example.com\n");
+    try std.testing.expectEqualStrings("/z", c.ui_base_path);
+    try std.testing.expectEqual(@as(u6, 12), c.password_hash_rounds);
+    try std.testing.expectEqual(@as(u32, 30), c.session_lifetime_min);
+    try std.testing.expectEqualStrings("My Host", c.site_name);
+    try std.testing.expectEqualStrings("Taro", c.owner_name);
+    try std.testing.expectEqualStrings("taro@example.com", c.owner_email);
+
+    try std.testing.expectEqualStrings("", (try loadWith(arena, "UI_BASE_PATH=\n")).ui_base_path);
+    for ([_][]const u8{ "UI_BASE_PATH=z", "UI_BASE_PATH=/", "UI_BASE_PATH=/z/", "UI_BASE_PATH=/a/b", "UI_BASE_PATH=/a b", "UI_BASE_PATH=/api", "UI_BASE_PATH=/API", "UI_BASE_PATH=/ü" }) |bad| {
+        try std.testing.expectError(error.InvalidSetting, loadWith(arena, bad));
+    }
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "PASSWORD_HASH_ROUNDS=3\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "PASSWORD_HASH_ROUNDS=32\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "PASSWORD_HASH_ROUNDS=abc\n"));
+    try std.testing.expectEqual(@as(u6, 4), (try loadWith(arena, "PASSWORD_HASH_ROUNDS=4\n")).password_hash_rounds);
+    try std.testing.expectEqual(@as(u6, 31), (try loadWith(arena, "PASSWORD_HASH_ROUNDS=31\n")).password_hash_rounds);
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "SESSION_LIFETIME=0\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "SESSION_LIFETIME=1441\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "SITE_NAME=\n"));
 }
 
 test "SENDFILE_METHOD=null means none; trailing slashes are normalised" {
