@@ -76,6 +76,9 @@ GRANT UPDATE (password, updated_at) ON upste.users TO 'zup'@'127.0.0.1';
 - ログインは、メールと接続元の組ごとに、60 秒に 5 回まで失敗できる(超えると 429 と `Retry-After`)。接続元は `TRUSTED_PROXIES` の規則で決まる(`docs/docker.md`)。
   これはプロセスのメモリ上の制限なので、前段のレート制限(Traefik、Cloudflare)も併用する。
 - パスワードは bcrypt。旧 PHP の `$2y$` をそのまま検証し、`PASSWORD_HASH_ROUNDS` と違うコストのハッシュは、ログイン時に `$2y$` で書き直す(PHP に戻しても検証できる)。
+- **PHP と zup の `PASSWORD_HASH_ROUNDS` は、同じ値にする**(どちらも既定は 10)。違うと、片方でログインするたびに、もう片方がハッシュを書き直す。zup のセッションは保存されたハッシュに結び付くので、そのたびに、そのユーザーの zup の他のセッションが失効する。
+  両方の値を変えたときも、次のログインで1回失効する。コストが設定と違うアカウントは、応答時間の差で、存在を推測されうる(ログインすると解消する)。
+- パスワードの検証を同時に実行するのは、CPU の数(最低2)まで。超える分は順番を待つ。
 - 画面は、配信するファイルと**同じホスト**にある(`UPLOAD_URL` のホスト)。同じオリジンのため、配信するファイルが画面の Cookie を読めないことが前提になる:
   配信ファイルを `text/plain` に固定する、`nosniff`、プロキシで `Content-Security-Policy: sandbox` を付ける(`deploy/nginx.conf.example`、`docs/docker.md`)を、**画面を出す環境では必須**とする。
   セッション Cookie は `HttpOnly; SameSite=Lax`。信頼する接続元が `X-Forwarded-Proto: https` を付けるときは `Secure` も付く。
