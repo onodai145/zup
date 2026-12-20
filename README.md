@@ -22,14 +22,14 @@
 - 単一のバイナリ。DB は MariaDB Connector/C(libmariadb)の prepared statement だけで触ります。
 - 旧 uPste と同名の環境変数(`DB_*`、`UPLOAD_URL`、`UPLOAD_SLUG_LENGTH` など)で設定します。
 - 配信は、`x-accel`、`x-sendfile`、または zup 自身のストリーム配信から選べます。マークアップ、SVG、JS などは `text/plain` に固定します。
-- 公開は nginx の背後に限る前提です。TLS、リクエストの大きさ、遅いクライアント対策は nginx が受け持ちます。zup は、既定ではループバックでしか待ち受けません(`LISTEN`、`docs/docker.md`)。
+- 公開はリバースプロキシ(nginx、Docker では Traefik)の背後に限る前提です。TLS、リクエストの大きさ、遅いクライアント対策はプロキシが受け持ちます。zup は、既定ではループバックでしか待ち受けません(`LISTEN`、`docs/docker.md`)。
 - Web UI は、外部のスクリプトや CDN を使いません(Pico CSS を埋め込んでいます)。セッションはメモリ上で、再起動すると全員がログインし直します(`docs/ops.md` の「Web UI」)。
 
 ## 必要なもの
 
 - Zig **0.17.1**(`mise install` で、`mise.toml` の版が入ります)
 - MariaDB Connector/C(ヘッダ、`libmariadb.so`、認証プラグイン)。Debian / Ubuntu では `libmariadb-dev` と `libmariadb3`。
-- nginx(本番)、MySQL(`caching_sha2_password` に対応した認証プラグインが必要)
+- リバースプロキシ(本番。nginx か Traefik)、MariaDB か MySQL(MySQL 8 以降の既定の認証には、`caching_sha2_password` のプラグインが必要)
 
 ## ビルドとテスト
 
@@ -51,17 +51,18 @@ DB 層、HTTP 層、本番バイナリの end-to-end のテストは、`docs/ops
 
 ## セキュリティ
 
-- **zup を、nginx なしで、インターネットに直接公開しないでください。** タイムアウトや接続数の上限は、nginx に任せています。
+- **zup を、リバースプロキシなしで、インターネットに直接公開しないでください。** タイムアウトや接続数の上限は、プロキシに任せています。
 - 配信ホストは、アプリ本体と別のドメインにすることを推奨します。配信レスポンスには、zup が `X-Content-Type-Options: nosniff` と `Content-Security-Policy: sandbox` を付けます(sandbox は PDF・動画・音声を除く)。
 
 ## 未検証の点
 
-次は、まだ実機で確認していません。
+次は、まだ確認していません。
 
-- 稼働中の本番 MySQL の版、認証方式、文字セット(`docs/cutover.md` の手順で確認します)
+- 本番の DB サーバーへの zup の接続と、zup 用ユーザーの権限(版 10.8.3、認証方式、文字セットは本番で確認済み。zup と MariaDB 10.8.3 の接続は手元のサーバーで確認済み)
+- 本番の既存のファイル名が、許可する文字に収まること(`docs/cutover.md` の事前確認)
 - systemd のサンドボックスを、`User=zup` と実パス(`/usr/local/bin`、`/srv/upste/...`)で動かした確認
-- Firefox と Safari での配信ファイルと画面の表示、画面の CSP(確認したのは Chrome 159 だけです)
-- Web UI の Traefik での振り分け(`PathPrefix(`/z/`)`)、本番の PHP の版での `password_verify` の確認(手元の PHP 8.5.13 では双方向に通っています)
+- Safari での配信ファイルと画面の表示、画面の CSP(確認したのは Chrome 159 と Firefox 162 です)
+- 利用環境の Traefik(Traefik v3.7 の Docker プロバイダで、compose の例の振り分けは手元で確認済み)、Cloudflare の背後、NFS 上の動作(`docs/docker.md`)
 
 ## ライセンス
 
