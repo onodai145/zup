@@ -167,7 +167,7 @@ pub const State = struct {
         const id = forms.cookie(cookie_header, secure_cookie_name) orelse
             forms.cookie(cookie_header, cookie_name) orelse return false;
         const s = self.sessions.lookup(io, now_ms, id, false) orelse return false;
-        return s.isAuthenticated() and s.user_id == owner_id;
+        return s.user_id == owner_id;
     }
 };
 
