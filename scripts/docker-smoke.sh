@@ -79,6 +79,9 @@ check_contains "web UI: Secure cookie behind a trusted proxy that says https" ";
 # Stage 2b in the image: its tzdata, and deleting a file from the mounted storage.
 sql "DELETE FROM preferences; INSERT INTO preferences (user_id, timezone, pagination_items) VALUES (1, 'Asia/Tokyo', 6);" >/dev/null
 check_contains "web UI: dates are converted with the image's tzdata" " JST" "$(curl -s -m 5 -b "$JAR" -H "$H" "$U/u/uploads")"
+# A summer date where clocks change: a tzdata that does not list the changes to come would show UTC.
+sql "UPDATE preferences SET timezone = 'America/New_York' WHERE user_id = 1; UPDATE uploads SET created_at = '2026-07-01 12:00:00' WHERE name = '$NAME';" >/dev/null
+check_contains "web UI: the image's tzdata knows the summer time to come" "2026-07-01 08:00:00 EDT" "$(curl -s -m 5 -b "$JAR" -H "$H" "$U/u/uploads")"
 TK=$(curl -s -m 5 -b "$JAR" -H "$H" "$U/" | token_of)
 check "web UI: delete an upload" "303" "$(curl -s -m 5 -b "$JAR" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "csrf=$TK" "$U/u/uploads/$NAME/delete")"
 check "web UI: the file is gone from the mounted storage" "0" "$(find "$ST/uploads" -name "$NAME" | wc -l | tr -d ' ')"
