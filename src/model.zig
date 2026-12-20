@@ -14,6 +14,19 @@ pub const User = struct {
     }
 };
 
+/// What the web UI needs of a user: the login check and the account page.
+pub const LoginUser = struct {
+    id: u64,
+    name: []const u8,
+    apikey: []const u8,
+    /// The stored hash (`$2y$...`), never shown.
+    password: []const u8,
+    admin: bool,
+    enabled: bool,
+    banned: bool,
+    confirmed: bool,
+};
+
 pub const Upload = struct {
     id: u64,
     user_id: u64,

@@ -5,6 +5,7 @@ const model = @import("model.zig");
 pub const FakeDb = struct {
     gpa: std.mem.Allocator,
     users: std.ArrayList(Entry) = .empty,
+    logins: std.ArrayList(LoginRow) = .empty,
     uploads: std.ArrayList(Row) = .empty,
     next_id: u64 = 1,
     views: std.AutoHashMapUnmanaged(u64, u64) = .empty,
@@ -12,8 +13,26 @@ pub const FakeDb = struct {
     fail_insert_once: ?anyerror = null,
     /// Emulates a case-insensitive PAD SPACE collation for findDownloadTarget.
     loose_name_match: bool = false,
+    /// When set, the next findUserByEmail / findUserById fails with this error.
+    fail_find_login_once: ?anyerror = null,
+    /// When set, the next updatePassword fails with this error.
+    fail_update_password_once: ?anyerror = null,
 
     pub const Entry = struct { api_key: []const u8, user: model.User, banned_owner: bool = false };
+    /// A user as the web UI sees it (all slices are borrowed from the test).
+    pub const LoginRow = struct {
+        id: u64,
+        name: []const u8,
+        email: []const u8,
+        apikey: []const u8,
+        password: []const u8,
+        admin: bool = false,
+        enabled: bool = true,
+        banned: bool = false,
+        confirmed: bool = true,
+        /// `password` was allocated by updatePassword and is freed by deinit.
+        owns_password: bool = false,
+    };
     pub const Row = struct {
         id: u64,
         user_id: u64,
@@ -36,12 +55,24 @@ pub const FakeDb = struct {
             self.gpa.free(r.original_hash);
         }
         self.uploads.deinit(self.gpa);
+        for (self.logins.items) |r| if (r.owns_password) self.gpa.free(r.password);
+        self.logins.deinit(self.gpa);
         self.users.deinit(self.gpa);
         self.views.deinit(self.gpa);
     }
 
     pub fn addUser(self: *FakeDb, api_key: []const u8, user: model.User) !void {
         try self.users.append(self.gpa, .{ .api_key = api_key, .user = user });
+    }
+
+    pub fn addLogin(self: *FakeDb, row: LoginRow) !void {
+        try self.logins.append(self.gpa, row);
+    }
+
+    /// The stored hash of a login user (for tests that watch rehashing).
+    pub fn passwordOf(self: *const FakeDb, id: u64) ?[]const u8 {
+        for (self.logins.items) |r| if (r.id == id) return r.password;
+        return null;
     }
 
     /// Seeds an upload row directly (as if made by the PHP app).
@@ -63,6 +94,51 @@ pub const FakeDb = struct {
         _ = arena;
         for (self.users.items) |e| if (std.mem.eql(u8, e.api_key, key)) return e.user;
         return null;
+    }
+
+    pub fn findUserByEmail(self: *FakeDb, arena: std.mem.Allocator, email: []const u8) !?model.LoginUser {
+        if (self.fail_find_login_once) |e| {
+            self.fail_find_login_once = null;
+            return e;
+        }
+        for (self.logins.items) |r| if (std.mem.eql(u8, r.email, email)) return try loginUser(arena, r);
+        return null;
+    }
+
+    pub fn findUserById(self: *FakeDb, arena: std.mem.Allocator, id: u64) !?model.LoginUser {
+        if (self.fail_find_login_once) |e| {
+            self.fail_find_login_once = null;
+            return e;
+        }
+        for (self.logins.items) |r| if (r.id == id) return try loginUser(arena, r);
+        return null;
+    }
+
+    pub fn updatePassword(self: *FakeDb, id: u64, hash: []const u8, now: []const u8) !void {
+        _ = now;
+        if (self.fail_update_password_once) |e| {
+            self.fail_update_password_once = null;
+            return e;
+        }
+        for (self.logins.items) |*r| if (r.id == id) {
+            const copy = try self.gpa.dupe(u8, hash);
+            if (r.owns_password) self.gpa.free(r.password);
+            r.password = copy;
+            r.owns_password = true;
+        };
+    }
+
+    fn loginUser(arena: std.mem.Allocator, r: LoginRow) !model.LoginUser {
+        return .{
+            .id = r.id,
+            .name = try arena.dupe(u8, r.name),
+            .apikey = try arena.dupe(u8, r.apikey),
+            .password = try arena.dupe(u8, r.password),
+            .admin = r.admin,
+            .enabled = r.enabled,
+            .banned = r.banned,
+            .confirmed = r.confirmed,
+        };
     }
 
     pub fn sumUserUploadSize(self: *FakeDb, user_id: u64) !u64 {
@@ -157,3 +233,21 @@ pub const FakeDb = struct {
         g.value_ptr.* += 1;
     }
 };
+
+test "login lookups and password updates" {
+    var db = FakeDb.init(std.testing.allocator);
+    defer db.deinit();
+    try db.addLogin(.{ .id = 1, .name = "me", .email = "me@example.com", .apikey = "K", .password = "old" });
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expectEqualStrings("me", (try db.findUserByEmail(a, "me@example.com")).?.name);
+    try std.testing.expect((try db.findUserByEmail(a, "ME@example.com")) == null); // exact, like utf8mb3_bin
+    try std.testing.expectEqual(@as(u64, 1), (try db.findUserById(a, 1)).?.id);
+    try db.updatePassword(1, "new1", "now");
+    try db.updatePassword(1, "new2", "now"); // frees the first copy
+    try std.testing.expectEqualStrings("new2", db.passwordOf(1).?);
+    db.fail_find_login_once = error.ConnectionLost;
+    try std.testing.expectError(error.ConnectionLost, db.findUserById(a, 1));
+    try std.testing.expect((try db.findUserById(a, 1)) != null); // once
+}

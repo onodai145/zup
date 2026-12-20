@@ -44,4 +44,6 @@ CREATE TABLE uploads (
 -- Least-privilege account zup runs as (spec section 6).
 CREATE USER 'zup'@'%' IDENTIFIED BY 'zup-test-pw';
 GRANT SELECT ON upste.users TO 'zup'@'%';
+-- The web UI rehashes a password at login (spec 2a, section 4): these two columns, nothing else of users.
+GRANT UPDATE (password, updated_at) ON upste.users TO 'zup'@'%';
 GRANT SELECT, INSERT, UPDATE, DELETE ON upste.uploads TO 'zup'@'%';
