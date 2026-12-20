@@ -90,6 +90,61 @@ pub fn preferences(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewe
     return self.redirect(arena, .see_other, "/u/preferences?done=saved");
 }
 
+/// bash script of the original, with the two bugs fixed (2b spec, section 9).
+const script_template = @embedFile("pstepw.sh");
+
+/// One shell word, whatever is in it.
+pub fn shellQuote(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "'{s}'", .{try std.mem.replaceOwned(u8, arena, s, "'", "'\\''")});
+}
+
+pub fn renderScript(arena: Allocator, upload_url: []const u8) Allocator.Error![]const u8 {
+    const quoted = try shellQuote(arena, try apiUrl(arena, upload_url));
+    return std.mem.replaceOwned(u8, arena, script_template, "@@API_URL@@", quoted);
+}
+
+fn sampleConfig(arena: Allocator, api_key: []const u8) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena,
+        \\#!/bin/bash
+        \\
+        \\# DO NOT SHARE YOUR KEY
+        \\key={s}
+        \\# Log URLs
+        \\log=false
+        \\# Log file location (if relevant)
+        \\logfile="$HOME/.pstepw"
+        \\# Copy links to clipboard after upload (requires xclip)
+        \\clipboard=true
+        \\# Send a notification when done
+        \\notify=true
+        \\# Open URL in browser
+        \\browser=true
+        \\
+    , .{try shellQuote(arena, api_key)});
+}
+
+pub fn resources(self: anytype, arena: Allocator, v: ui.Viewer) !ui.Response {
+    return .{ .body = try view.resources(arena, self.ctx(), .{
+        .signed = try self.signed(v),
+        .config = try sampleConfig(arena, v.user.apikey),
+        .script = try renderScript(arena, self.cfg.upload_url),
+    }) };
+}
+
+pub fn script(self: anytype, arena: Allocator) !ui.Response {
+    return .{ .body = try renderScript(arena, self.cfg.upload_url), .content_type = "text/plain; charset=utf-8" };
+}
+
+pub fn faq(self: anytype, arena: Allocator, v: ui.Viewer) !ui.Response {
+    return .{ .body = try view.faq(arena, self.ctx(), .{
+        .signed = try self.signed(v),
+        .owner_name = self.cfg.owner_name,
+        .owner_email = self.cfg.owner_email,
+        .owner_gpg = self.cfg.owner_gpg,
+        .quota = self.cfg.user_storage_quota,
+    }) };
+}
+
 // ---- tests -----------------------------------------------------------------------------------
 
 const testing = std.testing;
@@ -184,4 +239,60 @@ test "preferences: what is not allowed is a 400 and changes nothing" {
     // The stored value may be kept, even though the list does not offer it.
     try testing.expectEqual(std.http.Status.see_other, (try fx.signedPost("/u/preferences", me, "timezone=Old%2FName&pagination-items=4", t0)).status);
     try testing.expectEqual(std.http.Status.forbidden, (try fx.post("/u/preferences", "timezone=UTC&pagination-items=9", me, t0)).status);
+}
+
+test "shellQuote keeps a quote inside the word" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try testing.expectEqualStrings("'abc'", try shellQuote(a, "abc"));
+    try testing.expectEqualStrings("'a'\\''; rm -rf ~; '\\'''", try shellQuote(a, "a'; rm -rf ~; '"));
+    try testing.expectEqualStrings("'$(x)`y`'", try shellQuote(a, "$(x)`y`"));
+}
+
+test "the script: the API URL once, quoted; the two bugs of the original are gone" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const s = try renderScript(arena_state.allocator(), "https://files.example.com/");
+    try testing.expect(std.mem.startsWith(u8, s, "#!/bin/bash\n"));
+    try testing.expect(has(s, "api_url='https://files.example.com/api/upload'\n"));
+    try testing.expect(!has(s, "@@"));
+    try testing.expect(has(s, "\"$api_url\""));
+    try testing.expect(has(s, "grep -o '\"url\":\"[^\"]*\"' | cut -d'\"' -f4"));
+    try testing.expect(!has(s, "if [[ \"$#\" -eq 0 ]]"));
+}
+
+test "resources, script and FAQ" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    const page = try fx.loginPage("/z/login", t0);
+    const signed_in = try fx.post("/z/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0);
+    const me = fixture.cookiePair(signed_in.set_cookie.?);
+
+    const res = try fx.get("/z/u/resources", me, t0);
+    try testing.expect(has(res.body, "key=&#39;APIKEY7&#39;"));
+    try testing.expect(has(res.body, "href=\"/z/u/resources/scripts/bash\""));
+    try testing.expect(has(res.body, "pstepw"));
+
+    const script_reply = try fx.get("/z/u/resources/scripts/bash", me, t0);
+    try testing.expectEqualStrings("text/plain; charset=utf-8", script_reply.content_type);
+    try testing.expect(std.mem.startsWith(u8, script_reply.body, "#!/bin/bash\n"));
+    try testing.expect(!has(script_reply.body, "APIKEY7")); // the key lives in the config file only
+
+    const unlimited = try fx.get("/z/u/faq", me, t0);
+    try testing.expect(has(unlimited.body, "No. Files are stored exactly as you upload them"));
+    try testing.expect(has(unlimited.body, "There is no per-user storage limit."));
+    try testing.expect(has(unlimited.body, "mailto:me@example.com"));
+    try testing.expect(has(unlimited.body, "https://github.com/onodai145/zup/issues"));
+    try testing.expect(!has(unlimited.body, "GPG"));
+    fx.cfg.user_storage_quota = 100_000_000;
+    fx.cfg.owner_gpg = "https://example.com/key.asc";
+    const limited = try fx.get("/z/u/faq", me, t0);
+    try testing.expect(has(limited.body, "Each user may store up to 100 MB."));
+    try testing.expect(has(limited.body, "href=\"https://example.com/key.asc\""));
+
+    for ([_][]const u8{ "/z/u/resources", "/z/u/resources/scripts/bash", "/z/u/faq", "/z/u/preferences" }) |path| {
+        try testing.expectEqualStrings("/z/login", (try fx.get(path, null, t0)).location.?);
+    }
 }

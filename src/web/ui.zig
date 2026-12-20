@@ -137,6 +137,9 @@ pub const Viewer = struct { user: model.LoginUser, csrf: []const u8 };
 /// The pages under `/u` (2b spec, section 3).
 const Route = union(enum) {
     home_alias,
+    resources,
+    script,
+    faq,
     preferences,
     reset_key,
     uploads,
@@ -148,7 +151,7 @@ const Route = union(enum) {
 
     fn methods(self: Route) Methods {
         return switch (self) {
-            .home_alias, .uploads => .get,
+            .home_alias, .uploads, .resources, .script, .faq => .get,
             .delete_all, .delete_one, .preferences => .both,
             .reset_key => .post,
         };
@@ -157,6 +160,9 @@ const Route = union(enum) {
 
 fn route(rel: []const u8) ?Route {
     if (std.mem.eql(u8, rel, "/u")) return .home_alias;
+    if (std.mem.eql(u8, rel, "/u/resources")) return .resources;
+    if (std.mem.eql(u8, rel, "/u/resources/scripts/bash")) return .script;
+    if (std.mem.eql(u8, rel, "/u/faq")) return .faq;
     if (std.mem.eql(u8, rel, "/u/preferences")) return .preferences;
     if (std.mem.eql(u8, rel, "/u/resetkey")) return .reset_key;
     const uploads = "/u/uploads";
@@ -348,6 +354,9 @@ pub fn Ui(comptime Db: type) type {
                 .home_alias => self.redirect(arena, .see_other, "/"),
                 .reset_key => account_ui.resetKey(self, arena, viewer, now_ms),
                 .preferences => account_ui.preferences(self, arena, req, viewer, now_ms),
+                .resources => account_ui.resources(self, arena, viewer),
+                .script => account_ui.script(self, arena),
+                .faq => account_ui.faq(self, arena, viewer),
                 .uploads => uploads_ui.list(self, arena, req, viewer),
                 .delete_all => uploads_ui.deleteAll(self, arena, req, viewer),
                 .delete_one => |name| uploads_ui.deleteOne(self, arena, req, viewer, name),

@@ -41,6 +41,8 @@ pub const Config = struct {
     site_name: []const u8 = "uPste",
     owner_name: []const u8 = "Me",
     owner_email: []const u8 = "me@example.com",
+    /// URL of the key to encrypt security reports with (`OWNER_GPG`); empty: none.
+    owner_gpg: []const u8 = "",
 };
 
 pub const Error = error{ MissingSetting, InvalidSetting, UnsupportedDb, OutOfMemory };
@@ -102,6 +104,12 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
     const site_name = try parseText(arena, lookup.get("SITE_NAME"), "uPste", 1, 100);
     const owner_name = try parseText(arena, lookup.get("OWNER_NAME"), "Me", 1, 255);
     const owner_email = try parseText(arena, lookup.get("OWNER_EMAIL"), "me@example.com", 1, 255);
+    const owner_gpg = blk: {
+        const v = lookup.get("OWNER_GPG") orelse break :blk "";
+        if (v.len == 0 or isNull(v)) break :blk "";
+        if (!std.mem.startsWith(u8, v, "https://") or v.len > 500) return error.InvalidSetting;
+        break :blk try arena.dupe(u8, v);
+    };
 
     return .{
         .db_host = try arena.dupe(u8, lookup.get("DB_HOST") orelse "localhost"),
@@ -129,6 +137,7 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
         .site_name = site_name,
         .owner_name = owner_name,
         .owner_email = owner_email,
+        .owner_gpg = owner_gpg,
     };
 }
 
@@ -380,4 +389,15 @@ test "existing keys win over .env contents" {
     try parseDotenv(arena, "DB_HOST=from-file\nOTHER=1\n", &map);
     try std.testing.expectEqualStrings("from-env", map.get("DB_HOST").?);
     try std.testing.expectEqualStrings("1", map.get("OTHER").?);
+}
+
+test "OWNER_GPG is empty or an https URL" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("", (try loadWith(arena, "")).owner_gpg);
+    try std.testing.expectEqualStrings("", (try loadWith(arena, "OWNER_GPG=null\n")).owner_gpg);
+    try std.testing.expectEqualStrings("https://example.com/key.asc", (try loadWith(arena, "OWNER_GPG=https://example.com/key.asc\n")).owner_gpg);
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "OWNER_GPG=http://example.com/key.asc\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "OWNER_GPG=javascript:alert(1)\n"));
 }
