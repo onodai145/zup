@@ -15,6 +15,8 @@ const pages = @import("pages.zig");
 const password = @import("password.zig");
 const session = @import("session.zig");
 const throttle = @import("throttle.zig");
+const tz = @import("tz.zig");
+const uploads_ui = @import("uploads_ui.zig");
 
 const log = std.log.scoped(.ui);
 
@@ -134,18 +136,20 @@ pub const Viewer = struct { user: model.LoginUser, csrf: []const u8 };
 /// The pages under `/u` (2b spec, section 3).
 const Route = union(enum) {
     home_alias,
+    uploads,
 
     const Methods = enum { get, post, both };
 
     fn methods(self: Route) Methods {
         return switch (self) {
-            .home_alias => .get,
+            .home_alias, .uploads => .get,
         };
     }
 };
 
 fn route(rel: []const u8) ?Route {
     if (std.mem.eql(u8, rel, "/u")) return .home_alias;
+    if (std.mem.eql(u8, rel, "/u/uploads")) return .uploads;
     return null;
 }
 
@@ -169,20 +173,27 @@ pub const State = struct {
     max_places: u32,
     /// Makes the login forms' tokens (spec section 8). New at every start.
     login_key: csrf.LoginKey,
+    /// The system's tzdata; null when there is none (dates are then shown in UTC).
+    zone_dir: ?Io.Dir,
+    io: Io,
 
     pub fn init(gpa: Allocator, io: Io, cfg: *const Config) !State {
         var login_key: csrf.LoginKey = undefined;
         try io.randomSecure(&login_key);
         const slots = @max(2, std.Thread.getCpuCount() catch 2);
+        const dummy_hash = try password.hash(io, "zup dummy password", cfg.password_hash_rounds);
+        const zone_dir: ?Io.Dir = Io.Dir.openDirAbsolute(io, tz.zoneinfo_dir, .{}) catch null;
         return .{
             .login_key = login_key,
             .sessions = session.Store.init(gpa, @as(i64, cfg.session_lifetime_min) * 60 * 1000),
             .throttle = throttle.Limiter.init(gpa),
             .sources = .{ .gpa = gpa, .max = cfg.login_rate_limit },
             .assets = assets.Table.init(),
-            .dummy_hash = try password.hash(io, "zup dummy password", cfg.password_hash_rounds),
+            .dummy_hash = dummy_hash,
             .verify_slots = .{ .permits = slots },
             .max_places = @as(u32, @intCast(slots)) + max_verify_queue,
+            .zone_dir = zone_dir,
+            .io = io,
         };
     }
 
@@ -190,6 +201,7 @@ pub const State = struct {
         self.sessions.deinit();
         self.throttle.deinit();
         self.sources.deinit();
+        if (self.zone_dir) |d| d.close(self.io);
     }
 
     /// Takes a place in the line for a password check; false when it is full.
@@ -299,14 +311,16 @@ pub fn Ui(comptime Db: type) type {
                 .both => if (!get and !post) return methodNotAllowed("GET, HEAD, POST"),
             }
             const a = try self.authenticate(arena, req, now_ms);
-            if (a.user == null) return self.toLogin(arena, a, req.secure);
+            const user = a.user orelse return self.toLogin(arena, a, req.secure);
+            const s = a.session.?;
             if (post) {
-                const s = a.session.?;
                 if (!csrf.originOk(req.origin, req.host)) return self.forbidden(arena, .{}, req.secure);
                 if (!csrf.tokenMatches(&s.csrf, try forms.field(arena, req.body, "csrf"))) return self.forbidden(arena, .{}, req.secure);
             }
+            const viewer: Viewer = .{ .user = user, .csrf = try arena.dupe(u8, &s.csrf) };
             return switch (r) {
                 .home_alias => self.redirect(arena, .see_other, "/"),
+                .uploads => uploads_ui.list(self, arena, req, viewer),
             };
         }
 

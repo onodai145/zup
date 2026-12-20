@@ -109,6 +109,19 @@ pub fn notice(h: *Html, m: Message) !void {
     try h.raw("</p>\n");
 }
 
+/// The message a redirect asks for (`?done=`). A fixed list: nothing from the query is printed.
+pub fn doneMessage(code: ?[]const u8) ?Message {
+    const c = code orelse return null;
+    const texts = [_]struct { []const u8, []const u8 }{
+        .{ "deleted", "The upload has been deleted." },
+        .{ "deleted_all", "All your uploads have been deleted." },
+        .{ "apikey", "Your API key has been changed." },
+        .{ "saved", "Your preferences have been saved." },
+    };
+    for (texts) |t| if (std.mem.eql(u8, c, t[0])) return .{ .is_error = false, .text = t[1] };
+    return null;
+}
+
 pub fn login(arena: std.mem.Allocator, ctx: Ctx, v: LoginView) Error![]const u8 {
     var h = Html.init(arena);
     try begin(&h, ctx, "Login", null);

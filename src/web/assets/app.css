@@ -12,3 +12,8 @@ header.site button { margin: 0; width: auto; }
 .apikey { font-family: var(--pico-font-family-monospace, monospace); }
 header.site .site-nav { display: flex; gap: 1rem; flex-wrap: wrap; }
 header.site .usage { font-size: 0.875rem; }
+.uploads img { max-width: 128px; max-height: 128px; }
+.uploads td.name { max-width: 16rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.uploads form { margin: 0; }
+.uploads button { margin: 0; width: auto; padding: 0.25rem 0.75rem; }
+.pagination { display: flex; gap: 1rem; justify-content: center; align-items: center; }
