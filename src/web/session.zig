@@ -16,6 +16,8 @@ pub const Token = [id_len]u8;
 pub const anonymous_ttl_ms: i64 = 30 * 60 * 1000;
 pub const absolute_ttl_ms: i64 = 24 * 60 * 60 * 1000;
 pub const sweep_interval_ms: i64 = 60 * 1000;
+/// Sessions one user may hold (spec section 5).
+pub const max_per_user: usize = 16;
 
 pub const Session = struct {
     /// 0 for an anonymous session (the login form's CSRF token only).
@@ -63,6 +65,7 @@ pub const Store = struct {
         defer self.mutex.unlock(io);
         if (now_ms - self.last_sweep_ms >= sweep_interval_ms) self.sweep(now_ms);
         const authenticated = s.isAuthenticated();
+        if (authenticated) self.makeRoomForUser(user_id, now_ms);
         const cap = if (authenticated) self.max_authenticated else self.max_anonymous;
         if (self.count(authenticated) >= cap) {
             self.sweep(now_ms);
@@ -109,6 +112,30 @@ pub const Store = struct {
             n += 1;
         }
         return n;
+    }
+
+    /// At the per-user cap, that user's least recently used session goes (spec section 17): one
+    /// account can hold only a small part of the shared table.
+    fn makeRoomForUser(self: *Store, user_id: u64, now_ms: i64) void {
+        var n: usize = 0;
+        var oldest: ?[32]u8 = null;
+        var oldest_ms: i64 = std.math.maxInt(i64);
+        var it = self.map.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.user_id != user_id) continue;
+            if (self.expired(e.value_ptr.*, now_ms)) {
+                // Not yet swept: it must not push a live one out.
+                self.n_authenticated -= 1;
+                self.map.removeByPtr(e.key_ptr);
+                continue;
+            }
+            n += 1;
+            if (e.value_ptr.last_ms < oldest_ms) {
+                oldest_ms = e.value_ptr.last_ms;
+                oldest = e.key_ptr.*;
+            }
+        }
+        if (n >= max_per_user) self.remove(oldest.?);
     }
 
     fn count(self: *const Store, authenticated: bool) usize {
@@ -309,6 +336,39 @@ test "at the cap the least recently used session of that kind goes" {
     try std.testing.expect(st.lookup(io, 31, &a.id, false) != null);
     try std.testing.expect(st.lookup(io, 31, &c.id, false) != null);
     try std.testing.expectEqual(@as(usize, 2), st.n_authenticated);
+}
+
+test "a user holds at most 16 sessions: the 17th ends that user's least recently used one" {
+    const io = std.testing.io;
+    var st = Store.init(std.testing.allocator, idle);
+    defer st.deinit();
+    const other = try st.create(io, 0, 2, no_fp); // older than all of user 1's
+    var mine: [16]Id = undefined;
+    for (&mine, 0..) |*id, i| id.* = (try st.create(io, @intCast(10 + i), 1, no_fp)).id;
+    for (mine) |id| try std.testing.expect(st.lookup(io, 100, &id, false) != null);
+    try std.testing.expect(st.lookup(io, 101, &mine[0], true) != null); // the first is now the newest
+    const extra = try st.create(io, 200, 1, no_fp);
+    try std.testing.expect(st.lookup(io, 201, &mine[1], false) == null);
+    try std.testing.expect(st.lookup(io, 201, &mine[0], false) != null);
+    for (mine[2..]) |id| try std.testing.expect(st.lookup(io, 201, &id, false) != null);
+    try std.testing.expect(st.lookup(io, 201, &extra.id, false) != null);
+    try std.testing.expect(st.lookup(io, 201, &other.id, false) != null); // never another user's
+}
+
+test "an expired session does not count against the per-user cap" {
+    const io = std.testing.io;
+    var st = Store.init(std.testing.allocator, idle);
+    defer st.deinit();
+    const old = try st.create(io, 0, 1, no_fp);
+    var t: i64 = 0;
+    while (t < absolute_ttl_ms - 1) : (t += idle - 1) _ = st.lookup(io, t, &old.id, true);
+    var live: [15]Id = undefined;
+    for (&live) |*id| id.* = (try st.create(io, absolute_ttl_ms - 10, 1, no_fp)).id;
+    // busy to the end, so it is the most recently used of the 16 when its lifetime runs out
+    try std.testing.expect(st.lookup(io, absolute_ttl_ms - 5, &old.id, true) != null);
+    const extra = try st.create(io, absolute_ttl_ms + 1, 1, no_fp); // before the next sweep
+    for (live) |id| try std.testing.expect(st.lookup(io, absolute_ttl_ms + 2, &id, false) != null);
+    try std.testing.expect(st.lookup(io, absolute_ttl_ms + 2, &extra.id, false) != null);
 }
 
 test "expired sessions are swept before anything live is evicted" {
