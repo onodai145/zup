@@ -5,6 +5,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const proxy = @import("../proxy.zig");
 
 pub const max_attempts: u32 = 5;
 pub const window_ms: i64 = 60 * 1000;
@@ -25,8 +26,27 @@ pub fn keyFor(email: []const u8, address: []const u8) Key {
     return out;
 }
 
+/// Where a request comes from, as a limiter key: an IPv4 address as it is, an IPv6 address cut to
+/// its /64 (one user may use any address inside it), and text that is not an address as it is.
+pub fn sourceKey(client_ip: []const u8) Key {
+    var h = Sha256.init(.{});
+    if (proxy.parseAddr(client_ip)) |a| {
+        const v4 = std.mem.allEqual(u8, a[0..10], 0) and a[10] == 0xff and a[11] == 0xff;
+        h.update("address");
+        h.update(a[0..if (v4) a.len else 8]);
+    } else |_| {
+        h.update("text");
+        h.update(client_ip);
+    }
+    var out: Key = undefined;
+    h.final(&out);
+    return out;
+}
+
 pub const Limiter = struct {
     gpa: std.mem.Allocator,
+    /// Attempts one key may make in a window.
+    max: u32 = max_attempts,
     mutex: Io.Mutex = .init,
     map: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
 
@@ -52,7 +72,7 @@ pub const Limiter = struct {
                 e.* = .{ .count = 1, .start_ms = now_ms };
                 return null;
             }
-            if (e.count < max_attempts) {
+            if (e.count < self.max) {
                 e.count += 1;
                 return null;
             }
@@ -91,6 +111,36 @@ pub const Limiter = struct {
         }
     }
 };
+
+test "sourceKey: an IPv4 address is itself, IPv6 is grouped by /64" {
+    const eq = struct {
+        fn f(a: []const u8, b: []const u8) bool {
+            return std.mem.eql(u8, &sourceKey(a), &sourceKey(b));
+        }
+    }.f;
+    try std.testing.expect(eq("203.0.113.7", "203.0.113.7"));
+    try std.testing.expect(!eq("203.0.113.7", "203.0.113.8"));
+    // eight hex groups is how `proxy.format` writes an IPv6 address
+    try std.testing.expect(eq("2001:db8:1:2:3:4:5:6", "2001:db8:1:2:ffff:ffff:ffff:ffff"));
+    try std.testing.expect(eq("2001:db8:1:2:3:4:5:6", "2001:db8:1:2::1"));
+    try std.testing.expect(!eq("2001:db8:1:2:3:4:5:6", "2001:db8:1:3:3:4:5:6"));
+    // IPv4 written as IPv6 is that IPv4 address: cut to 64 bits, all of IPv4 would be one source
+    try std.testing.expect(eq("::ffff:203.0.113.7", "203.0.113.7"));
+    try std.testing.expect(!eq("::ffff:203.0.113.8", "::ffff:203.0.113.7"));
+    // what is not an address stands for itself
+    try std.testing.expect(eq("unknown", "unknown"));
+    try std.testing.expect(!eq("unknown", "unknowm"));
+}
+
+test "a limiter can allow another number of attempts" {
+    var l = Limiter.init(std.testing.allocator);
+    defer l.deinit();
+    l.max = 2;
+    const key = sourceKey("203.0.113.7");
+    try std.testing.expect(l.tryAcquire(std.testing.io, 0, key) == null);
+    try std.testing.expect(l.tryAcquire(std.testing.io, 0, key) == null);
+    try std.testing.expectEqual(@as(?u32, 60), l.tryAcquire(std.testing.io, 0, key));
+}
 
 fn failTimes(l: *Limiter, n: u32, now_ms: i64, key: Key) void {
     var i: u32 = 0;
