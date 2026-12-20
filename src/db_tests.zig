@@ -184,6 +184,22 @@ test "preferences and API keys: exactly the grants of spec 2b" {
     try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET email = 'x@example.com' WHERE id = 1"));
 }
 
+test "preferences: of duplicate rows, the one updated last is read" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    // The older row first: without an order the server hands out rows as they were inserted.
+    try root.execRaw("INSERT INTO preferences (user_id, timezone, pagination_items, updated_at) VALUES (1, 'Asia/Tokyo', 9, '2016-01-01 00:00:00')");
+    try root.execRaw("INSERT INTO preferences (user_id, timezone, pagination_items, updated_at) VALUES (1, 'UTC', 4, '2020-01-01 00:00:00')");
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const read = (try db.findPreferences(arena_state.allocator(), 1)).?;
+    try testing.expectEqualStrings("UTC", read.timezone);
+    try testing.expectEqual(@as(i64, 4), read.pagination_items);
+}
+
 test "uploads: full lifecycle and duplicate names" {
     var root = try connectAs("root", "zup-test-root");
     defer root.deinit();

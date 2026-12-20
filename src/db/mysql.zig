@@ -700,7 +700,9 @@ fn maxUploadIdOp(conn: *c.MYSQL, user_id: u64) Error!u64 {
 }
 
 fn findPreferencesOp(conn: *c.MYSQL, arena: std.mem.Allocator, user_id_in: u64) Error!?model.Preferences {
-    const st = try Stmt.open(conn, "SELECT COALESCE(timezone, 'UTC'), COALESCE(pagination_items, 6) FROM preferences WHERE user_id = ? LIMIT 1");
+    // PHP's table has no key: of duplicate rows, read the one saved last (NULL sorts last).
+    const st = try Stmt.open(conn, "SELECT COALESCE(timezone, 'UTC'), COALESCE(pagination_items, 6) FROM preferences WHERE user_id = ? " ++
+        "ORDER BY updated_at DESC, created_at DESC, timezone, pagination_items LIMIT 1");
     defer st.close();
     var user_id = user_id_in;
     var params: [1]c.MYSQL_BIND = undefined;
