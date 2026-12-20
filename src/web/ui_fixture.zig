@@ -1,0 +1,152 @@
+//! Test-only: the UI handler with one user, shared by the tests of ui.zig, uploads_ui.zig and
+//! account_ui.zig.
+const std = @import("std");
+const http = std.http;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+const Config = @import("../config.zig").Config;
+const FakeDb = @import("../fake_db.zig").FakeDb;
+const password = @import("password.zig");
+const session = @import("session.zig");
+const storage_path = @import("../storage_path.zig");
+const ui = @import("ui.zig");
+
+pub const t0: i64 = 1_800_000_000_000;
+pub const host = "files.example.com";
+
+/// A user "me@example.com" (id 7, password "correct horse") behind the handler, at bcrypt cost 4.
+pub const Fx = struct {
+    arena_state: std.heap.ArenaAllocator,
+    db: FakeDb,
+    cfg: Config,
+    state: ui.State,
+    hash: password.Hash,
+    /// STORAGE_PATH of this test.
+    tmp: testing.TmpDir,
+
+    pub fn setup(self: *Fx, base: []const u8) !void {
+        self.arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        self.tmp = testing.tmpDir(.{});
+        self.db = FakeDb.init(testing.allocator);
+        self.cfg = .{
+            .db_host = "",
+            .db_port = 3306,
+            .db_database = "",
+            .db_username = "",
+            .db_password = "",
+            .upload_url = "https://files.example.com/",
+            .upload_host = "files.example.com",
+            .slug_length = 3,
+            .per_upload_limit = 20_000_000,
+            .user_storage_quota = 0,
+            .require_user_approval = true,
+            .require_email_verification = true,
+            .sendfile = .none,
+            .storage_path = "",
+            .listen_host = "127.0.0.1",
+            .listen_port = 8080,
+            .ui_base_path = base,
+            .password_hash_rounds = 4,
+        };
+        self.state = try ui.State.init(testing.allocator, testing.io, &self.cfg);
+        self.hash = try password.hash(testing.io, "correct horse", 4);
+        try self.db.addLogin(.{ .id = 7, .name = "me", .email = "me@example.com", .apikey = "APIKEY7", .password = &self.hash });
+    }
+
+    pub fn deinit(self: *Fx) void {
+        self.state.deinit();
+        self.db.deinit();
+        self.tmp.cleanup();
+        self.arena_state.deinit();
+    }
+
+    pub fn arena(self: *Fx) Allocator {
+        return self.arena_state.allocator();
+    }
+
+    pub fn call(self: *Fx, req: ui.Request, now_ms: i64) !ui.Response {
+        const handler: ui.Ui(FakeDb) = .{ .cfg = &self.cfg, .db = &self.db, .io = testing.io, .state = &self.state, .root = self.tmp.dir };
+        return handler.handle(self.arena(), req, now_ms);
+    }
+
+    pub fn get(self: *Fx, path: []const u8, cookie: ?[]const u8, now_ms: i64) !ui.Response {
+        return self.call(.{ .method = .GET, .path = path, .host = host, .cookie = cookie, .client_ip = "203.0.113.5" }, now_ms);
+    }
+
+    pub fn getQuery(self: *Fx, path: []const u8, query: []const u8, cookie: ?[]const u8, now_ms: i64) !ui.Response {
+        return self.call(.{ .method = .GET, .path = path, .query = query, .host = host, .cookie = cookie, .client_ip = "203.0.113.5" }, now_ms);
+    }
+
+    pub fn post(self: *Fx, path: []const u8, body: []const u8, cookie: ?[]const u8, now_ms: i64) !ui.Response {
+        return self.call(.{ .method = .POST, .path = path, .host = host, .cookie = cookie, .body = body, .client_ip = "203.0.113.5" }, now_ms);
+    }
+
+    /// A fresh login page: the cookie of its form (as the browser sends it back) and the token.
+    pub fn loginPage(self: *Fx, path: []const u8, now_ms: i64) !struct { cookie: []const u8, token: []const u8 } {
+        const r = try self.get(path, null, now_ms);
+        try testing.expectEqual(http.Status.ok, r.status);
+        return .{ .cookie = cookiePair(r.set_login_cookie.?), .token = tokenIn(r.body) };
+    }
+
+    pub fn form(self: *Fx, token: []const u8, email: []const u8, pw: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(self.arena(), "csrf={s}&email={s}&password={s}", .{ token, email, pw });
+    }
+
+    /// A complete sign-in; returns the cookie header of the new session.
+    pub fn signIn(self: *Fx, now_ms: i64) ![]const u8 {
+        const page = try self.loginPage("/login", now_ms);
+        const r = try self.post("/login", try self.form(page.token, "me%40example.com", "correct+horse"), page.cookie, now_ms);
+        try testing.expectEqual(http.Status.see_other, r.status);
+        return cookiePair(r.set_cookie.?);
+    }
+
+    /// The token of this session, as its account page carries it.
+    pub fn csrfOf(self: *Fx, cookie: []const u8, now_ms: i64) ![]const u8 {
+        const r = try self.get("/", cookie, now_ms);
+        try testing.expectEqual(http.Status.ok, r.status);
+        return tokenIn(r.body);
+    }
+
+    /// A signed-in form post: the session's token, then `fields` (already encoded, may be empty).
+    pub fn signedPost(self: *Fx, path: []const u8, cookie: []const u8, fields: []const u8, now_ms: i64) !ui.Response {
+        const body = try std.fmt.allocPrint(self.arena(), "csrf={s}&{s}", .{ try self.csrfOf(cookie, now_ms), fields });
+        return self.post(path, body, cookie, now_ms);
+    }
+
+    /// The file of an upload and the thumbnail PHP would have made, in this test's storage.
+    pub fn putFile(self: *Fx, user_id: u64, name: []const u8) !void {
+        var a: [160]u8 = undefined;
+        var b: [160]u8 = undefined;
+        for ([_][]const u8{ try storage_path.relativePath(&a, user_id, name), try storage_path.thumbnailPath(&b, user_id, name) }) |rel| {
+            try self.tmp.dir.createDirPath(testing.io, std.fs.path.dirname(rel).?);
+            try self.tmp.dir.writeFile(testing.io, .{ .sub_path = rel, .data = "data" });
+        }
+    }
+
+    pub fn hasFile(self: *Fx, rel: []const u8) bool {
+        self.tmp.dir.access(testing.io, rel, .{}) catch return false;
+        return true;
+    }
+};
+
+/// `zup_session=ID; Path=...` -> `zup_session=ID`
+pub fn cookiePair(set_cookie: []const u8) []const u8 {
+    return set_cookie[0..std.mem.indexOfScalar(u8, set_cookie, ';').?];
+}
+
+pub fn tokenIn(page: []const u8) []const u8 {
+    const marker = "name=\"csrf\" value=\"";
+    const start = std.mem.indexOf(u8, page, marker).? + marker.len;
+    return page[start .. start + session.id_len];
+}
+
+/// The token with its first character changed: same length, certainly not the same.
+pub fn wrongToken(a: Allocator, token: []const u8) ![]const u8 {
+    const out = try a.dupe(u8, token);
+    out[0] = if (out[0] == 'A') 'B' else 'A';
+    return out;
+}
+
+pub fn has(hay: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, hay, needle) != null;
+}

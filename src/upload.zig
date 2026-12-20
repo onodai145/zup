@@ -173,6 +173,11 @@ pub fn handle(
     const reply = try success(arena, cfg, req, name);
     try storage.place(io, root, stored.temp, rel);
     placed = true;
+    // A deletion between the insert and here found no file to remove: look again, or the file
+    // stays without a row. A deletion that commits after this look removes the file itself.
+    if (db.findUploadByName(arena, user.id, name)) |row| {
+        if (row == null) root.deleteFile(io, rel) catch |e| log.warn("could not remove {s}, deleted while it was stored: {s}", .{ rel, @errorName(e) });
+    } else |e| log.warn("could not look up {s} again: {s}", .{ name, @errorName(e) });
     return reply;
 }
 
@@ -292,6 +297,27 @@ test "success: row inserted, file placed, 201 with urls" {
     const n = try fr.interface.readSliceShort(&out);
     try testing.expectEqualStrings("PNGDATA", out[0..n]);
     try testing.expect(try h.tmpIsEmpty());
+}
+
+test "deleted while it was being stored: no file is left without a row" {
+    const h = try Harness.init();
+    defer h.deinit();
+    h.db.delete_after_insert = true;
+    const reply = try h.run(comptime body(key_part, filePart("a.txt", "x")), null);
+    try testing.expectEqual(@as(u16, 201), reply.status);
+    var path_buf: [160]u8 = undefined;
+    try testing.expect(!storage.exists(testing.io, h.tmp.dir, try storage_path.relativePath(&path_buf, 7, "AAA.txt")));
+    try testing.expect(try h.tmpIsEmpty());
+}
+
+test "the second look failing does not fail the upload" {
+    const h = try Harness.init();
+    defer h.deinit();
+    h.db.fail_find_upload_by_name = true;
+    const reply = try h.run(comptime body(key_part, filePart("a.txt", "x")), null);
+    try testing.expectEqual(@as(u16, 201), reply.status);
+    var path_buf: [160]u8 = undefined;
+    try testing.expect(storage.exists(testing.io, h.tmp.dir, try storage_path.relativePath(&path_buf, 7, "AAA.txt")));
 }
 
 test "authentication failures use the uPste codes and leave nothing behind" {

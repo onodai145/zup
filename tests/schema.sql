@@ -41,9 +41,23 @@ CREATE TABLE uploads (
   CONSTRAINT uploads_user_id_foreign FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_bin;
 
+
+CREATE TABLE preferences (
+  user_id int unsigned NOT NULL,
+  timezone varchar(255) NOT NULL DEFAULT 'UTC',
+  pagination_items int NOT NULL DEFAULT 6,
+  created_at timestamp NULL DEFAULT NULL,
+  updated_at timestamp NULL DEFAULT NULL,
+  KEY preferences_user_id_foreign (user_id),
+  CONSTRAINT preferences_user_id_foreign FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_bin;
+
 -- Least-privilege account zup runs as (spec section 6).
 CREATE USER 'zup'@'%' IDENTIFIED BY 'zup-test-pw';
 GRANT SELECT ON upste.users TO 'zup'@'%';
 -- The web UI rehashes a password at login (spec 2a, section 4): these two columns, nothing else of users.
 GRANT UPDATE (password, updated_at) ON upste.users TO 'zup'@'%';
 GRANT SELECT, INSERT, UPDATE, DELETE ON upste.uploads TO 'zup'@'%';
+-- Web UI (spec 2b): a new API key, and the preferences page.
+GRANT UPDATE (apikey, updated_at) ON upste.users TO 'zup'@'%';
+GRANT SELECT, INSERT, UPDATE ON upste.preferences TO 'zup'@'%';

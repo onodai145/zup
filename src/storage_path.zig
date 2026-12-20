@@ -32,6 +32,16 @@ pub fn relativePath(buf: []u8, user_id: u64, name: []const u8) std.fmt.BufPrintE
     });
 }
 
+/// Where the PHP application put the thumbnail of an upload: the same layout under `thumbnails/`.
+/// zup makes none; it only removes them with their upload.
+pub fn thumbnailPath(buf: []u8, user_id: u64, name: []const u8) std.fmt.BufPrintError![]u8 {
+    return std.fmt.bufPrint(buf, "thumbnails/{s}/{s}/{s}", .{
+        &userDirHash(user_id),
+        &firstCharHash(name),
+        name,
+    });
+}
+
 test "md5 hashes match PHP md5()" {
     try std.testing.expectEqualStrings("c4ca4238a0b923820dcc509a6f75849b", &userDirHash(1));
     try std.testing.expectEqualStrings("a1d0c6e83f027327d8461063f4ac58a6", &userDirHash(42));
@@ -48,5 +58,13 @@ test "relativePath layout" {
     try std.testing.expectEqualStrings(
         "uploads/c4ca4238a0b923820dcc509a6f75849b/0cc175b9c0f1b6a831c399e269772661/a.png",
         p,
+    );
+}
+
+test "thumbnailPath mirrors the layout under thumbnails/" {
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "thumbnails/c4ca4238a0b923820dcc509a6f75849b/0cc175b9c0f1b6a831c399e269772661/a.png",
+        try thumbnailPath(&buf, 1, "a.png"),
     );
 }

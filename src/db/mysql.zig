@@ -200,6 +200,33 @@ pub const Db = struct {
     pub fn incrementViews(self: *Db, upload_id: u64) !void {
         return self.run(incrementViewsOp, .{upload_id});
     }
+    pub fn userUploadStats(self: *Db, user_id: u64) !model.UploadStats {
+        return self.run(userUploadStatsOp, .{user_id});
+    }
+    pub fn listUploads(self: *Db, arena: std.mem.Allocator, user_id: u64, limit: u64, offset: u64) ![]const model.UploadRow {
+        return self.run(listUploadsOp, .{ arena, user_id, limit, offset });
+    }
+    pub fn findUploadByName(self: *Db, arena: std.mem.Allocator, user_id: u64, name: []const u8) !?model.Upload {
+        return self.run(findUploadByNameOp, .{ arena, user_id, name });
+    }
+    pub fn deleteUpload(self: *Db, id: u64, user_id: u64) !void {
+        return self.run(deleteUploadOp, .{ id, user_id });
+    }
+    pub fn maxUploadId(self: *Db, user_id: u64) !u64 {
+        return self.run(maxUploadIdOp, .{user_id});
+    }
+    pub fn listUploadsBetween(self: *Db, arena: std.mem.Allocator, user_id: u64, after_id: u64, max_id: u64, limit: u64) ![]const model.Upload {
+        return self.run(listUploadsBetweenOp, .{ arena, user_id, after_id, max_id, limit });
+    }
+    pub fn findPreferences(self: *Db, arena: std.mem.Allocator, user_id: u64) !?model.Preferences {
+        return self.run(findPreferencesOp, .{ arena, user_id });
+    }
+    pub fn savePreferences(self: *Db, user_id: u64, timezone: []const u8, pagination_items: i64, now: []const u8) !void {
+        return self.run(savePreferencesOp, .{ user_id, timezone, pagination_items, now });
+    }
+    pub fn updateApiKey(self: *Db, id: u64, key: []const u8, now: []const u8) !void {
+        return self.run(updateApiKeyOp, .{ id, key, now });
+    }
 };
 
 // ---- prepared statement helpers -------------------------------------------------
@@ -283,6 +310,13 @@ fn inU64(b: *c.MYSQL_BIND, v: *u64) void {
 
 fn outU64(b: *c.MYSQL_BIND, v: *u64) void {
     inU64(b, v);
+}
+
+/// A signed BIGINT, in or out.
+fn bindI64(b: *c.MYSQL_BIND, v: *i64) void {
+    b.* = zeroBind();
+    b.buffer_type = c.MYSQL_TYPE_LONGLONG;
+    b.buffer = @ptrCast(v);
 }
 
 fn outBool(b: *c.MYSQL_BIND, v: *i8) void {
@@ -516,6 +550,212 @@ fn incrementViewsOp(conn: *c.MYSQL, upload_id: u64) Error!void {
     var id = upload_id;
     var params: [1]c.MYSQL_BIND = undefined;
     inU64(&params[0], &id);
+    try st.execute(&params);
+}
+
+fn userUploadStatsOp(conn: *c.MYSQL, user_id_in: u64) Error!model.UploadStats {
+    const st = try Stmt.open(conn, "SELECT COUNT(*), CAST(COALESCE(SUM(size), 0) AS UNSIGNED) FROM uploads WHERE user_id = ?");
+    defer st.close();
+    var user_id = user_id_in;
+    var params: [1]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &user_id);
+    try st.execute(&params);
+    var out: model.UploadStats = .{ .count = 0, .bytes = 0 };
+    var res: [2]c.MYSQL_BIND = undefined;
+    outU64(&res[0], &out.count);
+    outU64(&res[1], &out.bytes);
+    try st.bindResult(&res);
+    _ = try st.fetch();
+    return out;
+}
+
+/// `created_at` comes back as the seconds between 1970 and the stored wall time: the column holds
+/// UTC, and reading it through the same session time zone that wrote it gives that value back.
+fn listUploadsOp(conn: *c.MYSQL, arena: std.mem.Allocator, user_id_in: u64, limit_in: u64, offset_in: u64) Error![]const model.UploadRow {
+    const st = try Stmt.open(conn, "SELECT id, name, original_name, size, views, " ++
+        "COALESCE(TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', created_at), -1) " ++
+        "FROM uploads WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?");
+    defer st.close();
+    var user_id = user_id_in;
+    var limit = limit_in;
+    var offset = offset_in;
+    var params: [3]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &user_id);
+    inU64(&params[1], &limit);
+    inU64(&params[2], &offset);
+    try st.execute(&params);
+
+    var id: u64 = 0;
+    var name_buf: [128]u8 = undefined;
+    var name_len: c_ulong = 0;
+    var oname_buf: [1100]u8 = undefined;
+    var oname_len: c_ulong = 0;
+    var size: u64 = 0;
+    var views: u64 = 0;
+    var created: i64 = 0;
+    var res: [6]c.MYSQL_BIND = undefined;
+    outU64(&res[0], &id);
+    outStr(&res[1], &name_buf, &name_len);
+    outStr(&res[2], &oname_buf, &oname_len);
+    outU64(&res[3], &size);
+    outU64(&res[4], &views);
+    bindI64(&res[5], &created);
+    try st.bindResult(&res);
+    var list: std.ArrayList(model.UploadRow) = .empty;
+    while (try st.fetch()) {
+        list.append(arena, .{
+            .id = id,
+            .name = arena.dupe(u8, name_buf[0..name_len]) catch return error.OutOfMemory,
+            .original_name = arena.dupe(u8, oname_buf[0..oname_len]) catch return error.OutOfMemory,
+            .size = size,
+            .views = views,
+            .created = if (created < 0) null else created,
+        }) catch return error.OutOfMemory;
+    }
+    return list.items;
+}
+
+/// Rows of `SELECT id, name, original_name`.
+fn fetchUploads(st: Stmt, arena: std.mem.Allocator, user_id: u64) Error![]const model.Upload {
+    var id: u64 = 0;
+    var name_buf: [128]u8 = undefined;
+    var name_len: c_ulong = 0;
+    var oname_buf: [1100]u8 = undefined;
+    var oname_len: c_ulong = 0;
+    var res: [3]c.MYSQL_BIND = undefined;
+    outU64(&res[0], &id);
+    outStr(&res[1], &name_buf, &name_len);
+    outStr(&res[2], &oname_buf, &oname_len);
+    try st.bindResult(&res);
+    var list: std.ArrayList(model.Upload) = .empty;
+    while (try st.fetch()) {
+        list.append(arena, .{
+            .id = id,
+            .user_id = user_id,
+            .name = arena.dupe(u8, name_buf[0..name_len]) catch return error.OutOfMemory,
+            .original_name = arena.dupe(u8, oname_buf[0..oname_len]) catch return error.OutOfMemory,
+        }) catch return error.OutOfMemory;
+    }
+    return list.items;
+}
+
+fn findUploadByNameOp(conn: *c.MYSQL, arena: std.mem.Allocator, user_id_in: u64, name: []const u8) Error!?model.Upload {
+    const st = try Stmt.open(conn, "SELECT id, name, original_name FROM uploads WHERE user_id = ? AND name = ? LIMIT 1");
+    defer st.close();
+    var user_id = user_id_in;
+    var l: c_ulong = undefined;
+    var params: [2]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &user_id);
+    inStr(&params[1], name, &l);
+    try st.execute(&params);
+    const rows = try fetchUploads(st, arena, user_id_in);
+    return if (rows.len == 0) null else rows[0];
+}
+
+fn listUploadsBetweenOp(conn: *c.MYSQL, arena: std.mem.Allocator, user_id_in: u64, after_in: u64, max_in: u64, limit_in: u64) Error![]const model.Upload {
+    const st = try Stmt.open(conn, "SELECT id, name, original_name FROM uploads WHERE user_id = ? AND id > ? AND id <= ? ORDER BY id LIMIT ?");
+    defer st.close();
+    var user_id = user_id_in;
+    var after = after_in;
+    var max = max_in;
+    var limit = limit_in;
+    var params: [4]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &user_id);
+    inU64(&params[1], &after);
+    inU64(&params[2], &max);
+    inU64(&params[3], &limit);
+    try st.execute(&params);
+    return fetchUploads(st, arena, user_id_in);
+}
+
+fn deleteUploadOp(conn: *c.MYSQL, id_in: u64, user_id_in: u64) Error!void {
+    const st = try Stmt.open(conn, "DELETE FROM uploads WHERE id = ? AND user_id = ?");
+    defer st.close();
+    var id = id_in;
+    var user_id = user_id_in;
+    var params: [2]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &id);
+    inU64(&params[1], &user_id);
+    try st.execute(&params);
+}
+
+/// One number from a statement whose only parameter is a user id.
+fn countByUser(conn: *c.MYSQL, sql: []const u8, user_id_in: u64) Error!u64 {
+    const st = try Stmt.open(conn, sql);
+    defer st.close();
+    var user_id = user_id_in;
+    var params: [1]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &user_id);
+    try st.execute(&params);
+    var n: u64 = 0;
+    var res: [1]c.MYSQL_BIND = undefined;
+    outU64(&res[0], &n);
+    try st.bindResult(&res);
+    _ = try st.fetch();
+    return n;
+}
+
+fn maxUploadIdOp(conn: *c.MYSQL, user_id: u64) Error!u64 {
+    return countByUser(conn, "SELECT CAST(COALESCE(MAX(id), 0) AS UNSIGNED) FROM uploads WHERE user_id = ?", user_id);
+}
+
+fn findPreferencesOp(conn: *c.MYSQL, arena: std.mem.Allocator, user_id_in: u64) Error!?model.Preferences {
+    // PHP's table has no key: of duplicate rows, read the one saved last (NULL sorts last).
+    const st = try Stmt.open(conn, "SELECT COALESCE(timezone, 'UTC'), COALESCE(pagination_items, 6) FROM preferences WHERE user_id = ? " ++
+        "ORDER BY updated_at DESC, created_at DESC, timezone, pagination_items LIMIT 1");
+    defer st.close();
+    var user_id = user_id_in;
+    var params: [1]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &user_id);
+    try st.execute(&params);
+    var tz_buf: [1100]u8 = undefined;
+    var tz_len: c_ulong = 0;
+    var items: i64 = 0;
+    var res: [2]c.MYSQL_BIND = undefined;
+    outStr(&res[0], &tz_buf, &tz_len);
+    bindI64(&res[1], &items);
+    try st.bindResult(&res);
+    if (!try st.fetch()) return null;
+    return .{
+        .timezone = arena.dupe(u8, tz_buf[0..tz_len]) catch return error.OutOfMemory,
+        .pagination_items = items,
+    };
+}
+
+/// `preferences.user_id` has no unique key, so there is no upsert; and "update, then insert when
+/// nothing changed" would add a row on every unchanged save. Hence: look first.
+fn savePreferencesOp(conn: *c.MYSQL, user_id_in: u64, timezone: []const u8, items_in: i64, now: []const u8) Error!void {
+    const exists = try countByUser(conn, "SELECT COUNT(*) FROM preferences WHERE user_id = ?", user_id_in) > 0;
+    const st = try Stmt.open(conn, if (exists)
+        "UPDATE preferences SET timezone = ?, pagination_items = ?, updated_at = ? WHERE user_id = ?"
+    else
+        "INSERT INTO preferences (timezone, pagination_items, updated_at, user_id, created_at) VALUES (?, ?, ?, ?, ?)");
+    defer st.close();
+    var user_id = user_id_in;
+    var items = items_in;
+    var l1: c_ulong = undefined;
+    var l2: c_ulong = undefined;
+    var l3: c_ulong = undefined;
+    var params: [5]c.MYSQL_BIND = undefined;
+    inStr(&params[0], timezone, &l1);
+    bindI64(&params[1], &items);
+    inStr(&params[2], now, &l2);
+    inU64(&params[3], &user_id);
+    inStr(&params[4], now, &l3);
+    // The UPDATE takes the first four.
+    try st.execute(if (exists) params[0..4] else params[0..5]);
+}
+
+fn updateApiKeyOp(conn: *c.MYSQL, id_in: u64, key: []const u8, now: []const u8) Error!void {
+    const st = try Stmt.open(conn, "UPDATE users SET apikey = ?, updated_at = ? WHERE id = ?");
+    defer st.close();
+    var id = id_in;
+    var l1: c_ulong = undefined;
+    var l2: c_ulong = undefined;
+    var params: [3]c.MYSQL_BIND = undefined;
+    inStr(&params[0], key, &l1);
+    inStr(&params[1], now, &l2);
+    inU64(&params[2], &id);
     try st.execute(&params);
 }
 

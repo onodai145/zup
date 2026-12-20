@@ -16,6 +16,15 @@ pub const Message = struct {
     text: []const u8,
 };
 
+/// What the header of a signed-in page shows.
+pub const Signed = struct {
+    csrf: []const u8,
+    upload_count: u64 = 0,
+    upload_bytes: u64 = 0,
+    /// Null: no limit applies to this user.
+    quota: ?u64 = null,
+};
+
 pub const LoginView = struct {
     csrf: []const u8,
     /// Shown again after a failed attempt.
@@ -24,22 +33,25 @@ pub const LoginView = struct {
 };
 
 pub const AccountView = struct {
-    csrf: []const u8,
+    signed: Signed,
     user_name: []const u8,
     api_key: []const u8,
     max_upload_bytes: u64,
     owner_name: []const u8,
     owner_email: []const u8,
+    /// `POST /api/upload` in full, for the examples.
+    api_url: []const u8 = "",
+    message: ?Message = null,
 };
 
-const Error = std.mem.Allocator.Error || std.fmt.BufPrintError;
+pub const Error = std.mem.Allocator.Error || std.fmt.BufPrintError;
 
-fn path(h: *Html, ctx: Ctx, name: []const u8, suffix: []const u8) !void {
+pub fn path(h: *Html, ctx: Ctx, name: []const u8, suffix: []const u8) !void {
     try h.attr(name, try std.fmt.allocPrint(h.arena, "{s}{s}", .{ ctx.base, suffix }));
 }
 
-/// `csrf` non-null: the visitor is signed in and the header carries the logout form.
-fn begin(h: *Html, ctx: Ctx, title: []const u8, csrf: ?[]const u8) !void {
+/// `signed` non-null: the header carries the links, the usage and the logout form.
+pub fn begin(h: *Html, ctx: Ctx, title: []const u8, signed: ?Signed) Error!void {
     try h.raw("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     try h.raw("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>");
     try h.text(title);
@@ -52,26 +64,65 @@ fn begin(h: *Html, ctx: Ctx, title: []const u8, csrf: ?[]const u8) !void {
     try h.raw(">\n<link rel=\"icon\" type=\"image/svg+xml\"");
     try path(h, ctx, "href", "/assets/favicon.svg");
     try h.raw(">\n</head>\n<body>\n<header class=\"container site\"><strong>");
+    const s = signed orelse {
+        try h.text(ctx.site_name);
+        try h.raw("</strong></header>\n<main class=\"container\">\n");
+        return;
+    };
+    try h.raw("<a");
+    try path(h, ctx, "href", "/");
+    try h.raw(">");
     try h.text(ctx.site_name);
-    try h.raw("</strong>");
-    if (csrf) |token| {
-        try h.raw("<form method=\"post\"");
-        try path(h, ctx, "action", "/logout");
-        try h.raw("><input type=\"hidden\" name=\"csrf\"");
-        try h.attr("value", token);
-        try h.raw("><button type=\"submit\" class=\"secondary\">Logout</button></form>");
+    try h.raw("</a></strong>\n<nav class=\"site-nav\">");
+    const links = [_]struct { []const u8, []const u8 }{
+        .{ "/u/uploads", "My Uploads" },
+        .{ "/u/resources", "Resources" },
+        .{ "/u/faq", "FAQ" },
+        .{ "/u/preferences", "Preferences" },
+    };
+    for (links) |link| {
+        try h.raw("<a");
+        try path(h, ctx, "href", link[0]);
+        try h.raw(">");
+        try h.text(link[1]);
+        try h.raw("</a>");
     }
-    try h.raw("</header>\n<main class=\"container\">\n");
+    var used: [48]u8 = undefined;
+    try h.raw("</nav>\n<span class=\"usage\">Uploads: ");
+    try h.text(try std.fmt.allocPrint(h.arena, "{d} ({s}", .{ s.upload_count, try format.formatBytes(&used, s.upload_bytes) }));
+    if (s.quota) |quota| {
+        var limit: [48]u8 = undefined;
+        try h.raw(" / ");
+        try h.text(try format.formatBytes(&limit, quota));
+    }
+    try h.raw(")</span>\n<form method=\"post\"");
+    try path(h, ctx, "action", "/logout");
+    try h.raw("><input type=\"hidden\" name=\"csrf\"");
+    try h.attr("value", s.csrf);
+    try h.raw("><button type=\"submit\" class=\"secondary\">Logout</button></form></header>\n<main class=\"container\">\n");
 }
 
-fn end(h: *Html) !void {
+pub fn end(h: *Html) !void {
     try h.raw("</main>\n</body>\n</html>\n");
 }
 
-fn notice(h: *Html, m: Message) !void {
+pub fn notice(h: *Html, m: Message) !void {
     try h.raw(if (m.is_error) "<p class=\"notice-error\" role=\"alert\">" else "<p class=\"notice-info\" role=\"status\">");
     try h.text(m.text);
     try h.raw("</p>\n");
+}
+
+/// The message a redirect asks for (`?done=`). A fixed list: nothing from the query is printed.
+pub fn doneMessage(code: ?[]const u8) ?Message {
+    const c = code orelse return null;
+    const texts = [_]struct { []const u8, []const u8 }{
+        .{ "deleted", "The upload has been deleted." },
+        .{ "deleted_all", "All your uploads have been deleted." },
+        .{ "apikey", "Your API key has been changed." },
+        .{ "saved", "Your preferences have been saved." },
+    };
+    for (texts) |t| if (std.mem.eql(u8, c, t[0])) return .{ .is_error = false, .text = t[1] };
+    return null;
 }
 
 pub fn login(arena: std.mem.Allocator, ctx: Ctx, v: LoginView) Error![]const u8 {
@@ -97,7 +148,8 @@ pub fn account(arena: std.mem.Allocator, ctx: Ctx, v: AccountView) Error![]const
     var size_buf: [32]u8 = undefined;
     const max_size = try format.formatBytes(&size_buf, v.max_upload_bytes);
     var h = Html.init(arena);
-    try begin(&h, ctx, "My Account", v.csrf);
+    try begin(&h, ctx, "My Account", v.signed);
+    if (v.message) |m| try notice(&h, m);
     try h.raw("<article>\n<h2>Welcome to ");
     try h.text(ctx.site_name);
     try h.raw(", ");
@@ -109,7 +161,10 @@ pub fn account(arena: std.mem.Allocator, ctx: Ctx, v: AccountView) Error![]const
     try h.text(v.owner_email);
     try h.raw("</a>.</li>\n<li>Max file size per upload is ");
     try h.text(max_size);
-    try h.raw(".</li>\n<li>Do not upload child porn or malware, you'll be banned without mercy.</li>\n</ul>\n");
+    try h.raw(".</li>\n<li>Do not upload child porn or malware, you'll be banned without mercy.</li>\n");
+    try h.raw("<li>Scripts and third-party integrations are provided for members: <a");
+    try path(&h, ctx, "href", "/u/resources");
+    try h.raw(">Resources</a>.</li>\n</ul>\n");
     try h.raw("<article class=\"notice-error\">\n<h3>WARNING</h3>\n");
     try h.raw("<p>While only members can upload files, all uploads, as well as their original names, are visible to the public if they know (or accidentally find) the URL. ");
     try h.raw("Therefore, <strong>DO NOT</strong> upload anything you consider private as we will not accept any responsibility if it gets leaked. ");
@@ -118,7 +173,20 @@ pub fn account(arena: std.mem.Allocator, ctx: Ctx, v: AccountView) Error![]const
 
     try h.raw("<section>\n<label>API key\n<input id=\"apikey\" class=\"apikey\" type=\"text\" readonly");
     try h.attr("value", v.api_key);
-    try h.raw("></label>\n<div id=\"uploader\" hidden data-upload-url=\"/api/upload\"");
+    try h.raw("></label>\n<form method=\"post\"");
+    try path(&h, ctx, "action", "/u/resetkey");
+    try h.raw("><input type=\"hidden\" name=\"csrf\"");
+    try h.attr("value", v.signed.csrf);
+    try h.raw("><button type=\"submit\" class=\"secondary\">Reset Key</button></form>\n");
+    try h.raw("<p><small>This key allows anyone to upload as you. Do not let anyone else see it.</small></p>\n");
+    try h.raw("<details>\n<summary>API</summary>\n<p><code>POST ");
+    try h.text(v.api_url);
+    try h.raw("</code></p>\n<table><thead><tr><th>Parameter</th><th>Description</th></tr></thead>\n");
+    try h.raw("<tbody><tr><td>key</td><td>Your API key.</td></tr><tr><td>file</td><td>The file to upload.</td></tr></tbody></table>\n<pre>curl -F key=");
+    try h.text(v.api_key);
+    try h.raw(" -F file=@example.png ");
+    try h.text(v.api_url);
+    try h.raw("</pre>\n</details>\n<div id=\"uploader\" hidden data-upload-url=\"/api/upload\"");
     try h.attr("data-max-bytes", try std.fmt.allocPrint(arena, "{d}", .{v.max_upload_bytes}));
     try h.raw(">\n<div id=\"drop\" tabindex=\"0\" role=\"button\">Drag and drop or click to upload files</div>\n");
     try h.raw("<input id=\"files\" type=\"file\" multiple hidden>\n<ul id=\"results\"></ul>\n</div>\n");
@@ -193,7 +261,7 @@ test "paths carry the base prefix" {
     try std.testing.expect(contains(page, "action=\"/z/login\""));
     try std.testing.expect(contains(page, "href=\"/z/assets/app.css\""));
     try std.testing.expect(contains(page, "href=\"/z/assets/favicon.svg\""));
-    const acct = try account(arena_state.allocator(), ctx, .{ .csrf = "T", .user_name = "me", .api_key = "K", .max_upload_bytes = 20_000_000, .owner_name = "O", .owner_email = "o@example.com" });
+    const acct = try account(arena_state.allocator(), ctx, .{ .signed = .{ .csrf = "T" }, .user_name = "me", .api_key = "K", .max_upload_bytes = 20_000_000, .owner_name = "O", .owner_email = "o@example.com" });
     try std.testing.expect(contains(acct, "action=\"/z/logout\""));
     try std.testing.expect(contains(acct, "src=\"/z/assets/upload.js\""));
     // the API and the PHP pages are not under the prefix
@@ -205,7 +273,7 @@ test "account page: key, limit, support contact, logout form; values escaped" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const page = try account(arena_state.allocator(), test_ctx, .{
-        .csrf = "CSRFTOKEN",
+        .signed = .{ .csrf = "CSRFTOKEN" },
         .user_name = "<i>me</i>",
         .api_key = "KEY\"123",
         .max_upload_bytes = 20_000_000,

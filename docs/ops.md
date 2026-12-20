@@ -35,8 +35,8 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
   **nginx の `upstream zup` のポートは `LISTEN` のポートと同じにする**(`deploy/nginx.conf.example` は 8080)。
 - `TRUSTED_PROXIES`(CIDR のカンマ区切り。既定 `127.0.0.0/8,::1`)は、`X-Forwarded-Proto` と `CLIENT_IP_HEADER` を信じる接続元。ここにない接続元のヘッダは無視する。
   `CLIENT_IP_HEADER` の既定は `X-Forwarded-For`(右から見て、信頼リストにない最初の要素を使う)。Docker と Cloudflare の構成は `docs/docker.md`。
-- Web UI(第2段階の 2a。`docs/ops.md` の「Web UI」の節)の設定: `UI_BASE_PATH`(既定は空。共存の間は `/z`)、`PASSWORD_HASH_ROUNDS`(bcrypt のコスト。既定 10、4〜31)、
-  `SESSION_LIFETIME`(セッションのアイドル期限、分。既定 120、1〜1440)、`LOGIN_RATE_LIMIT`(1つの接続元が 60 秒に送れる `POST /login` の回数。既定 20、1〜10000)、`SITE_NAME`(既定 `uPste`)、`OWNER_NAME` / `OWNER_EMAIL`(アカウントのトップのサポート連絡先)。
+- Web UI(第2段階。`docs/ops.md` の「Web UI」の節)の設定: `UI_BASE_PATH`(既定は空。共存の間は `/z`)、`PASSWORD_HASH_ROUNDS`(bcrypt のコスト。既定 10、4〜31)、
+  `SESSION_LIFETIME`(セッションのアイドル期限、分。既定 120、1〜1440)、`LOGIN_RATE_LIMIT`(1つの接続元が 60 秒に送れる `POST /login` の回数。既定 20、1〜10000)、`SITE_NAME`(既定 `uPste`)、`OWNER_NAME` / `OWNER_EMAIL`(アカウントのトップと FAQ の連絡先)、`OWNER_GPG`(脆弱性報告用の公開鍵の URL。`https://` のみ。未設定なら出さない)。
 - zup は**作業ディレクトリの `.env`** も読む(実環境の変数が優先)。`deploy/zup.service` は `WorkingDirectory=/` を指定するので、
   systemd で動かすときに効くのは `EnvironmentFile`(`/etc/zup/zup.env`)だけ。手元で動かすときは、起動するディレクトリに `.env` を置ける。
 - 次の 2 組は手で揃える(自動では検査されない)。
@@ -56,20 +56,23 @@ zup は専用ユーザーで動かす(スキーマは変更しない)。
 CREATE USER 'zup'@'127.0.0.1' IDENTIFIED BY '<password>';
 GRANT SELECT ON upste.users TO 'zup'@'127.0.0.1';
 GRANT SELECT, INSERT, UPDATE, DELETE ON upste.uploads TO 'zup'@'127.0.0.1';
--- Web UI(2a): ログイン時のパスワードの再ハッシュだけ。users の他の列は書けない。
+-- Web UI(2a): ログイン時のパスワードの再ハッシュ。
 GRANT UPDATE (password, updated_at) ON upste.users TO 'zup'@'127.0.0.1';
+-- Web UI(2b): API キーの再発行と、設定の画面。users で書けるのは、ここまでの列(password、apikey、updated_at)だけ。
+GRANT UPDATE (apikey, updated_at) ON upste.users TO 'zup'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE ON upste.preferences TO 'zup'@'127.0.0.1';
 ```
 
-既存の環境で、Web UI を使い始めるときは、最後の `GRANT UPDATE (password, updated_at)` を足す。
+既存の環境で、Web UI を使い始めるときは、`-- Web UI` の3つの `GRANT` を足す。2b の2つを忘れると、アップロードの一覧、設定、API キーの再発行がエラーになる(アップロードと配信には影響しない)。
 
-## Web UI(第2段階の 2a)
+## Web UI(第2段階の 2a と 2b)
 
-設計: `docs/superpowers/specs/2026-12-18-zup-web-ui-2a-design.md`。
+設計: `docs/superpowers/specs/2026-12-18-zup-web-ui-2a-design.md`、`docs/superpowers/specs/2026-12-20-zup-web-ui-2b-design.md`。
 
-- 2a でできること: ログイン、ログアウト、アカウントのトップ(API キーの表示、ブラウザからのアップロード)、所有者の閲覧を数えない処理。
-  **登録、メール確認、承認、パスワードリセット、アップロードの一覧・削除、管理画面は、旧 PHP のまま**(2b〜2d で zup に移す)。
+- できること: ログイン、ログアウト、アカウントのトップ(API キーの表示と再発行、API の説明、ブラウザからのアップロード)、アップロードの一覧と削除、設定(タイムゾーン、1ページの件数)、bash スクリプトの配布、FAQ、所有者の閲覧を数えない処理。
+  **登録、メール確認、承認、パスワードリセット、管理画面は、旧 PHP のまま**(2c と 2d で zup に移す)。API キーを再発行しても、通知のメールは送らない(2d)。
 - **共存の間は `UI_BASE_PATH=/z`** にする。画面は `/z/`、`/z/login`、`/z/assets/...` に出る。ルートの `/`、`/login`、`/u/...`、`/a/...` は PHP のまま。
-  ログインの入口を zup に切り替えると、PHP のままの画面(アップロードの一覧、管理画面)に、PHP のセッションなしで入れなくなるため。
+  ログインの入口を zup に切り替えると、PHP のままの画面(管理画面など)に、PHP のセッションなしで入れなくなるため。
   Traefik は `PathPrefix(`/z/`)` と `Path(`/z`)` を zup に振る(`docs/docker.md`)。最終の切り替え(2d の後)で `UI_BASE_PATH` を空にする。
 - **セッションはプロセスのメモリにある。再起動すると、全員がログインし直す。** 同時に持てるセッションは、1ユーザーあたり 16 件(超えると、そのユーザーの最も長く使っていないものが消える)、全体で 4096 件(満杯なら期限切れを消し、それでも満杯なら、誰のものでも最も長く使っていないものが消える)。
   ログインしていない訪問者の状態は持たない。ログインフォームは、専用の Cookie(HTTPS では `__Host-zup_login`)から作ったトークンを使う。
@@ -91,10 +94,14 @@ GRANT UPDATE (password, updated_at) ON upste.users TO 'zup'@'127.0.0.1';
   セッション Cookie は `HttpOnly; SameSite=Lax`。信頼する接続元が `X-Forwarded-Proto: https` を付けるときは `Secure` も付く。
 - 画面の応答には、`Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; ...` などを付ける。画面は外部のスクリプトや CDN を使わない。
 - **前段のプロキシで、画面の応答の `Referrer-Policy` を `no-referrer` に書き換えない。** ブラウザがフォーム送信に `Origin: null` を付け、zup が 403 で断るので、ログインもログアウトもできなくなる。
+- 削除は、行を消してから、ファイルと旧 PHP のサムネイルを消す。空になったディレクトリは残す。ファイルを消せなくても応答は成功になり、ログに `could not delete` の警告が出る。zup が開かない形の名前の行は、全件削除で行だけが消え、`left the file of a deleted upload` の警告(利用者の ID と名前)が出る。
+- 件数が非常に多い全件削除は、前段のプロキシのタイムアウトで、エラー画面になることがある。接続が切れても zup は削除を続ける(5000 件の削除中に接続を切り、全件が消えることを確認)。一覧を開き直して確認し、残っていれば、もう一度実行する。
+- アップロードの日時は、システムの tzdata(`/usr/share/zoneinfo`)で変換する。将来の切り替えを列挙しない形式(`zic -b slim`)の tzdata では、夏時間のある地域の日時が UTC で表示される(Debian 系と、配布している Docker イメージは、列挙する形式)。
 
 ## ファイルの権限(旧 PHP と共存するために必須)
 
 - zup が作るファイルとディレクトリは、PHP(UI からの削除)と nginx(x-accel)からも触れる必要がある。
+- zup の画面からの削除(2b)では、逆に、PHP が作ったファイルを zup が消す。親ディレクトリへの書き込みが要るので、PHP と同じユーザーで動かすか、PHP が作るディレクトリにもグループの書き込みがあることを確認する。
 - 共有グループ `upste` を作り、zup、PHP-FPM のユーザー、nginx のユーザーを入れる。
 - `deploy/zup.service` の `UMask=0007` により、zup が作るディレクトリは 0770、ファイルは 0660 になる。
 - 既存のディレクトリも `chgrp -R upste` と `chmod -R g+rwX`、`find -type d -exec chmod g+s {} +` で揃える。

@@ -101,6 +101,105 @@ test "users: updatePassword writes the hash and the time, and zup may change not
     try testing.expectError(error.QueryFailed, db.execRaw("INSERT INTO users (name, email, apikey, password) VALUES ('n', 'n@example.com', 'KEYN', 'x')"));
 }
 
+test "uploads: stats, the list's order, lookup by owner, deletion and batches" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    try root.execRaw("INSERT INTO uploads (user_id, hash, name, size, original_name, original_hash, created_at, views) VALUES " ++
+        "(1, 'h', 'old.png', 10, 'old.png', 'a', '2016-01-01 00:00:00', 5), " ++
+        "(1, 'h', 'new.png', 20, '新しい.png', 'b', '2026-12-20 12:00:00', 0), " ++
+        "(1, 'h', 'nul.png', 30, 'nul.png', 'c', NULL, 0), " ++
+        "(2, 'h', 'oth.png', 40, 'oth.png', 'd', '2026-01-01 00:00:00', 0)");
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    try testing.expectEqual(model.UploadStats{ .count = 3, .bytes = 60 }, try db.userUploadStats(1));
+    try testing.expectEqual(model.UploadStats{ .count = 0, .bytes = 0 }, try db.userUploadStats(3));
+
+    const rows = try db.listUploads(a, 1, 10, 0);
+    try testing.expectEqual(@as(usize, 3), rows.len);
+    try testing.expectEqualStrings("new.png", rows[0].name);
+    try testing.expectEqualStrings("新しい.png", rows[0].original_name);
+    try testing.expectEqual(@as(?i64, 1797768000), rows[0].created);
+    try testing.expectEqualStrings("old.png", rows[1].name);
+    try testing.expectEqual(@as(?i64, 1451606400), rows[1].created);
+    try testing.expectEqual(@as(u64, 5), rows[1].views);
+    try testing.expectEqual(@as(u64, 10), rows[1].size);
+    try testing.expectEqual(@as(?i64, null), rows[2].created);
+    const second = try db.listUploads(a, 1, 1, 1);
+    try testing.expectEqual(@as(usize, 1), second.len);
+    try testing.expectEqualStrings("old.png", second[0].name);
+
+    const new = (try db.findUploadByName(a, 1, "new.png")).?;
+    try testing.expectEqualStrings("新しい.png", new.original_name);
+    try testing.expect((try db.findUploadByName(a, 1, "oth.png")) == null);
+    try testing.expect((try db.findUploadByName(a, 1, "NEW.png")) == null);
+    try testing.expect((try db.findUploadByName(a, 1, "new.png' OR '1'='1")) == null);
+
+    const max = try db.maxUploadId(1);
+    try testing.expectEqual(@as(u64, 0), try db.maxUploadId(3));
+    const batch = try db.listUploadsBetween(a, 1, 0, max, 2);
+    try testing.expectEqual(@as(usize, 2), batch.len);
+    try testing.expectEqualStrings("old.png", batch[0].name);
+    const rest = try db.listUploadsBetween(a, 1, batch[1].id, max, 2);
+    try testing.expectEqual(@as(usize, 1), rest.len);
+    try testing.expectEqualStrings("nul.png", rest[0].name);
+
+    try db.deleteUpload(new.id, 2); // not the owner: nothing happens
+    try testing.expect((try db.findUploadByName(a, 1, "new.png")) != null);
+    try db.deleteUpload(new.id, 1);
+    try testing.expect((try db.findUploadByName(a, 1, "new.png")) == null);
+}
+
+test "preferences and API keys: exactly the grants of spec 2b" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const now = "2026-12-20 01:02:03";
+
+    try testing.expect((try db.findPreferences(a, 1)) == null);
+    try db.savePreferences(1, "Asia/Tokyo", 9, now);
+    const saved = (try db.findPreferences(a, 1)).?;
+    try testing.expectEqualStrings("Asia/Tokyo", saved.timezone);
+    try testing.expectEqual(@as(i64, 9), saved.pagination_items);
+    try db.savePreferences(1, "UTC", 4, now);
+    try testing.expectEqualStrings("UTC", (try db.findPreferences(a, 1)).?.timezone);
+    try db.savePreferences(1, "UTC", 4, now); // an unchanged save must not fail
+
+    const key: [64]u8 = @splat('k');
+    try db.updateApiKey(1, &key, now);
+    try testing.expect((try db.findUserByApiKey(a, &key)) != null);
+    try testing.expect((try db.findUserByApiKey(a, "KEY1")) == null);
+    try testing.expectError(error.DuplicateName, db.updateApiKey(3, "KEY2", now));
+
+    try testing.expectError(error.QueryFailed, db.execRaw("DELETE FROM preferences WHERE user_id = 1"));
+    try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET email = 'x@example.com' WHERE id = 1"));
+}
+
+test "preferences: of duplicate rows, the one updated last is read" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    // The older row first: without an order the server hands out rows as they were inserted.
+    try root.execRaw("INSERT INTO preferences (user_id, timezone, pagination_items, updated_at) VALUES (1, 'Asia/Tokyo', 9, '2016-01-01 00:00:00')");
+    try root.execRaw("INSERT INTO preferences (user_id, timezone, pagination_items, updated_at) VALUES (1, 'UTC', 4, '2020-01-01 00:00:00')");
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const read = (try db.findPreferences(arena_state.allocator(), 1)).?;
+    try testing.expectEqualStrings("UTC", read.timezone);
+    try testing.expectEqual(@as(i64, 4), read.pagination_items);
+}
+
 test "uploads: full lifecycle and duplicate names" {
     var root = try connectAs("root", "zup-test-root");
     defer root.deinit();

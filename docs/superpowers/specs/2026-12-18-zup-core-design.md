@@ -31,7 +31,7 @@
 - 画像処理(サムネイル生成、EXIF 除去)。画像も他のファイルと同様に、受け取ったまま保存する。
 - セッション、Web UI、メール送信、reCAPTCHA
 - API キーのハッシュ化(複数のシステムが同じ列を読むため、変えるなら別段階で扱う)
-- `sessions` / `jobs` / `failed_jobs` / `preferences` / `password_resets` テーブルへのアクセス
+- `sessions` / `jobs` / `failed_jobs` / `preferences` / `password_resets` テーブルへのアクセス(`preferences` は、第2段階の 2b で読み書きするようになった: `2026-12-20-zup-web-ui-2b-design.md`)
 
 ## 3. 前提と制約
 
