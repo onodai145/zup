@@ -128,6 +128,27 @@ pub const Response = struct {
     }
 };
 
+/// A signed-in request on its way to a page under `/u`.
+pub const Viewer = struct { user: model.LoginUser, csrf: []const u8 };
+
+/// The pages under `/u` (2b spec, section 3).
+const Route = union(enum) {
+    home_alias,
+
+    const Methods = enum { get, post, both };
+
+    fn methods(self: Route) Methods {
+        return switch (self) {
+            .home_alias => .get,
+        };
+    }
+};
+
+fn route(rel: []const u8) ?Route {
+    if (std.mem.eql(u8, rel, "/u")) return .home_alias;
+    return null;
+}
+
 /// What the UI keeps in memory. Created once at startup.
 pub const State = struct {
     sessions: session.Store,
@@ -210,7 +231,7 @@ pub fn matches(cfg: *const Config, path: []const u8) bool {
     const rel = relative(cfg.ui_base_path, path) orelse return false;
     if (cfg.ui_base_path.len > 0) return true;
     return std.mem.eql(u8, rel, "/") or std.mem.eql(u8, rel, "/login") or std.mem.eql(u8, rel, "/logout") or
-        std.mem.startsWith(u8, rel, "/assets/");
+        std.mem.startsWith(u8, rel, "/assets/") or std.mem.eql(u8, rel, "/u") or std.mem.startsWith(u8, rel, "/u/");
 }
 
 fn newCookie(arena: Allocator, name: []const u8, value: []const u8, secure: bool) Allocator.Error![]const u8 {
@@ -240,6 +261,8 @@ pub fn Ui(comptime Db: type) type {
         db: *Db,
         io: Io,
         state: *State,
+        /// STORAGE_PATH: deletions remove files below it.
+        root: Io.Dir,
 
         /// Errors are the database's (and out-of-memory): the caller turns them into a 503 / 500.
         pub fn handle(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
@@ -262,10 +285,48 @@ pub fn Ui(comptime Db: type) type {
                 if (req.method != .GET and req.method != .HEAD) return methodNotAllowed("GET, HEAD");
                 return self.asset(arena, req, rel["/assets/".len..]);
             }
+            if (route(rel)) |r| return self.signedRoute(arena, req, r, now_ms);
+            return self.notFound(arena);
+        }
+
+        /// The pages under `/u`: every one needs a session, and every POST the Origin and the token.
+        fn signedRoute(self: Self, arena: Allocator, req: Request, r: Route, now_ms: i64) !Response {
+            const get = req.method == .GET or req.method == .HEAD;
+            const post = req.method == .POST;
+            switch (r.methods()) {
+                .get => if (!get) return methodNotAllowed("GET, HEAD"),
+                .post => if (!post) return methodNotAllowed("POST"),
+                .both => if (!get and !post) return methodNotAllowed("GET, HEAD, POST"),
+            }
+            const a = try self.authenticate(arena, req, now_ms);
+            if (a.user == null) return self.toLogin(arena, a, req.secure);
+            if (post) {
+                const s = a.session.?;
+                if (!csrf.originOk(req.origin, req.host)) return self.forbidden(arena, .{}, req.secure);
+                if (!csrf.tokenMatches(&s.csrf, try forms.field(arena, req.body, "csrf"))) return self.forbidden(arena, .{}, req.secure);
+            }
+            return switch (r) {
+                .home_alias => self.redirect(arena, .see_other, "/"),
+            };
+        }
+
+        pub fn notFound(self: Self, arena: Allocator) !Response {
             return self.problem(arena, .not_found, "Not Found", "There is nothing here.");
         }
 
-        fn ctx(self: Self) pages.Ctx {
+        /// What the header of this user's pages shows.
+        pub fn signed(self: Self, v: Viewer) !pages.Signed {
+            const stats = try self.db.userUploadStats(v.user.id);
+            const privileged = v.user.admin or v.user.id == 1;
+            return .{
+                .csrf = v.csrf,
+                .upload_count = stats.count,
+                .upload_bytes = stats.bytes,
+                .quota = if (self.cfg.user_storage_quota > 0 and !privileged) self.cfg.user_storage_quota else null,
+            };
+        }
+
+        pub fn ctx(self: Self) pages.Ctx {
             return .{ .site_name = self.cfg.site_name, .base = self.cfg.ui_base_path };
         }
 
@@ -277,7 +338,7 @@ pub fn Ui(comptime Db: type) type {
             return .{ .status = status, .body = try pages.problem(arena, self.ctx(), title, text) };
         }
 
-        fn redirect(self: Self, arena: Allocator, status: http.Status, suffix: []const u8) !Response {
+        pub fn redirect(self: Self, arena: Allocator, status: http.Status, suffix: []const u8) !Response {
             return .{ .status = status, .location = try std.fmt.allocPrint(arena, "{s}{s}", .{ self.cfg.ui_base_path, suffix }) };
         }
 
@@ -334,8 +395,9 @@ pub fn Ui(comptime Db: type) type {
             const a = try self.authenticate(arena, req, now_ms);
             const user = a.user orelse return self.toLogin(arena, a, req.secure);
             const s = a.session.?;
+            const viewer: Viewer = .{ .user = user, .csrf = try arena.dupe(u8, &s.csrf) };
             return .{ .body = try pages.account(arena, self.ctx(), .{
-                .csrf = &s.csrf,
+                .signed = try self.signed(viewer),
                 .user_name = user.name,
                 .api_key = user.apikey,
                 .max_upload_bytes = self.cfg.per_upload_limit,
@@ -493,107 +555,14 @@ pub fn Ui(comptime Db: type) type {
 // ---- tests -----------------------------------------------------------------------------------
 
 const testing = std.testing;
-const FakeDb = @import("../fake_db.zig").FakeDb;
-
-const t0: i64 = 1_800_000_000_000;
-const host = "files.example.com";
-
-/// A user "me@example.com" (id 7, password "correct horse") behind the handler, at bcrypt cost 4.
-const Fx = struct {
-    arena_state: std.heap.ArenaAllocator,
-    db: FakeDb,
-    cfg: Config,
-    state: State,
-    hash: password.Hash,
-
-    fn setup(self: *Fx, base: []const u8) !void {
-        self.arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-        self.db = FakeDb.init(testing.allocator);
-        self.cfg = .{
-            .db_host = "",
-            .db_port = 3306,
-            .db_database = "",
-            .db_username = "",
-            .db_password = "",
-            .upload_url = "https://files.example.com/",
-            .upload_host = "files.example.com",
-            .slug_length = 3,
-            .per_upload_limit = 20_000_000,
-            .user_storage_quota = 0,
-            .require_user_approval = true,
-            .require_email_verification = true,
-            .sendfile = .none,
-            .storage_path = "",
-            .listen_host = "127.0.0.1",
-            .listen_port = 8080,
-            .ui_base_path = base,
-            .password_hash_rounds = 4,
-        };
-        self.state = try State.init(testing.allocator, testing.io, &self.cfg);
-        self.hash = try password.hash(testing.io, "correct horse", 4);
-        try self.db.addLogin(.{ .id = 7, .name = "me", .email = "me@example.com", .apikey = "APIKEY7", .password = &self.hash });
-    }
-
-    fn deinit(self: *Fx) void {
-        self.state.deinit();
-        self.db.deinit();
-        self.arena_state.deinit();
-    }
-
-    fn call(self: *Fx, req: Request, now_ms: i64) !Response {
-        const ui: Ui(FakeDb) = .{ .cfg = &self.cfg, .db = &self.db, .io = testing.io, .state = &self.state };
-        return ui.handle(self.arena_state.allocator(), req, now_ms);
-    }
-
-    fn get(self: *Fx, path: []const u8, cookie: ?[]const u8, now_ms: i64) !Response {
-        return self.call(.{ .method = .GET, .path = path, .host = host, .cookie = cookie, .client_ip = "203.0.113.5" }, now_ms);
-    }
-
-    fn post(self: *Fx, path: []const u8, body: []const u8, cookie: ?[]const u8, now_ms: i64) !Response {
-        return self.call(.{ .method = .POST, .path = path, .host = host, .cookie = cookie, .body = body, .client_ip = "203.0.113.5" }, now_ms);
-    }
-
-    /// A fresh login page: the cookie of its form (as the browser sends it back) and the token.
-    fn loginPage(self: *Fx, path: []const u8, now_ms: i64) !struct { cookie: []const u8, token: []const u8 } {
-        const r = try self.get(path, null, now_ms);
-        try testing.expectEqual(http.Status.ok, r.status);
-        return .{ .cookie = cookiePair(r.set_login_cookie.?), .token = tokenIn(r.body) };
-    }
-
-    fn form(self: *Fx, token: []const u8, email: []const u8, pw: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(self.arena_state.allocator(), "csrf={s}&email={s}&password={s}", .{ token, email, pw });
-    }
-
-    /// A complete sign-in; returns the cookie header of the new session.
-    fn signIn(self: *Fx, now_ms: i64) ![]const u8 {
-        const page = try self.loginPage("/login", now_ms);
-        const r = try self.post("/login", try self.form(page.token, "me%40example.com", "correct+horse"), page.cookie, now_ms);
-        try testing.expectEqual(http.Status.see_other, r.status);
-        return cookiePair(r.set_cookie.?);
-    }
-};
-
-/// `zup_session=ID; Path=...` -> `zup_session=ID`
-fn cookiePair(set_cookie: []const u8) []const u8 {
-    return set_cookie[0..std.mem.indexOfScalar(u8, set_cookie, ';').?];
-}
-
-fn tokenIn(page: []const u8) []const u8 {
-    const marker = "name=\"csrf\" value=\"";
-    const start = std.mem.indexOf(u8, page, marker).? + marker.len;
-    return page[start .. start + session.id_len];
-}
-
-/// The token with its first character changed: same length, certainly not the same.
-fn wrongToken(arena: Allocator, token: []const u8) ![]const u8 {
-    const out = try arena.dupe(u8, token);
-    out[0] = if (out[0] == 'A') 'B' else 'A';
-    return out;
-}
-
-fn has(hay: []const u8, needle: []const u8) bool {
-    return std.mem.indexOf(u8, hay, needle) != null;
-}
+const fixture = @import("ui_fixture.zig");
+const Fx = fixture.Fx;
+const t0 = fixture.t0;
+const host = fixture.host;
+const cookiePair = fixture.cookiePair;
+const tokenIn = fixture.tokenIn;
+const wrongToken = fixture.wrongToken;
+const has = fixture.has;
 
 test "matches: with a prefix everything below it, without one only the UI's own paths" {
     var c: Config = undefined;
@@ -610,6 +579,11 @@ test "matches: with a prefix everything below it, without one only the UI's own 
     try testing.expect(matches(&c, "/login"));
     try testing.expect(matches(&c, "/logout"));
     try testing.expect(matches(&c, "/assets/app.css"));
+    try testing.expect(matches(&c, "/u"));
+    try testing.expect(matches(&c, "/u/uploads"));
+    try testing.expect(matches(&c, "/u/uploads/abc.png/delete"));
+    try testing.expect(!matches(&c, "/ux"));
+    try testing.expect(!matches(&c, "/u.png"));
     try testing.expect(!matches(&c, "/abc.png"));
     try testing.expect(!matches(&c, "/api/upload"));
     try testing.expect(!matches(&c, "/loginx"));
@@ -1392,4 +1366,40 @@ test "ownerIsViewing: only a live signed-in session of that very user" {
     try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 1, twice, 7));
     // after the idle time it ends
     try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 200 * 60_000, cookie, 7));
+}
+
+test "the /u pages need a session, and /u itself leads to the account page" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const anonymous = try fx.get("/u", null, t0);
+    try testing.expectEqual(http.Status.see_other, anonymous.status);
+    try testing.expectEqualStrings("/login", anonymous.location.?);
+    const me = try fx.signIn(t0);
+    const r = try fx.get("/u", me, t0);
+    try testing.expectEqual(http.Status.see_other, r.status);
+    try testing.expectEqualStrings("/", r.location.?);
+    try testing.expectEqual(http.Status.method_not_allowed, (try fx.post("/u", "", me, t0)).status);
+}
+
+test "the signed-in header: links, count and usage; the quota only for ordinary users" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    fx.cfg.user_storage_quota = 100_000_000;
+    try fx.db.seedUploadAt(7, "aaa.png", "a.png", 1000, 1);
+    try fx.db.seedUploadAt(7, "bbb.png", "b.png", 2500, 2);
+    try fx.db.seedUploadAt(8, "ccc.png", "c.png", 9000, 3);
+    const page = try fx.loginPage("/z/login", t0);
+    const signed_in = try fx.post("/z/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0);
+    const me = cookiePair(signed_in.set_cookie.?);
+    const r = try fx.get("/z/", me, t0);
+    try testing.expect(has(r.body, "Uploads: 2 (3.5 KB / 100 MB)"));
+    try testing.expect(has(r.body, "href=\"/z/u/uploads\""));
+    try testing.expect(has(r.body, "href=\"/z/u/resources\""));
+    try testing.expect(has(r.body, "href=\"/z/u/faq\""));
+    try testing.expect(has(r.body, "href=\"/z/u/preferences\""));
+    fx.db.logins.items[0].admin = true;
+    const admin = try fx.get("/z/", me, t0);
+    try testing.expect(has(admin.body, "Uploads: 2 (3.5 KB)"));
 }

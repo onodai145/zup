@@ -194,7 +194,7 @@ pub fn App(comptime Db: type) type {
             // An unread body (a GET that carries one) must not be taken for the next request.
             const body_consumed = method == .POST or !has_body;
 
-            const handler: ui.Ui(Db) = .{ .cfg = self.cfg, .db = self.db, .io = self.io, .state = self.ui };
+            const handler: ui.Ui(Db) = .{ .cfg = self.cfg, .db = self.db, .io = self.io, .state = self.ui, .root = self.root };
             const now_ms: i64 = Io.Timestamp.now(self.io, .real).toMilliseconds();
             const resp = handler.handle(arena, .{
                 .method = method,

@@ -10,3 +10,5 @@ header.site button { margin: 0; width: auto; }
 #results li { margin-bottom: 0.75rem; word-break: break-all; }
 #results progress { margin: 0.25rem 0 0; }
 .apikey { font-family: var(--pico-font-family-monospace, monospace); }
+header.site .site-nav { display: flex; gap: 1rem; flex-wrap: wrap; }
+header.site .usage { font-size: 0.875rem; }

@@ -16,6 +16,15 @@ pub const Message = struct {
     text: []const u8,
 };
 
+/// What the header of a signed-in page shows.
+pub const Signed = struct {
+    csrf: []const u8,
+    upload_count: u64 = 0,
+    upload_bytes: u64 = 0,
+    /// Null: no limit applies to this user.
+    quota: ?u64 = null,
+};
+
 pub const LoginView = struct {
     csrf: []const u8,
     /// Shown again after a failed attempt.
@@ -24,7 +33,7 @@ pub const LoginView = struct {
 };
 
 pub const AccountView = struct {
-    csrf: []const u8,
+    signed: Signed,
     user_name: []const u8,
     api_key: []const u8,
     max_upload_bytes: u64,
@@ -32,14 +41,14 @@ pub const AccountView = struct {
     owner_email: []const u8,
 };
 
-const Error = std.mem.Allocator.Error || std.fmt.BufPrintError;
+pub const Error = std.mem.Allocator.Error || std.fmt.BufPrintError;
 
-fn path(h: *Html, ctx: Ctx, name: []const u8, suffix: []const u8) !void {
+pub fn path(h: *Html, ctx: Ctx, name: []const u8, suffix: []const u8) !void {
     try h.attr(name, try std.fmt.allocPrint(h.arena, "{s}{s}", .{ ctx.base, suffix }));
 }
 
-/// `csrf` non-null: the visitor is signed in and the header carries the logout form.
-fn begin(h: *Html, ctx: Ctx, title: []const u8, csrf: ?[]const u8) !void {
+/// `signed` non-null: the header carries the links, the usage and the logout form.
+pub fn begin(h: *Html, ctx: Ctx, title: []const u8, signed: ?Signed) Error!void {
     try h.raw("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     try h.raw("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>");
     try h.text(title);
@@ -52,23 +61,49 @@ fn begin(h: *Html, ctx: Ctx, title: []const u8, csrf: ?[]const u8) !void {
     try h.raw(">\n<link rel=\"icon\" type=\"image/svg+xml\"");
     try path(h, ctx, "href", "/assets/favicon.svg");
     try h.raw(">\n</head>\n<body>\n<header class=\"container site\"><strong>");
+    const s = signed orelse {
+        try h.text(ctx.site_name);
+        try h.raw("</strong></header>\n<main class=\"container\">\n");
+        return;
+    };
+    try h.raw("<a");
+    try path(h, ctx, "href", "/");
+    try h.raw(">");
     try h.text(ctx.site_name);
-    try h.raw("</strong>");
-    if (csrf) |token| {
-        try h.raw("<form method=\"post\"");
-        try path(h, ctx, "action", "/logout");
-        try h.raw("><input type=\"hidden\" name=\"csrf\"");
-        try h.attr("value", token);
-        try h.raw("><button type=\"submit\" class=\"secondary\">Logout</button></form>");
+    try h.raw("</a></strong>\n<nav class=\"site-nav\">");
+    const links = [_]struct { []const u8, []const u8 }{
+        .{ "/u/uploads", "My Uploads" },
+        .{ "/u/resources", "Resources" },
+        .{ "/u/faq", "FAQ" },
+        .{ "/u/preferences", "Preferences" },
+    };
+    for (links) |link| {
+        try h.raw("<a");
+        try path(h, ctx, "href", link[0]);
+        try h.raw(">");
+        try h.text(link[1]);
+        try h.raw("</a>");
     }
-    try h.raw("</header>\n<main class=\"container\">\n");
+    var used: [48]u8 = undefined;
+    try h.raw("</nav>\n<span class=\"usage\">Uploads: ");
+    try h.text(try std.fmt.allocPrint(h.arena, "{d} ({s}", .{ s.upload_count, try format.formatBytes(&used, s.upload_bytes) }));
+    if (s.quota) |quota| {
+        var limit: [48]u8 = undefined;
+        try h.raw(" / ");
+        try h.text(try format.formatBytes(&limit, quota));
+    }
+    try h.raw(")</span>\n<form method=\"post\"");
+    try path(h, ctx, "action", "/logout");
+    try h.raw("><input type=\"hidden\" name=\"csrf\"");
+    try h.attr("value", s.csrf);
+    try h.raw("><button type=\"submit\" class=\"secondary\">Logout</button></form></header>\n<main class=\"container\">\n");
 }
 
-fn end(h: *Html) !void {
+pub fn end(h: *Html) !void {
     try h.raw("</main>\n</body>\n</html>\n");
 }
 
-fn notice(h: *Html, m: Message) !void {
+pub fn notice(h: *Html, m: Message) !void {
     try h.raw(if (m.is_error) "<p class=\"notice-error\" role=\"alert\">" else "<p class=\"notice-info\" role=\"status\">");
     try h.text(m.text);
     try h.raw("</p>\n");
@@ -97,7 +132,7 @@ pub fn account(arena: std.mem.Allocator, ctx: Ctx, v: AccountView) Error![]const
     var size_buf: [32]u8 = undefined;
     const max_size = try format.formatBytes(&size_buf, v.max_upload_bytes);
     var h = Html.init(arena);
-    try begin(&h, ctx, "My Account", v.csrf);
+    try begin(&h, ctx, "My Account", v.signed);
     try h.raw("<article>\n<h2>Welcome to ");
     try h.text(ctx.site_name);
     try h.raw(", ");
@@ -193,7 +228,7 @@ test "paths carry the base prefix" {
     try std.testing.expect(contains(page, "action=\"/z/login\""));
     try std.testing.expect(contains(page, "href=\"/z/assets/app.css\""));
     try std.testing.expect(contains(page, "href=\"/z/assets/favicon.svg\""));
-    const acct = try account(arena_state.allocator(), ctx, .{ .csrf = "T", .user_name = "me", .api_key = "K", .max_upload_bytes = 20_000_000, .owner_name = "O", .owner_email = "o@example.com" });
+    const acct = try account(arena_state.allocator(), ctx, .{ .signed = .{ .csrf = "T" }, .user_name = "me", .api_key = "K", .max_upload_bytes = 20_000_000, .owner_name = "O", .owner_email = "o@example.com" });
     try std.testing.expect(contains(acct, "action=\"/z/logout\""));
     try std.testing.expect(contains(acct, "src=\"/z/assets/upload.js\""));
     // the API and the PHP pages are not under the prefix
@@ -205,7 +240,7 @@ test "account page: key, limit, support contact, logout form; values escaped" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const page = try account(arena_state.allocator(), test_ctx, .{
-        .csrf = "CSRFTOKEN",
+        .signed = .{ .csrf = "CSRFTOKEN" },
         .user_name = "<i>me</i>",
         .api_key = "KEY\"123",
         .max_upload_bytes = 20_000_000,
