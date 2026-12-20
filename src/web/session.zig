@@ -181,7 +181,8 @@ pub const Store = struct {
     }
 };
 
-fn randomToken(io: Io) !Token {
+/// 32 random bytes in the shape of ids and tokens.
+pub fn randomToken(io: Io) !Token {
     var raw: [32]u8 = undefined;
     try io.randomSecure(&raw);
     var out: Token = undefined;
@@ -195,17 +196,35 @@ fn keyOf(id: *const Id) [32]u8 {
     return k;
 }
 
-/// The store key for a cookie value; null unless it has the exact shape `create` produces.
-fn keyFromCookie(id: []const u8) ?[32]u8 {
-    if (id.len != id_len) return null;
-    for (id) |ch| {
-        if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_') return null;
+/// Has `value` the exact shape `randomToken` makes?
+pub fn isWellFormed(value: []const u8) bool {
+    if (value.len != id_len) return false;
+    for (value) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_') return false;
     }
+    return true;
+}
+
+/// The store key for a cookie value; null unless it has the shape of an id.
+fn keyFromCookie(id: []const u8) ?[32]u8 {
+    if (!isWellFormed(id)) return null;
     return keyOf(id[0..id_len]);
 }
 
 const no_fp = std.mem.zeroes([32]u8);
 const idle: i64 = 120 * 60 * 1000;
+
+test "isWellFormed accepts exactly the shape randomToken makes" {
+    const t = try randomToken(std.testing.io);
+    try std.testing.expect(isWellFormed(&t));
+    try std.testing.expect(!std.mem.eql(u8, &t, &(try randomToken(std.testing.io))));
+    try std.testing.expect(!isWellFormed(""));
+    try std.testing.expect(!isWellFormed(t[0..42]));
+    try std.testing.expect(!isWellFormed(t ++ "A"));
+    var bad = t;
+    bad[7] = '=';
+    try std.testing.expect(!isWellFormed(&bad));
+}
 
 test "create then lookup returns the session; ids and tokens are random and distinct" {
     const io = std.testing.io;
