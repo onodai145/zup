@@ -1,5 +1,6 @@
-//! Login attempt limiter (2a spec, section 6, step 4): at most `max_attempts` failures per
-//! (email, client address) in a window of `window_ms`, like Laravel's ThrottlesLogins.
+//! Login attempt limiter (2a spec, section 6, step 4): at most `max_attempts` failed attempts per
+//! (email, client address) in a window of `window_ms`, like Laravel's ThrottlesLogins. An attempt
+//! is counted when it starts, not when it fails, so attempts still in flight count as well.
 //! Process-local and bounded: keys are SHA-256 digests, so memory does not depend on input size.
 const std = @import("std");
 const Io = std.Io;
@@ -39,34 +40,41 @@ pub const Limiter = struct {
         self.map.deinit(self.gpa);
     }
 
-    /// Seconds until attempts are allowed again, or null when this key may try now.
-    pub fn retryAfter(self: *Limiter, io: Io, now_ms: i64, key: Key) ?u32 {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const e = self.map.get(key) orelse return null;
-        const end = e.start_ms + window_ms;
-        if (now_ms >= end or e.count < max_attempts) return null;
-        const left_ms: u64 = @intCast(end - now_ms);
-        return @intCast(@max(1, (left_ms + 999) / 1000));
-    }
-
-    /// Records one failed attempt.
-    pub fn fail(self: *Limiter, io: Io, now_ms: i64, key: Key) void {
+    /// Counts one attempt and returns null when this key may try now. When the limit is already
+    /// reached nothing is counted, and the result is the seconds until attempts are allowed again.
+    /// Checking and counting are one step, so parallel attempts cannot pass the limit together.
+    pub fn tryAcquire(self: *Limiter, io: Io, now_ms: i64, key: Key) ?u32 {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.map.getPtr(key)) |e| {
-            if (now_ms < e.start_ms + window_ms) {
-                e.count +|= 1;
-                return;
+            const end = e.start_ms + window_ms;
+            if (now_ms >= end) {
+                e.* = .{ .count = 1, .start_ms = now_ms };
+                return null;
             }
-            e.* = .{ .count = 1, .start_ms = now_ms };
-            return;
+            if (e.count < max_attempts) {
+                e.count += 1;
+                return null;
+            }
+            const left_ms: u64 = @intCast(end - now_ms);
+            return @intCast(@max(1, (left_ms + 999) / 1000));
         }
         if (self.map.count() >= max_entries) {
             self.sweep(now_ms);
-            if (self.map.count() >= max_entries) return;
+            if (self.map.count() >= max_entries) return null;
         }
         self.map.put(self.gpa, key, .{ .count = 1, .start_ms = now_ms }) catch {};
+        return null;
+    }
+
+    /// Gives back an attempt that turned out not to be a failed one (the database was away, or the
+    /// password was right and the account may not sign in).
+    pub fn release(self: *Limiter, io: Io, key: Key) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const e = self.map.getPtr(key) orelse return;
+        e.count -|= 1;
+        if (e.count == 0) _ = self.map.remove(key);
     }
 
     /// A successful login clears the key.
@@ -86,20 +94,19 @@ pub const Limiter = struct {
 
 fn failTimes(l: *Limiter, n: u32, now_ms: i64, key: Key) void {
     var i: u32 = 0;
-    while (i < n) : (i += 1) l.fail(std.testing.io, now_ms, key);
+    while (i < n) : (i += 1) _ = l.tryAcquire(std.testing.io, now_ms, key);
 }
 
-test "five failures lock the key until the window ends" {
+test "five attempts, then the key is locked until the window ends" {
     const io = std.testing.io;
     var l = Limiter.init(std.testing.allocator);
     defer l.deinit();
     const k = keyFor("me@example.com", "1.2.3.4");
     failTimes(&l, 4, 1000, k);
-    try std.testing.expect(l.retryAfter(io, 1000, k) == null);
-    l.fail(io, 2000, k);
-    try std.testing.expectEqual(@as(?u32, 59), l.retryAfter(io, 2000, k)); // window began at 1000
-    try std.testing.expectEqual(@as(?u32, 1), l.retryAfter(io, 60_999, k));
-    try std.testing.expect(l.retryAfter(io, 61_000, k) == null);
+    try std.testing.expect(l.tryAcquire(io, 2000, k) == null); // the fifth
+    try std.testing.expectEqual(@as(?u32, 59), l.tryAcquire(io, 2000, k)); // window began at 1000
+    try std.testing.expectEqual(@as(?u32, 1), l.tryAcquire(io, 60_999, k)); // refusals do not extend it
+    try std.testing.expect(l.tryAcquire(io, 61_000, k) == null);
 }
 
 test "the window restarts after it ends" {
@@ -108,13 +115,10 @@ test "the window restarts after it ends" {
     defer l.deinit();
     const k = keyFor("me@example.com", "1.2.3.4");
     failTimes(&l, 5, 0, k);
-    try std.testing.expect(l.retryAfter(io, 1, k) != null);
-    l.fail(io, 70_000, k); // expired: starts over at one failure
-    try std.testing.expect(l.retryAfter(io, 70_001, k) == null);
-    failTimes(&l, 3, 70_002, k);
-    try std.testing.expect(l.retryAfter(io, 70_003, k) == null);
-    l.fail(io, 70_004, k);
-    try std.testing.expect(l.retryAfter(io, 70_005, k) != null);
+    try std.testing.expect(l.tryAcquire(io, 1, k) != null);
+    try std.testing.expect(l.tryAcquire(io, 70_000, k) == null); // expired: starts over at one
+    failTimes(&l, 4, 70_002, k);
+    try std.testing.expect(l.tryAcquire(io, 70_005, k) != null);
 }
 
 test "success clears the key" {
@@ -123,9 +127,24 @@ test "success clears the key" {
     defer l.deinit();
     const k = keyFor("me@example.com", "1.2.3.4");
     failTimes(&l, 5, 0, k);
-    try std.testing.expect(l.retryAfter(io, 1, k) != null);
+    try std.testing.expect(l.tryAcquire(io, 1, k) != null);
     l.succeed(io, k);
-    try std.testing.expect(l.retryAfter(io, 1, k) == null);
+    try std.testing.expect(l.tryAcquire(io, 1, k) == null);
+}
+
+test "release gives one attempt back and forgets a key with none left" {
+    const io = std.testing.io;
+    var l = Limiter.init(std.testing.allocator);
+    defer l.deinit();
+    const k = keyFor("me@example.com", "1.2.3.4");
+    l.release(io, k); // unknown key: nothing happens
+    failTimes(&l, 1, 0, k);
+    l.release(io, k);
+    try std.testing.expectEqual(@as(usize, 0), l.map.count());
+    failTimes(&l, 5, 0, k);
+    l.release(io, k);
+    try std.testing.expect(l.tryAcquire(io, 1, k) == null);
+    try std.testing.expect(l.tryAcquire(io, 1, k) != null);
 }
 
 test "email case is ignored, address and email separate keys" {
@@ -133,14 +152,14 @@ test "email case is ignored, address and email separate keys" {
     var l = Limiter.init(std.testing.allocator);
     defer l.deinit();
     failTimes(&l, 5, 0, keyFor("Me@Example.COM", "1.2.3.4"));
-    try std.testing.expect(l.retryAfter(io, 1, keyFor("me@example.com", "1.2.3.4")) != null);
-    try std.testing.expect(l.retryAfter(io, 1, keyFor("me@example.com", "1.2.3.5")) == null);
-    try std.testing.expect(l.retryAfter(io, 1, keyFor("you@example.com", "1.2.3.4")) == null);
+    try std.testing.expect(l.tryAcquire(io, 1, keyFor("me@example.com", "1.2.3.4")) != null);
+    try std.testing.expect(l.tryAcquire(io, 1, keyFor("me@example.com", "1.2.3.5")) == null);
+    try std.testing.expect(l.tryAcquire(io, 1, keyFor("you@example.com", "1.2.3.4")) == null);
     // the separator keeps ("ab", "c") apart from ("a", "bc")
     try std.testing.expect(!std.mem.eql(u8, &keyFor("ab", "c"), &keyFor("a", "bc")));
 }
 
-test "memory is bounded: at the cap new failures are dropped until entries expire" {
+test "memory is bounded: at the cap new keys are not remembered until entries expire" {
     const io = std.testing.io;
     var l = Limiter.init(std.testing.allocator);
     defer l.deinit();
@@ -148,14 +167,14 @@ test "memory is bounded: at the cap new failures are dropped until entries expir
     while (i < max_entries) : (i += 1) {
         var addr: [16]u8 = undefined;
         const s = std.fmt.bufPrint(&addr, "10.0.{d}", .{i}) catch unreachable;
-        l.fail(io, 0, keyFor("a@example.com", s));
+        _ = l.tryAcquire(io, 0, keyFor("a@example.com", s));
     }
     try std.testing.expectEqual(max_entries, l.map.count());
     const extra = keyFor("extra@example.com", "9.9.9.9");
     failTimes(&l, 5, 1, extra);
     try std.testing.expectEqual(max_entries, l.map.count());
-    try std.testing.expect(l.retryAfter(io, 2, extra) == null); // dropped, not recorded
-    l.fail(io, window_ms + 1, extra); // the old entries are expired now: swept, then recorded
+    try std.testing.expect(l.tryAcquire(io, 2, extra) == null); // let through, not recorded
+    _ = l.tryAcquire(io, window_ms + 1, extra); // the old entries are expired now: swept, then recorded
     try std.testing.expect(l.map.count() < max_entries);
     try std.testing.expect(l.map.contains(extra));
 }

@@ -324,7 +324,9 @@ pub fn Ui(comptime Db: type) type {
             const email = (try forms.field(arena, req.body, "email")) orelse "";
             const pw = (try forms.field(arena, req.body, "password")) orelse "";
             const key = throttle.keyFor(email, req.client_ip);
-            if (self.state.throttle.retryAfter(self.io, now_ms, key)) |seconds| {
+            // The attempt is counted here, before the password is checked: attempts still in flight
+            // count against the limit too.
+            if (self.state.throttle.tryAcquire(self.io, now_ms, key)) |seconds| {
                 var r = try self.loginAgain(arena, &anon.csrf, email, .too_many_requests, try std.fmt.allocPrint(arena, "Too many login attempts. Please try again in {d} seconds.", .{seconds}));
                 r.retry_after = try std.fmt.allocPrint(arena, "{d}", .{seconds});
                 return r;
@@ -333,7 +335,10 @@ pub fn Ui(comptime Db: type) type {
             const found: ?model.LoginUser = if (email.len == 0 or email.len > max_email_len or pw.len > max_password_len)
                 null
             else
-                try self.db.findUserByEmail(arena, email);
+                self.db.findUserByEmail(arena, email) catch |err| {
+                    self.state.throttle.release(self.io, key);
+                    return err;
+                };
             var matched = false;
             if (found) |u| {
                 matched = password.verify(u.password, pw);
@@ -341,13 +346,13 @@ pub fn Ui(comptime Db: type) type {
                 _ = password.verify(&self.state.dummy_hash, pw);
                 _ = self.state.dummy_verifies.fetchAdd(1, .monotonic);
             }
-            if (!matched) {
-                self.state.throttle.fail(self.io, now_ms, key);
-                return self.loginAgain(arena, &anon.csrf, email, .unauthorized, msg_bad_credentials);
-            }
+            if (!matched) return self.loginAgain(arena, &anon.csrf, email, .unauthorized, msg_bad_credentials);
             const user = found.?;
             // Only now, with the right password in hand, is the state of the account told.
-            if (self.refusal(user)) |why| return self.loginAgain(arena, &anon.csrf, email, .forbidden, why);
+            if (self.refusal(user)) |why| {
+                self.state.throttle.release(self.io, key); // not a guess at the password
+                return self.loginAgain(arena, &anon.csrf, email, .forbidden, why);
+            }
 
             var stored: []const u8 = user.password;
             if (password.needsRehash(user.password, self.cfg.password_hash_rounds)) rehash: {
@@ -742,6 +747,50 @@ test "oversized or empty fields are a failed login, not a lookup" {
     @memset(long_pw, 'p');
     r = try fx.post("/login", try fx.form(page.token, "me%40example.com", long_pw), page.cookie, t0);
     try testing.expectEqual(http.Status.unauthorized, r.status);
+}
+
+test "attempts still being checked count against the limit" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const page = try fx.loginPage("/login", t0);
+    const Burst = struct {
+        fx: *Fx,
+        body: []const u8,
+        cookie: []const u8,
+        sent: usize = 0,
+        checked: usize = 0,
+        refused: usize = 0,
+
+        // Each attempt, while it looks up its user, sends the next one: all are in flight at once.
+        fn send(ctx: *anyopaque) void {
+            const b: *@This() = @ptrCast(@alignCast(ctx));
+            if (b.sent == 9) return;
+            b.sent += 1;
+            const r = b.fx.post("/login", b.body, b.cookie, t0 + 1000) catch unreachable;
+            if (r.status == .unauthorized) b.checked += 1;
+            if (r.status == .too_many_requests) b.refused += 1;
+        }
+    };
+    var burst: Burst = .{ .fx = &fx, .body = try fx.form(page.token, "me%40example.com", "bad"), .cookie = page.cookie };
+    fx.db.during_find_login = .{ .ctx = &burst, .run = Burst.send };
+    Burst.send(&burst);
+    try testing.expectEqual(@as(usize, 5), burst.checked);
+    try testing.expectEqual(@as(usize, 1), burst.refused);
+}
+
+test "a right password for an account that may not sign in is not counted as an attempt" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const page = try fx.loginPage("/login", t0);
+    fx.db.logins.items[0].banned = true;
+    var i: usize = 0;
+    while (i < 6) : (i += 1) {
+        const r = try fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0);
+        try testing.expectEqual(http.Status.forbidden, r.status);
+    }
+    try testing.expectEqual(@as(usize, 0), fx.state.throttle.map.count());
 }
 
 test "a database failure while signing in is the caller's error, and nothing is recorded" {
