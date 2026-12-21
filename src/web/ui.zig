@@ -13,6 +13,7 @@ const Config = @import("../config.zig").Config;
 const csrf = @import("csrf.zig");
 const forms = @import("forms.zig");
 const model = @import("../model.zig");
+const outbox = @import("../mail/outbox.zig");
 const pages = @import("pages.zig");
 const password = @import("password.zig");
 const session = @import("session.zig");
@@ -251,6 +252,9 @@ pub const State = struct {
     zone_dir: ?Io.Dir,
     /// The time zones the preferences page offers.
     zones: tz.Zones,
+    /// Where the pages put the mails they send; null when mail is off (`APP_URL` and `MAIL_HOST` unset).
+    /// main.zig sets it once the queue is running.
+    mail: ?*outbox.Outbox = null,
     io: Io,
 
     pub fn init(gpa: Allocator, io: Io, cfg: *const Config) !State {

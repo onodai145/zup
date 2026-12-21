@@ -23,7 +23,7 @@ docker compose -f deploy/docker/compose.example.yml up -d --build
   値は https://ziglang.org/download/index.json のもの。Zig の版を上げるときは `ZIG_VERSION` と一緒に更新する)。
   linux/amd64 でビルドと動作を確認済み。linux/arm64 はチェックサムを載せているが、**未検証**。
 - ベースイメージ `debian:bookworm-slim` は、マルチアーキテクチャのインデックスの digest で固定している(`Dockerfile` の `DEBIAN_IMAGE`。更新手順は同じ場所のコメント)。
-- 実行段は `debian:bookworm-slim` + `libmariadb3`(`mysql_native_password` は組み込み。`MARIADB_PLUGIN_DIR` は不要)。
+- 実行段は `debian:bookworm-slim` + `libmariadb3`(`mysql_native_password` は組み込み。`MARIADB_PLUGIN_DIR` は不要)+ `libcurl4` と `ca-certificates`(メールの送信と、TLS の検証)。
 - 既定のユーザーは `65534:65534`。compose の例は `user:` で、旧 PHP コンテナの `www-data` と同じ UID:GID にする
   (確認: `docker exec <php のコンテナ> id`)。NFS 上のファイルの所有者をそろえるのが目的。
 - `init: true` が必要。zup は SIGTERM を処理しないので、PID 1 のままだと `docker stop` が 10 秒待って SIGKILL になる

@@ -62,11 +62,13 @@ test "users: lookup by email and id maps every field" {
     const by_email = (try db.findUserByEmail(a, "o@example.com")).?;
     try testing.expectEqual(@as(u64, 1), by_email.id);
     try testing.expectEqualStrings("owner", by_email.name);
+    try testing.expectEqualStrings("o@example.com", by_email.email);
     try testing.expectEqualStrings("KEY1", by_email.apikey);
     try testing.expectEqualStrings("x", by_email.password);
     try testing.expect(by_email.admin and by_email.enabled and by_email.confirmed and !by_email.banned);
 
     const by_id = (try db.findUserById(a, 2)).?;
+    try testing.expectEqualStrings("b@example.com", by_id.email);
     try testing.expectEqualStrings("banned", by_id.name);
     try testing.expect(by_id.banned and !by_id.admin);
     const pending = (try db.findUserById(a, 3)).?;

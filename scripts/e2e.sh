@@ -402,6 +402,37 @@ check "admin: refusals are logged" "3" "$(grep -c 'refused an admin action: by u
 check "admin: a row that was already gone is logged" "1" "$(grep -c 'admin 5: user 7 was already gone' "$WORK/server.log")"
 check "admin: no address in the log" "0" "$(grep -c 'gone@example.com\|adm@example.com' "$WORK/server.log")"
 
+# ---- mail (spec 2d): the notice that an API key was reset -----------------------------------------------
+# Needs the throwaway mail servers (scripts/test-mail.sh start); without them this part is skipped.
+if "$HERE/test-mail.sh" running; then
+  "$HERE/test-mail.sh" reset
+  sql "INSERT INTO users (id,name,email,apikey,password,admin,enabled,banned,confirmed) VALUES (90,'mailer','mailer@example.com','MAILKEY','$PWHASH',0,1,0,1);" >/dev/null
+  # The proxy variables are set to a closed port: libcurl would send SMTP through such a proxy, and the mail
+  # arriving all the same shows that zup does not let it.
+  start_extra 18087 APP_URL=https://app.example.com MAIL_HOST=127.0.0.1 MAIL_PORT=11025 MAIL_ENCRYPTION=null MAIL_FROM=noreply@example.com all_proxy=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9
+  MJAR="$WORK/mail-jar"
+  check "mail: sign in" "303 /" "$(ui_login "$MJAR" mailer@example.com 'correct horse' 18087)"
+  MTOK=$(curl -s -m 5 -b "$MJAR" -H "$H" "http://127.0.0.1:18087/" | token_of)
+  # A forged forwarding header must not reach the link in the mail.
+  check "mail: reset key" "303 /?done=apikey" "$(curl -s -m 20 -b "$MJAR" -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" -H 'X-Forwarded-Host: evil.example' --data-urlencode "csrf=$MTOK" "http://127.0.0.1:18087/u/resetkey" | sed 's|http://[^/]*||')"
+  MAILJ=""; i=0
+  while [ -z "$MAILJ" ] && [ "$i" -lt 50 ]; do MAILJ=$("$HERE/test-mail.sh" latest); i=$((i + 1)); [ -z "$MAILJ" ] && sleep 0.1; done
+  check "mail: the notice arrived, for the owner" "mailer@example.com" "$(printf '%s' "$MAILJ" | jq -r '.To[0].Address')"
+  check "mail: with the fixed subject" "API Key Reset" "$(printf '%s' "$MAILJ" | jq -r '.Subject')"
+  check_contains "mail: the link is APP_URL's" "https://app.example.com/password/email" "$(printf '%s' "$MAILJ" | jq -r '.Text')"
+  check "mail: no forged host in it" "0" "$(printf '%s' "$MAILJ" | jq -r '.Text' | grep -c 'evil.example')"
+  check "mail: the new key is not in it" "0" "$(printf '%s' "$MAILJ" | jq -r '.Text' | grep -c "$(sql "SELECT apikey FROM users WHERE id = 90" | tail -1)")"
+  check "mail: the start says so" "1" "$(grep -c 'mail is on: 127.0.0.1:11025 (none)' "$WORK/server-18087.log")"
+  check "mail: an unencrypted setting is warned about" "1" "$(grep -c 'MAIL_ENCRYPTION is off' "$WORK/server-18087.log")"
+  check "mail: the instance without mail settings says nothing about mail" "0" "$(grep -c 'mail is on' "$WORK/server.log")"
+  stop_extra
+  # One of the two settings alone stops the start.
+  check "mail: APP_URL without MAIL_HOST is refused" "1" "$(env DB_CONNECTION=mysql DB_DATABASE=upste DB_USERNAME=zup STORAGE_PATH="$ST" APP_URL=https://app.example.com "$BIN" 2>&1 | grep -c 'invalid configuration: MailSettingIncomplete')"
+  sql "DELETE FROM users WHERE id = 90" >/dev/null
+else
+  echo "skip - mail: the test mail servers are not running (scripts/test-mail.sh start)"
+fi
+
 # Outage: the database goes away, zup answers 503 (not 500, not a hang), and recovers by itself.
 printf 'z' > "$WORK/three"
 "$HERE/test-db.sh" down

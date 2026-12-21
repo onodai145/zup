@@ -7,6 +7,9 @@ comptime {
     _ = @import("format.zig");
     _ = @import("json.zig");
     _ = @import("listen.zig");
+    _ = @import("mail/message.zig");
+    _ = @import("mail/outbox.zig");
+    _ = @import("mail/texts.zig");
     _ = @import("multipart.zig");
     _ = @import("names.zig");
     _ = @import("proxy.zig");

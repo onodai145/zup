@@ -7,6 +7,9 @@
   - Debian / Ubuntu: `libmariadb-dev`(ビルド用)と `libmariadb3`(実行用。プラグインを含む)。この構成で検証済み。
   - Arch 系: `mariadb-libs`。ヘッダとプラグインの場所は未検証。次で確認する。
     `pacman -Ql mariadb-libs | grep -E 'mysql\.h|caching_sha2_password'`
+- libcurl(SMTP の送信。メールを使わなくても、ビルドと実行に要る)
+  - Debian / Ubuntu: `libcurl4-openssl-dev`(ビルド用)と `libcurl4`(実行用)。メールの TLS の検証は、システムの CA(`ca-certificates`)を使う。CI と Docker のイメージで確かめている。
+  - ヘッダ `curl/curl.h` は、コンパイラの標準の場所から探す。Debian と Ubuntu は、`/usr/include/<アーキテクチャ>-linux-gnu/curl/` に置くので、`-Dcurl-include=/usr/include/x86_64-linux-gnu`(arm64 は `aarch64-linux-gnu`)を付ける(Dockerfile と CI は付けている)。別の場所なら `-Dcurl-include=<ディレクトリ>` と `-Dcurl-libdir=<ディレクトリ>`。
 - `zig build --release=safe -Dmariadb-include=<mysql.h のあるディレクトリ> -Dmariadb-libdir=<libmariadb.so のあるディレクトリ>`
   既定は `/usr/include/mariadb` とシステムの検索パス。
   **本番用バイナリは必ず `--release=safe`(ReleaseSafe)でビルドする。** 引数なしの `zig build` は Debug になる
@@ -37,6 +40,16 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
   `CLIENT_IP_HEADER` の既定は `X-Forwarded-For`(右から見て、信頼リストにない最初の要素を使う)。Docker と Cloudflare の構成は `docs/docker.md`。
 - Web UI(第2段階。`docs/ops.md` の「Web UI」の節)の設定: `UI_BASE_PATH`(既定は空。共存の間は `/z`)、`PASSWORD_HASH_ROUNDS`(bcrypt のコスト。既定 10、4〜31)、
   `SESSION_LIFETIME`(セッションのアイドル期限、分。既定 120、1〜1440)、`LOGIN_RATE_LIMIT`(1つの接続元が 60 秒に送れる `POST /login` の回数。既定 20、1〜10000)、`SITE_NAME`(既定 `uPste`)、`OWNER_NAME` / `OWNER_EMAIL`(アカウントのトップと FAQ の連絡先)、`OWNER_GPG`(脆弱性報告用の公開鍵の URL。`https://` のみ。未設定なら出さない)。
+- メール(第2段階の 2d)の設定。**`APP_URL` と `MAIL_HOST` の両方**を設定したときだけ、メールを送る(片方だけなら、`MailSettingIncomplete` で起動しない)。
+  `APP_URL`(`https://host[:port]`。メールのリンクの根拠。リクエストの `Host` は使わない。`http://` でループバック以外だと、起動時に警告する)、
+  `MAIL_HOST`(IPv6 のリテラルは `[::1]` と書く。送信は確かめた)、`MAIL_PORT`(既定 587)、
+  `MAIL_ENCRYPTION`(`tls` = STARTTLS を必須にする(既定。使えないサーバーには送らない)、`ssl` = 465 などの暗黙の TLS、`null` または空 = 暗号化なし(起動時に警告))、
+  `MAIL_USERNAME` / `MAIL_PASSWORD`(ユーザー名が空なら認証しない。パスワードだけがあるのは設定の誤りとして拒否する)、`MAIL_FROM`(必須。送信元のアドレス)、`MAIL_CA_FILE`(任意。検証に使う CA 証明書のファイル。既定はシステムの CA)。
+  証明書とホスト名の検証は常に有効で、無効にする設定はない。`all_proxy` などのプロキシの環境変数は、メールには使わない。
+  メールは待ち行列(64 通)に入れ、別のスレッドが送る。画面の応答は SMTP を待たない。
+  **満杯のとき、SMTP が落ちているとき、プロセスが止まるときは、メールが失われる**(保存も再送もしない。zup は SIGTERM を処理しないので、止めるときに待ち行列にあるメールは送られない)。
+  失敗は `warn` で、`mail: <種類> to user <番号> failed (curl <コード>)`(コードは libcurl の `CURLcode`。例: 6 = 名前が引けない、7 = 接続できない、60 = 証明書の検証に失敗、64 = STARTTLS が使えない、67 = ログインに失敗)。
+  いま送るのは、API キーの再発行の通知だけ(`APP_URL` は、旧 PHP が見える側を指す。通知の本文の `/password/email` は、旧 PHP の画面)。ほかのメールは、2d-2 以降。
 - zup は**作業ディレクトリの `.env`** も読む(実環境の変数が優先)。`deploy/zup.service` は `WorkingDirectory=/` を指定するので、
   systemd で動かすときに効くのは `EnvironmentFile`(`/etc/zup/zup.env`)だけ。手元で動かすときは、起動するディレクトリに `.env` を置ける。
 - 次の 2 組は手で揃える(自動では検査されない)。
@@ -138,10 +151,14 @@ mise install
 # DB 層と本番バイナリのビルドには、いずれも -Dmariadb-include / -Dmariadb-libdir が要る場合がある(上の節)。
 zig build test                       # 単体テスト(DB 不要)
 zig build dev-build && scripts/smoke.sh     # HTTP 層(メモリ上の偽 DB)
+scripts/test-mail.sh start           # 使い捨ての Mailpit(docker)3 台。SMTP の結合テストの受け手
+zig build test-mail                  # SMTP の結合テスト(平文、STARTTLS、暗黙の TLS、認証、検証の失敗)
+scripts/test-mail.sh verify          # 受け手に何が届いたか(届いてはならないものが届いていないか)。reset のあとに test-mail を 1 回だけ実行してから
 scripts/test-db.sh start             # 使い捨ての MySQL(docker)
 zig build test-db                    # DB 層
 zig build --release=safe && scripts/e2e.sh   # 本番と同じ ReleaseSafe のバイナリ + 実 MySQL
 scripts/test-db.sh stop
+scripts/test-mail.sh stop
 ```
 
 `ZUP_TEST_MYSQL_IMAGE=mariadb:11.4 scripts/test-db.sh start` のように、ほかのサーバーでも試せる。

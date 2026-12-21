@@ -381,7 +381,7 @@ const LoginKey = union(enum) { email: []const u8, id: u64 };
 
 /// `users.name` / `email` / `password` are varchar(255): up to 1020 bytes, buffers of 1100 as for original_name.
 fn findLoginUserOp(conn: *c.MYSQL, arena: std.mem.Allocator, key: LoginKey) Error!?model.LoginUser {
-    const base = "SELECT id, name, apikey, password, admin, enabled, banned, confirmed FROM users WHERE ";
+    const base = "SELECT id, name, email, apikey, password, admin, enabled, banned, confirmed FROM users WHERE ";
     const st = try Stmt.open(conn, switch (key) {
         .email => base ++ "email = ? LIMIT 1",
         .id => base ++ "id = ? LIMIT 1",
@@ -402,6 +402,8 @@ fn findLoginUserOp(conn: *c.MYSQL, arena: std.mem.Allocator, key: LoginKey) Erro
     var id: u64 = 0;
     var name_buf: [1100]u8 = undefined;
     var name_len: c_ulong = 0;
+    var email_buf: [1100]u8 = undefined;
+    var email_out_len: c_ulong = 0;
     var key_buf: [300]u8 = undefined;
     var key_len: c_ulong = 0;
     var pw_buf: [1100]u8 = undefined;
@@ -410,20 +412,22 @@ fn findLoginUserOp(conn: *c.MYSQL, arena: std.mem.Allocator, key: LoginKey) Erro
     var enabled: i8 = 0;
     var banned: i8 = 0;
     var confirmed: i8 = 0;
-    var res: [8]c.MYSQL_BIND = undefined;
+    var res: [9]c.MYSQL_BIND = undefined;
     outU64(&res[0], &id);
     outStr(&res[1], &name_buf, &name_len);
-    outStr(&res[2], &key_buf, &key_len);
-    outStr(&res[3], &pw_buf, &pw_len);
-    outBool(&res[4], &admin);
-    outBool(&res[5], &enabled);
-    outBool(&res[6], &banned);
-    outBool(&res[7], &confirmed);
+    outStr(&res[2], &email_buf, &email_out_len);
+    outStr(&res[3], &key_buf, &key_len);
+    outStr(&res[4], &pw_buf, &pw_len);
+    outBool(&res[5], &admin);
+    outBool(&res[6], &enabled);
+    outBool(&res[7], &banned);
+    outBool(&res[8], &confirmed);
     try st.bindResult(&res);
     if (!try st.fetch()) return null;
     return .{
         .id = id,
         .name = arena.dupe(u8, name_buf[0..name_len]) catch return error.OutOfMemory,
+        .email = arena.dupe(u8, email_buf[0..email_out_len]) catch return error.OutOfMemory,
         .apikey = arena.dupe(u8, key_buf[0..key_len]) catch return error.OutOfMemory,
         .password = arena.dupe(u8, pw_buf[0..pw_len]) catch return error.OutOfMemory,
         .admin = admin != 0,

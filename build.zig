@@ -17,12 +17,35 @@ fn linkMariadb(b: *std.Build, m: *std.Build.Module, cfg: Mariadb, target: std.Bu
     m.linkSystemLibrary("mariadb", .{ .use_pkg_config = .no });
 }
 
+const Curl = struct {
+    /// Null: the compiler's default include directories. Debian and Ubuntu put curl/curl.h under
+    /// /usr/include/<multiarch triplet>/ (x86_64-linux-gnu, aarch64-linux-gnu): name that directory here.
+    include_dir: ?[]const u8,
+    lib_dir: ?[]const u8,
+};
+
+/// Makes libcurl available to `m` as `@import("curl")` (translate-c of src/mail/c.h) and links it.
+/// Override with -Dcurl-include / -Dcurl-libdir for out-of-tree setups.
+fn linkCurl(b: *std.Build, m: *std.Build.Module, cfg: Curl, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    const tc = b.addTranslateC(.{ .root_source_file = b.path("src/mail/c.h"), .target = target, .optimize = optimize });
+    if (cfg.include_dir) |d| tc.addIncludePath(.{ .cwd_relative = d });
+    m.addImport("curl", tc.createModule());
+    m.link_libc = true;
+    if (cfg.lib_dir) |d| m.addLibraryPath(.{ .cwd_relative = d });
+    m.linkSystemLibrary("curl", .{ .use_pkg_config = .no });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
     const mariadb: Mariadb = .{
         .include_dir = b.option([]const u8, "mariadb-include", "Directory holding mysql.h (default /usr/include/mariadb)") orelse "/usr/include/mariadb",
         .lib_dir = b.option([]const u8, "mariadb-libdir", "Directory holding libmariadb.so (default: system)"),
+    };
+
+    const curl: Curl = .{
+        .include_dir = b.option([]const u8, "curl-include", "Directory holding curl/curl.h (default: the compiler's system directories)"),
+        .lib_dir = b.option([]const u8, "curl-libdir", "Directory holding libcurl.so (default: system)"),
     };
 
     const exe = b.addExecutable(.{
@@ -34,6 +57,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     linkMariadb(b, exe.root_module, mariadb, target, optimize);
+    linkCurl(b, exe.root_module, curl, target, optimize);
     b.installArtifact(exe);
 
     const dev = b.addExecutable(.{
@@ -63,6 +87,21 @@ pub fn build(b: *std.Build) void {
     });
     linkMariadb(b, db_tests.root_module, mariadb, target, optimize);
     b.step("test-db", "Run MySQL integration tests (needs scripts/test-db.sh start)").dependOn(&b.addRunArtifact(db_tests).step);
+
+    const mail_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/mail_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    linkCurl(b, mail_tests.root_module, curl, target, optimize);
+    const run_mail_tests = b.addRunArtifact(mail_tests);
+    // The tests read the throwaway CA that scripts/test-mail.sh made, by a path under the project.
+    run_mail_tests.setCwd(b.path("."));
+    // The receivers are outside the build graph: without this the run is cached and never repeated.
+    run_mail_tests.has_side_effects = true;
+    b.step("test-mail", "Run SMTP integration tests (needs scripts/test-mail.sh start)").dependOn(&run_mail_tests.step);
 
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run unit tests");
