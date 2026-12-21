@@ -94,10 +94,21 @@ pub const Fx = struct {
 
     /// A complete sign-in; returns the cookie header of the new session.
     pub fn signIn(self: *Fx, now_ms: i64) ![]const u8 {
-        const page = try self.loginPage("/login", now_ms);
-        const r = try self.post("/login", try self.form(page.token, "me%40example.com", "correct+horse"), page.cookie, now_ms);
+        return self.signInAs("me%40example.com", now_ms);
+    }
+
+    /// The same for another account of `addAccount` (`email` as a form encodes it).
+    pub fn signInAs(self: *Fx, email: []const u8, now_ms: i64) ![]const u8 {
+        const login = try std.fmt.allocPrint(self.arena(), "{s}/login", .{self.cfg.ui_base_path});
+        const page = try self.loginPage(login, now_ms);
+        const r = try self.post(login, try self.form(page.token, email, "correct+horse"), page.cookie, now_ms);
         try testing.expectEqual(http.Status.see_other, r.status);
         return cookiePair(r.set_cookie.?);
+    }
+
+    /// One more account with the same password; `name` is also its API key.
+    pub fn addAccount(self: *Fx, id: u64, name: []const u8, email: []const u8, admin: bool) !void {
+        try self.db.addLogin(.{ .id = id, .name = name, .email = email, .apikey = name, .password = &self.hash, .admin = admin });
     }
 
     /// The token of this session, as its account page carries it.

@@ -17,6 +17,7 @@ comptime {
     _ = @import("upload.zig");
     _ = @import("web/account_pages.zig");
     _ = @import("web/admin_pages.zig");
+    _ = @import("web/admin_ui.zig");
     _ = @import("web/assets.zig");
     _ = @import("web/csrf.zig");
     _ = @import("web/forms.zig");
