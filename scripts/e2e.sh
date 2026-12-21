@@ -385,12 +385,21 @@ check "admin: ... so are the directories" "no no" "$([ -e "$ST/uploads/$(md5 6)"
 check "admin: ... not served" "404" "$(public "$G1")"
 check "admin: ... others keep their files" "200" "$(public old.txt)"
 
+check "admin: a GET of a refused deletion is a 403 too" "403" "$(acode /a/users/1/delete)"
+# A user whose row went in an earlier press (an error answered, the files stayed): a press clears them.
+sql "INSERT INTO users (id,name,email,apikey,password,admin,enabled,banned,confirmed) VALUES (7,'late','late@example.com','LATEKEY','$PWHASH',0,1,0,1);" >/dev/null
+mkdir -p "$ST/uploads/$(md5 7)" "$ST/thumbnails/$(md5 7)"; : > "$ST/uploads/$(md5 7)/left"
+sql "DELETE FROM users WHERE id=7" >/dev/null
+check "admin: a press on a row that is already gone is a 404" "404 " "$(apost /a/users/7/delete)"
+check "admin: ... and clears what was left" "no no" "$([ -e "$ST/uploads/$(md5 7)" ] && echo yes || echo no) $([ -e "$ST/thumbnails/$(md5 7)" ] && echo yes || echo no)"
+
 # The name has a line break: each line of the log still carries it whole.
 check "admin: the ban is logged once" "1" "$(grep -c 'admin 5 banned user 6 "go\\nne"' "$WORK/server.log")"
 check "admin: the unban is logged" "1" "$(grep -c 'admin 5 unbanned user 6 "go\\nne"' "$WORK/server.log")"
 check "admin: the upload deletion is logged" "1" "$(grep -c "admin 5 deleted the upload $G2 of user 6" "$WORK/server.log")"
 check "admin: the user deletion is logged" "1" "$(grep -c 'admin 5 deleted user 6 "go\\nne"' "$WORK/server.log")"
 check "admin: refusals are logged" "3" "$(grep -c 'refused an admin action: by user 5' "$WORK/server.log")"
+check "admin: a row that was already gone is logged" "1" "$(grep -c 'admin 5: user 7 was already gone' "$WORK/server.log")"
 check "admin: no address in the log" "0" "$(grep -c 'gone@example.com\|adm@example.com' "$WORK/server.log")"
 
 # Outage: the database goes away, zup answers 503 (not 500, not a hang), and recovers by itself.

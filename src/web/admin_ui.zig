@@ -41,8 +41,9 @@ fn findTarget(self: anytype, arena: Allocator, id: u64) !?model.Account {
     return account;
 }
 
-fn refused(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, action: []const u8) !ui.Response {
-    log.warn("refused an admin action: by user {d}, {s} of user {d}", .{ v.user.id, action, id });
+/// A refused write is logged; a GET that only asks is answered the same way but nothing was tried.
+fn refused(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, action: []const u8, write: bool) !ui.Response {
+    if (write) log.warn("refused an admin action: by user {d}, {s} of user {d}", .{ v.user.id, action, id });
     return self.refused(arena);
 }
 
@@ -93,7 +94,7 @@ fn writeBanned(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, banned_no
         // No row changed. The rule comes before the state, so that a refused write is never
         // taken for one already done (2c spec, section 4).
         const now_is = (try findTarget(self, arena, id)) orelse return try self.notFound(arena);
-        if (!mayManage(v.user.id, now_is)) return try refused(self, arena, v, id, action);
+        if (!mayManage(v.user.id, now_is)) return try refused(self, arena, v, id, action, true);
         if (now_is.banned != banned_now) return error.AdminWriteFailed;
     }
     // A ban signs the account out. Lifting it signs it out too: a login that read the row before
@@ -104,7 +105,7 @@ fn writeBanned(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, banned_no
 
 pub fn setBanned(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, banned_now: bool, now_ms: i64) !ui.Response {
     const target = (try findTarget(self, arena, id)) orelse return self.notFound(arena);
-    if (!mayManage(v.user.id, target)) return refused(self, arena, v, id, if (banned_now) "ban" else "unban");
+    if (!mayManage(v.user.id, target)) return refused(self, arena, v, id, if (banned_now) "ban" else "unban", true);
     if (try writeBanned(self, arena, v, id, banned_now, now_ms)) |answer| return answer;
     log.info("admin {d} {s} user {d} \"{f}\"", .{ v.user.id, if (banned_now) "banned" else "unbanned", id, std.zig.fmtString(target.name) });
     return self.redirect(arena, .see_other, if (banned_now) "/a/users?done=banned" else "/a/users?done=unbanned");
@@ -138,7 +139,7 @@ pub fn uploads(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer, i
 /// GET asks; POST deletes the row first (which stops zup serving it), then the files.
 pub fn deleteUpload(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer, id: u64, name: []const u8) !ui.Response {
     const target = (try findTarget(self, arena, id)) orelse return self.notFound(arena);
-    if (!mayDeleteUploads(v.user.id, target)) return refused(self, arena, v, id, "delete an upload");
+    if (!mayDeleteUploads(v.user.id, target)) return refused(self, arena, v, id, "delete an upload", req.method == .POST);
     if (!names.isValidName(name)) return self.notFound(arena);
     const up = (try self.db.findUploadByName(arena, id, name)) orelse return self.notFound(arena);
     // A looser column collation may match another spelling: only the exact name may be deleted.
@@ -149,7 +150,7 @@ pub fn deleteUpload(self: anytype, arena: Allocator, req: ui.Request, v: ui.View
     if (!try self.db.adminDeleteUpload(up.id, id, v.user.id)) {
         // No row changed: the rule first, then whether the row is still there.
         const now_is = (try findTarget(self, arena, id)) orelse return self.notFound(arena);
-        if (!mayDeleteUploads(v.user.id, now_is)) return refused(self, arena, v, id, "delete an upload");
+        if (!mayDeleteUploads(v.user.id, now_is)) return refused(self, arena, v, id, "delete an upload", true);
         if ((try self.db.findUploadByName(arena, id, name)) == null) return self.notFound(arena);
         return error.AdminWriteFailed;
     }
@@ -170,10 +171,23 @@ fn removeUserDirs(io: Io, root: Io.Dir, user_id: u64) void {
     }
 }
 
+/// The row is gone (removed by someone else, or by a statement that was retried, or by an earlier
+/// press whose answer was an error): whatever its files left behind goes now, and the log says so,
+/// because no other line records this deletion.
+fn alreadyGone(self: anytype, arena: Allocator, v: ui.Viewer, id: u64) !ui.Response {
+    removeUserDirs(self.io, self.root, id);
+    log.warn("admin {d}: user {d} was already gone, its directories were removed", .{ v.user.id, id });
+    return self.notFound(arena);
+}
+
 /// GET asks; POST bans, deletes the uploads, then the account, then what is left on disk.
 pub fn deleteUser(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer, id: u64, now_ms: i64) !ui.Response {
-    const target = (try findTarget(self, arena, id)) orelse return self.notFound(arena);
-    if (!mayManage(v.user.id, target)) return refused(self, arena, v, id, "delete");
+    const target = (try findTarget(self, arena, id)) orelse {
+        // A row that exists but is hidden (it waits for approval) keeps its files.
+        if (req.method == .POST and (try self.db.findAccount(arena, id)) == null) return alreadyGone(self, arena, v, id);
+        return self.notFound(arena);
+    };
+    if (!mayManage(v.user.id, target)) return refused(self, arena, v, id, "delete", req.method == .POST);
     if (req.method != .POST) {
         return .{ .body = try view.confirmDeleteUser(arena, self.ctx(), .{ .signed = try self.signed(v), .id = id, .name = target.name, .email = target.email, .usage = try usage(arena, target) }) };
     }
@@ -197,12 +211,10 @@ pub fn deleteUser(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer
         // Is the row still there? findTarget cannot say: it also hides an account that waits again.
         if ((try self.db.findAccount(arena, id)) != null) {
             const now_is = (try findTarget(self, arena, id)) orelse return self.notFound(arena);
-            if (!mayManage(v.user.id, now_is)) return refused(self, arena, v, id, "delete");
+            if (!mayManage(v.user.id, now_is)) return refused(self, arena, v, id, "delete", true);
             return error.AdminWriteFailed;
         }
-        // Removed by someone else, or by a statement that was retried: its files still go.
-        removeUserDirs(self.io, self.root, id);
-        return self.notFound(arena);
+        return alreadyGone(self, arena, v, id);
     }
     removeUserDirs(self.io, self.root, id);
     log.info("admin {d} deleted user {d} \"{f}\"", .{ v.user.id, id, std.zig.fmtString(target.name) });
@@ -639,4 +651,39 @@ test "unban also drops sessions that a login racing the ban created" {
     fx.db.logins.items[3].banned = true;
     try testing.expectEqualStrings("/a/users?done=unbanned", (try fx.signedPost("/a/users/8/unban", me, "", t0)).location.?);
     try testing.expectEqualStrings("/login", (try fx.get("/", theirs, t0)).location.?);
+}
+
+test "deleting a user whose row is already gone: a second press still clears the directories" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    try fx.putFile(8, "orphan.png");
+    const me = try fx.signIn(t0);
+    // The row went in an earlier press whose answer was an error: the files stayed behind.
+    _ = fx.db.logins.orderedRemove(3);
+    try testing.expect(try dirOf(&fx, "uploads", 8));
+    try testing.expectEqual(std.http.Status.not_found, (try fx.signedPost("/a/users/8/delete", me, "", t0)).status);
+    try testing.expect(!try dirOf(&fx, "uploads", 8));
+}
+
+test "a GET of a deletion for a row that is gone clears nothing" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    try fx.putFile(8, "orphan.png");
+    const me = try fx.signIn(t0);
+    _ = fx.db.logins.orderedRemove(3);
+    try testing.expectEqual(std.http.Status.not_found, (try fx.get("/a/users/8/delete", me, t0)).status);
+    try testing.expect(try dirOf(&fx, "uploads", 8));
+}
+
+test "a POST for an account that still waits keeps its files" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    try fx.putFile(8, "kept.png");
+    const me = try fx.signIn(t0);
+    fx.db.logins.items[3].confirmed = false;
+    try testing.expectEqual(std.http.Status.not_found, (try fx.signedPost("/a/users/8/delete", me, "", t0)).status);
+    try testing.expect(try dirOf(&fx, "uploads", 8));
 }
