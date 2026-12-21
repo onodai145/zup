@@ -164,6 +164,7 @@ pub const FakeDb = struct {
         return .{
             .id = r.id,
             .name = try arena.dupe(u8, r.name),
+            .email = try arena.dupe(u8, r.email),
             .apikey = try arena.dupe(u8, r.apikey),
             .password = try arena.dupe(u8, r.password),
             .admin = r.admin,

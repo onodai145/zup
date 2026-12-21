@@ -5,7 +5,9 @@ const config = @import("config.zig");
 const debounce_mod = @import("debounce.zig");
 const listen = @import("listen.zig");
 const mysql = @import("db/mysql.zig");
+const outbox = @import("mail/outbox.zig");
 const server = @import("server.zig");
+const smtp_curl = @import("mail/smtp_curl.zig");
 const storage = @import("storage.zig");
 const web = @import("web/ui.zig");
 
@@ -49,6 +51,12 @@ pub fn main(init: std.process.Init) !void {
         log.warn("listening on a non-loopback address ({s}): put a reverse proxy in front and do not expose zup to the internet directly", .{cfg.listen_host});
     }
 
+    if (cfg.mail) |m| {
+        log.info("mail is on: {s}:{d} ({s}), links point at {s}", .{ m.host, m.port, @tagName(m.encryption), cfg.app_url });
+        if (m.encryption == .none) log.warn("MAIL_ENCRYPTION is off: mail, and the SMTP password if there is one, cross the network in the clear", .{});
+        if (config.plainHttpAppUrl(cfg.app_url)) log.warn("APP_URL is http:// on a host that is not this machine: the links in mails would cross the network in the clear", .{});
+    }
+
     var db = try mysql.Db.init(init.gpa, io, .{
         .host = cfg.db_host,
         .port = cfg.db_port,
@@ -67,6 +75,22 @@ pub fn main(init: std.process.Init) !void {
 
     var ui_state = try web.State.init(init.gpa, io, &cfg);
     defer ui_state.deinit();
+
+    // The queue and its worker (spec 2d, section 4.2). The queue stays where it is: the worker holds its address.
+    var smtp: smtp_curl.Smtp = undefined;
+    var mail_queue: outbox.Outbox = undefined;
+    const mail_on = cfg.mail != null;
+    if (mail_on) {
+        try smtp_curl.globalInit();
+        smtp = .{ .gpa = init.gpa, .io = io, .settings = &cfg.mail.?, .site_name = cfg.site_name };
+        mail_queue = try outbox.Outbox.init(init.gpa, io, smtp.deliverer(), outbox.default_capacity);
+        try mail_queue.start();
+        ui_state.mail = &mail_queue;
+    }
+    defer if (mail_on) {
+        mail_queue.deinit();
+        smtp_curl.globalCleanup();
+    };
 
     var app: server.App(mysql.Db) = .{ .gpa = init.gpa, .io = io, .cfg = &cfg, .db = &db, .root = root, .debounce = &debounce, .ui = &ui_state };
     var listener = try addr.listen(io, .{ .reuse_address = true });

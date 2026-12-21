@@ -6,7 +6,9 @@ const Allocator = std.mem.Allocator;
 const clock = @import("../clock.zig");
 const forms = @import("forms.zig");
 const model = @import("../model.zig");
+const outbox = @import("../mail/outbox.zig");
 const pages = @import("pages.zig");
+const texts = @import("../mail/texts.zig");
 const ui = @import("ui.zig");
 const view = @import("account_pages.zig");
 
@@ -51,7 +53,24 @@ pub fn resetKey(self: anytype, arena: Allocator, v: ui.Viewer, now_ms: i64) !ui.
         };
         break;
     }
+    try notifyKeyReset(self, arena, v.user);
     return self.redirect(arena, .see_other, "/?done=apikey");
+}
+
+/// Tells the owner by mail that the key was reset (spec 2d, section 10). The mail waits in the
+/// queue: the page does not wait for the mail server.
+fn notifyKeyReset(self: anytype, arena: Allocator, user: model.LoginUser) !void {
+    const queue = self.state.mail orelse return;
+    // The page lives under the UI's prefix, but while the old PHP application still serves the
+    // rest, its /password/email is the one that works: 2d-2 moves this link under the prefix.
+    const reset_url = try std.fmt.allocPrint(arena, "{s}/password/email", .{self.cfg.app_url});
+    queue.enqueue(.{
+        .kind = .api_key_reset,
+        .user_id = user.id,
+        .to = user.email,
+        .subject = texts.subject_api_key_reset,
+        .body = try texts.apiKeyReset(arena, self.cfg.site_name, user.name, reset_url),
+    });
 }
 
 /// 4..50, digits only (the rule of uPste's validator).
@@ -155,6 +174,8 @@ pub fn faq(self: anytype, arena: Allocator, v: ui.Viewer) !ui.Response {
 // ---- tests -----------------------------------------------------------------------------------
 
 const testing = std.testing;
+const Outbox = outbox.Outbox;
+const Recorder = @import("../mail/recorder.zig").Recorder;
 const fixture = @import("ui_fixture.zig");
 const Fx = fixture.Fx;
 const t0 = fixture.t0;
@@ -201,6 +222,102 @@ test "reset key: needs a POST with the token; a taken key is drawn again, three 
     try testing.expectEqual(std.http.Status.see_other, (try fx.signedPost("/u/resetkey", me, "", t0)).status);
     fx.db.duplicate_api_keys = 3;
     try testing.expectError(error.DuplicateName, fx.signedPost("/u/resetkey", me, "", t0));
+}
+
+test "reset key: the owner is told by mail, and the link comes from APP_URL" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    fx.cfg.app_url = "https://app.example.com";
+    var rec: Recorder = .{ .gpa = testing.allocator, .io = testing.io };
+    defer rec.deinit();
+    var queue = try Outbox.init(testing.allocator, testing.io, rec.deliverer(), 8);
+    defer queue.deinit();
+    try queue.start();
+    fx.state.mail = &queue;
+    const me = try fx.signIn(t0);
+    // under a prefix the fixture's helper (which fetches "/") does not apply: take the token by hand
+    const token = fixture.tokenIn((try fx.get("/z/", me, t0)).body);
+    const r = try fx.post("/z/u/resetkey", try std.fmt.allocPrint(fx.arena(), "csrf={s}", .{token}), me, t0);
+    try testing.expectEqual(std.http.Status.see_other, r.status);
+    try testing.expectEqualStrings("/z/?done=apikey", r.location.?);
+    try rec.waitFor(1);
+    const m = rec.get(0);
+    try testing.expectEqual(outbox.Kind.api_key_reset, m.kind);
+    try testing.expectEqual(@as(?u64, 7), m.user_id);
+    try testing.expectEqualStrings("me@example.com", m.to);
+    try testing.expectEqualStrings("API Key Reset", m.subject);
+    try testing.expect(std.mem.startsWith(u8, m.body, "Hi me,\n\nSomebody, probably you, just reset your API key at uPste.\n"));
+    try testing.expect(has(m.body, "resetting your password at https://app.example.com/password/email (you'll need"));
+    // neither the old key nor the new one is in the mail
+    try testing.expect(!has(m.body, "APIKEY7") and !has(m.body, fx.db.logins.items[0].apikey));
+}
+
+test "reset key: the page does not wait for the mail server" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    fx.cfg.app_url = "https://app.example.com";
+    var gate: Io.Semaphore = .{};
+    var rec: Recorder = .{ .gpa = testing.allocator, .io = testing.io, .gate = &gate };
+    defer rec.deinit();
+    var queue = try Outbox.init(testing.allocator, testing.io, rec.deliverer(), 8);
+    defer queue.deinit();
+    try queue.start();
+    fx.state.mail = &queue;
+    const me = try fx.signIn(t0);
+    // the transport is stuck (the gate is shut) and the answer comes all the same
+    const r = try fx.signedPost("/u/resetkey", me, "", t0);
+    try testing.expectEqual(std.http.Status.see_other, r.status);
+    try rec.waitStarted(1);
+    gate.post(testing.io);
+    try rec.waitFor(1);
+    try testing.expectEqual(@as(usize, 1), rec.count());
+}
+
+test "reset key: a key that could not be stored sends no mail" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try fx.addAccount(8, "other", "other@example.com", false);
+    fx.cfg.app_url = "https://app.example.com";
+    var rec: Recorder = .{ .gpa = testing.allocator, .io = testing.io };
+    defer rec.deinit();
+    var queue = try Outbox.init(testing.allocator, testing.io, rec.deliverer(), 8);
+    defer queue.deinit();
+    try queue.start();
+    fx.state.mail = &queue;
+    const me = try fx.signIn(t0);
+    const other = try fx.signInAs("other%40example.com", t0);
+    fx.db.duplicate_api_keys = 3;
+    try testing.expectError(error.DuplicateName, fx.signedPost("/u/resetkey", me, "", t0));
+    // the next mail to arrive is the other user's: nothing was queued for the one that failed
+    try testing.expectEqual(std.http.Status.see_other, (try fx.signedPost("/u/resetkey", other, "", t0)).status);
+    try rec.waitFor(1);
+    try testing.expectEqual(@as(?u64, 8), rec.get(0).user_id);
+    try testing.expectEqualStrings("other@example.com", rec.get(0).to);
+}
+
+test "reset key: an address the mail rules refuse costs the page nothing" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    // uPste's validator let this through; the mail rules (spec 2d, section 4.1) do not
+    try fx.addAccount(9, "odd", "\"odd name\"@example.com", false);
+    try fx.addAccount(8, "other", "other@example.com", false);
+    fx.cfg.app_url = "https://app.example.com";
+    var rec: Recorder = .{ .gpa = testing.allocator, .io = testing.io };
+    defer rec.deinit();
+    var queue = try Outbox.init(testing.allocator, testing.io, rec.deliverer(), 8);
+    defer queue.deinit();
+    try queue.start();
+    fx.state.mail = &queue;
+    const odd = try fx.signInAs("%22odd%20name%22%40example.com", t0);
+    const other = try fx.signInAs("other%40example.com", t0);
+    try testing.expectEqual(std.http.Status.see_other, (try fx.signedPost("/u/resetkey", odd, "", t0)).status);
+    try testing.expectEqual(std.http.Status.see_other, (try fx.signedPost("/u/resetkey", other, "", t0)).status);
+    try rec.waitFor(1);
+    try testing.expectEqual(@as(?u64, 8), rec.get(0).user_id);
 }
 
 test "preferences: defaults without a row, save, and the list page follows" {

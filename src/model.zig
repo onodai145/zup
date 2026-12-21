@@ -18,6 +18,7 @@ pub const User = struct {
 pub const LoginUser = struct {
     id: u64,
     name: []const u8,
+    email: []const u8,
     apikey: []const u8,
     /// The stored hash (`$2y$...`), never shown.
     password: []const u8,
