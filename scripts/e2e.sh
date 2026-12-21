@@ -327,6 +327,72 @@ HOME="$WORK/home" PATH="$WORK/stubs:$PATH" timeout 20 bash "$WORK/pstepw" 'http:
 check "script: the URL is fetched whole, into a name from its path" "--quiet http://example.invalid/x.png?w=1,h=2#a.b -O /tmp/url.png" "$(cat "$WORK/wget.args")"
 check "script: curl gets that one file, quoted" 'file=@"/tmp/url.png"' "$(grep '^file=' "$WORK/curl.args")"
 
+# ---- web UI stage 2c (admin screens) -------------------------------------------------------------
+# #1 "me" is an admin, 5 "adm" another one; 6 is an ordinary user whose name holds a line break.
+sql "INSERT INTO users (id,name,email,apikey,password,admin,enabled,banned,confirmed) VALUES
+ (5,'adm','adm@example.com','ADMKEY','$PWHASH',1,1,0,1),
+ (6,'go\\nne','gone@example.com','GONEKEY','$PWHASH',0,1,0,1);
+INSERT INTO preferences (user_id,timezone,pagination_items) VALUES (6,'UTC',6);" >/dev/null
+ADM="$WORK/adm-jar"; GJAR="$WORK/gone-jar"
+ui_login "$ADM" adm@example.com 'correct horse' >/dev/null
+ui_login "$GJAR" gone@example.com 'correct horse' >/dev/null
+apage() { curl -s -m 5 -b "$ADM" -H "$H" "$U$1"; }
+acode() { curl -s -m 5 -o /dev/null -w '%{http_code}' -b "$ADM" -H "$H" "$U$1"; }
+# apost path -> "<status> <location>" of a form post with the admin's token
+apost() {
+  curl -s -m 20 -b "$ADM" -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" --data-urlencode "csrf=$(apage / | token_of)" "$U$1" | sed 's|http://[^/]*||'
+}
+gcode() { curl -s -m 5 -o /dev/null -w '%{http_code}' -b "$GJAR" -H "$H" "$U/"; }
+gup() { printf '%s' "$2" > "$WORK/$1"; json_name "$(curl -s -m 5 -F key=GONEKEY -F "file=@$WORK/$1" "$U/api/upload")"; }
+banned_of() { sql "SELECT banned FROM users WHERE id=$1" | tail -1; }
+
+check "admin: a non-admin gets a 404" "404" "$(code /a/users)"
+check "admin: ... on a POST too" "404 " "$(upost /a/users/6/ban)"
+check "admin: without a session, the login page" "303" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/a/users")"
+ADMIN_LIST=$(apage /a/users)
+check_contains "admin: the list shows the user" "gone@example.com" "$ADMIN_LIST"
+check_contains "admin: the header links to it" 'href="/a/users">Admin</a>' "$(apage /)"
+check "admin: an account waiting for approval is not listed" "0" "$(printf '%s' "$ADMIN_LIST" | grep -c '/a/users/3/uploads')"
+
+G1=$(gup gone1.png first); G2=$(gup gone2.txt second)
+check_contains "admin: a user's uploads" "src=\"/$G1\"" "$(apage /a/users/6/uploads)"
+
+check "admin: ban" "303 /a/users?done=banned" "$(apost /a/users/6/ban)"
+check "admin: ... the session is gone" "303" "$(gcode)"
+check "admin: ... no upload" '["user_banned"] 401' "$(curl -s -m 5 -w ' %{http_code}' -F key=GONEKEY -F "file=@$WORK/gone1.png" "$U/api/upload")"
+check "admin: ... no download" "404" "$(public "$G1")"
+check "admin: ... no picture in the list" "0" "$(apage /a/users/6/uploads | grep -c "src=\"/$G1\"")"
+check "admin: unban" "303 /a/users?done=unbanned" "$(apost /a/users/6/unban)"
+check "admin: ... the old session stays signed out" "303" "$(gcode)"
+check "admin: ... served again" "200" "$(public "$G1")"
+
+check "admin: GET of an upload deletion only asks" "200" "$(acode "/a/users/6/uploads/$G2/delete")"
+check "admin: delete one upload" "303 /a/users/6/uploads?done=deleted" "$(apost "/a/users/6/uploads/$G2/delete")"
+check "admin: ... no longer served" "404" "$(public "$G2")"
+
+check "admin: cannot ban #1" "403 " "$(apost /a/users/1/ban)"
+check "admin: cannot ban oneself" "403 " "$(apost /a/users/5/ban)"
+check "admin: cannot delete #1" "403 " "$(apost /a/users/1/delete)"
+check "admin: ... nobody was banned" "0 0" "$(banned_of 1) $(banned_of 5)"
+
+mkdir -p "$ST/thumbnails/$(md5 6)/x"; : > "$ST/thumbnails/$(md5 6)/x/t"
+check "admin: GET of a user deletion only asks" "200" "$(acode /a/users/6/delete)"
+check "admin: ... and the file is still served" "200" "$(public "$G1")"
+check "admin: delete the user" "303 /a/users?done=user_deleted" "$(apost /a/users/6/delete)"
+check "admin: ... the row, the uploads and the preferences are gone" "0 0 0" \
+  "$(sql "SELECT COUNT(*) FROM users WHERE id=6" | tail -1) $(sql "SELECT COUNT(*) FROM uploads WHERE user_id=6" | tail -1) $(sql "SELECT COUNT(*) FROM preferences WHERE user_id=6" | tail -1)"
+check "admin: ... so are the directories" "no no" "$([ -e "$ST/uploads/$(md5 6)" ] && echo yes || echo no) $([ -e "$ST/thumbnails/$(md5 6)" ] && echo yes || echo no)"
+check "admin: ... not served" "404" "$(public "$G1")"
+check "admin: ... others keep their files" "200" "$(public old.txt)"
+
+# The name has a line break: each line of the log still carries it whole.
+check "admin: the ban is logged once" "1" "$(grep -c 'admin 5 banned user 6 "go\\nne"' "$WORK/server.log")"
+check "admin: the unban is logged" "1" "$(grep -c 'admin 5 unbanned user 6 "go\\nne"' "$WORK/server.log")"
+check "admin: the upload deletion is logged" "1" "$(grep -c "admin 5 deleted the upload $G2 of user 6" "$WORK/server.log")"
+check "admin: the user deletion is logged" "1" "$(grep -c 'admin 5 deleted user 6 "go\\nne"' "$WORK/server.log")"
+check "admin: refusals are logged" "3" "$(grep -c 'refused an admin action: by user 5' "$WORK/server.log")"
+check "admin: no address in the log" "0" "$(grep -c 'gone@example.com\|adm@example.com' "$WORK/server.log")"
+
 # Outage: the database goes away, zup answers 503 (not 500, not a hang), and recovers by itself.
 printf 'z' > "$WORK/three"
 "$HERE/test-db.sh" down
