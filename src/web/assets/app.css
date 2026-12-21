@@ -17,3 +17,7 @@ header.site .usage { font-size: 0.875rem; }
 .uploads form { margin: 0; }
 .uploads button { margin: 0; width: auto; padding: 0.25rem 0.75rem; }
 .pagination { display: flex; gap: 1rem; justify-content: center; align-items: center; }
+.users td.name { max-width: 16rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.users td:last-child { white-space: nowrap; }
+.users form { margin: 0; display: inline; }
+.users button, .users a[role="button"] { display: inline-block; margin: 0; width: auto; padding: 0.25rem 0.75rem; }
