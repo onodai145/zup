@@ -96,8 +96,9 @@ fn writeBanned(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, banned_no
         if (!mayManage(v.user.id, now_is)) return try refused(self, arena, v, id, action);
         if (now_is.banned != banned_now) return error.AdminWriteFailed;
     }
-    // A ban signs the account out; lifting it must not bring an old session back.
-    if (banned_now) _ = self.state.sessions.destroyAllForUser(self.io, id);
+    // A ban signs the account out. Lifting it signs it out too: a login that read the row before
+    // the ban may have made its session after the ban, and must not come back to life now.
+    _ = self.state.sessions.destroyAllForUser(self.io, id);
     return null;
 }
 
@@ -153,7 +154,7 @@ pub fn deleteUpload(self: anytype, arena: Allocator, req: ui.Request, v: ui.View
         return error.AdminWriteFailed;
     }
     uploads_ui.removeFiles(self.io, self.root, id, up.name);
-    log.info("admin {d} deleted the upload {s} of user {d} \"{f}\"", .{ v.user.id, up.name, id, std.zig.fmtString(target.name) });
+    log.info("admin {d} deleted the upload {f} of user {d} \"{f}\"", .{ v.user.id, std.zig.fmtString(up.name), id, std.zig.fmtString(target.name) });
     return self.redirect(arena, .see_other, try std.fmt.allocPrint(arena, "/a/users/{d}/uploads?done=deleted", .{id}));
 }
 
@@ -193,7 +194,9 @@ pub fn deleteUser(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer
 
     // Preferences, and any upload made meanwhile, go by the foreign keys.
     if (!try self.db.deleteUser(v.user.id, id)) {
-        if (try findTarget(self, arena, id)) |now_is| {
+        // Is the row still there? findTarget cannot say: it also hides an account that waits again.
+        if ((try self.db.findAccount(arena, id)) != null) {
+            const now_is = (try findTarget(self, arena, id)) orelse return self.notFound(arena);
             if (!mayManage(v.user.id, now_is)) return refused(self, arena, v, id, "delete");
             return error.AdminWriteFailed;
         }
@@ -596,4 +599,44 @@ test "deleting a user whose row is gone at the last step: 404, and the directori
     fx.db.during_admin_write = .{ .ctx = &gone, .run = Gone.run };
     try testing.expectEqual(std.http.Status.not_found, (try fx.signedPost("/a/users/8/delete", me, "", t0)).status);
     try testing.expect(!try dirOf(&fx, "uploads", 8));
+}
+
+test "deleting a user: a row that stays but is no longer listed keeps its files" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    try fx.putFile(8, "orphan.png");
+    const me = try fx.signIn(t0);
+    // At the second admin write (the delete) the target has become an admin and is waiting
+    // for confirmation again: the guard refuses, and findTarget no longer sees the account.
+    const Late = struct {
+        fx: *Fx,
+        calls: u32 = 0,
+        fn run(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.calls == 2) {
+                self.fx.db.logins.items[3].admin = true;
+                self.fx.db.logins.items[3].confirmed = false;
+            }
+        }
+    };
+    var late: Late = .{ .fx = &fx };
+    fx.db.during_admin_write = .{ .ctx = &late, .run = Late.run };
+    try testing.expectEqual(std.http.Status.not_found, (try fx.signedPost("/a/users/8/delete", me, "", t0)).status);
+    try testing.expect(try dirOf(&fx, "uploads", 8));
+    try testing.expect((try fx.db.findAccount(fx.arena(), 8)) != null);
+}
+
+test "unban also drops sessions that a login racing the ban created" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    const me = try fx.signIn(t0);
+    const theirs = try fx.signInAs("user%40example.com", t0);
+    // The ban reached the database after the login had read the row but before it made its
+    // session: the account is banned and holds a session.
+    fx.db.logins.items[3].banned = true;
+    try testing.expectEqualStrings("/a/users?done=unbanned", (try fx.signedPost("/a/users/8/unban", me, "", t0)).location.?);
+    try testing.expectEqualStrings("/login", (try fx.get("/", theirs, t0)).location.?);
 }
