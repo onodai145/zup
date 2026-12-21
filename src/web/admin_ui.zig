@@ -86,10 +86,10 @@ pub fn users(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer) !ui
 }
 
 /// Makes the account banned or not. Null when it is so; otherwise the answer to send.
-fn writeBanned(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, banned_now: bool, now_ms: i64) !?ui.Response {
+/// `action` names what the admin asked for, for the log of a refusal: a deletion bans first.
+fn writeBanned(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, banned_now: bool, action: []const u8, now_ms: i64) !?ui.Response {
     var buf: [19]u8 = undefined;
     const now = clock.formatUtc(&buf, @intCast(@divFloor(now_ms, 1000)));
-    const action = if (banned_now) "ban" else "unban";
     if (!try self.db.setBanned(v.user.id, id, banned_now, now)) {
         // No row changed. The rule comes before the state, so that a refused write is never
         // taken for one already done (2c spec, section 4).
@@ -106,7 +106,7 @@ fn writeBanned(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, banned_no
 pub fn setBanned(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, banned_now: bool, now_ms: i64) !ui.Response {
     const target = (try findTarget(self, arena, id)) orelse return self.notFound(arena);
     if (!mayManage(v.user.id, target)) return refused(self, arena, v, id, if (banned_now) "ban" else "unban", true);
-    if (try writeBanned(self, arena, v, id, banned_now, now_ms)) |answer| return answer;
+    if (try writeBanned(self, arena, v, id, banned_now, if (banned_now) "ban" else "unban", now_ms)) |answer| return answer;
     log.info("admin {d} {s} user {d} \"{f}\"", .{ v.user.id, if (banned_now) "banned" else "unbanned", id, std.zig.fmtString(target.name) });
     return self.redirect(arena, .see_other, if (banned_now) "/a/users?done=banned" else "/a/users?done=unbanned");
 }
@@ -193,7 +193,7 @@ pub fn deleteUser(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer
     }
 
     // No new sign-in and no new upload while the files go.
-    if (try writeBanned(self, arena, v, id, true, now_ms)) |answer| return answer;
+    if (try writeBanned(self, arena, v, id, true, "delete", now_ms)) |answer| return answer;
 
     const Db = @TypeOf(self.db);
     const Rows = struct {
