@@ -79,18 +79,22 @@ pub fn main(init: std.process.Init) !void {
     // The queue and its worker (spec 2d, section 4.2). The queue stays where it is: the worker holds its address.
     var smtp: smtp_curl.Smtp = undefined;
     var mail_queue: outbox.Outbox = undefined;
-    const mail_on = cfg.mail != null;
-    if (mail_on) {
+    // Each stage is undone on its own, however far the start got.
+    var curl_ready = false;
+    var queue_ready = false;
+    defer {
+        if (queue_ready) mail_queue.deinit();
+        if (curl_ready) smtp_curl.globalCleanup();
+    }
+    if (cfg.mail != null) {
         try smtp_curl.globalInit();
+        curl_ready = true;
         smtp = .{ .gpa = init.gpa, .io = io, .settings = &cfg.mail.?, .site_name = cfg.site_name };
         mail_queue = try outbox.Outbox.init(init.gpa, io, smtp.deliverer(), outbox.default_capacity);
+        queue_ready = true;
         try mail_queue.start();
         ui_state.mail = &mail_queue;
     }
-    defer if (mail_on) {
-        mail_queue.deinit();
-        smtp_curl.globalCleanup();
-    };
 
     var app: server.App(mysql.Db) = .{ .gpa = init.gpa, .io = io, .cfg = &cfg, .db = &db, .root = root, .debounce = &debounce, .ui = &ui_state };
     var listener = try addr.listen(io, .{ .reuse_address = true });

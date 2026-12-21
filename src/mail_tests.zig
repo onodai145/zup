@@ -77,7 +77,7 @@ test "starttls: a certificate for another name is refused" {
     s.username = "zup";
     s.password = "zup-test-secret";
     const code = try failedWith(send(s, "you@example.com", "t5 wrong name", "Hello.\n"));
-    try testing.expect(code == c.CURLE_PEER_FAILED_VERIFICATION or code == c.CURLE_SSL_CONNECT_ERROR);
+    try testing.expectEqual(@as(i32, c.CURLE_PEER_FAILED_VERIFICATION), code);
 }
 
 test "starttls: a certificate from a CA that is not trusted is refused" {
@@ -88,7 +88,7 @@ test "starttls: a certificate from a CA that is not trusted is refused" {
     s.username = "zup";
     s.password = "zup-test-secret";
     const code = try failedWith(send(s, "you@example.com", "t6 untrusted", "Hello.\n"));
-    try testing.expect(code == c.CURLE_PEER_FAILED_VERIFICATION or code == c.CURLE_SSL_CONNECT_ERROR);
+    try testing.expectEqual(@as(i32, c.CURLE_PEER_FAILED_VERIFICATION), code);
 }
 
 test "starttls: a wrong password is refused" {

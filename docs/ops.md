@@ -42,7 +42,7 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
   `SESSION_LIFETIME`(セッションのアイドル期限、分。既定 120、1〜1440)、`LOGIN_RATE_LIMIT`(1つの接続元が 60 秒に送れる `POST /login` の回数。既定 20、1〜10000)、`SITE_NAME`(既定 `uPste`)、`OWNER_NAME` / `OWNER_EMAIL`(アカウントのトップと FAQ の連絡先)、`OWNER_GPG`(脆弱性報告用の公開鍵の URL。`https://` のみ。未設定なら出さない)。
 - メール(第2段階の 2d)の設定。**`APP_URL` と `MAIL_HOST` の両方**を設定したときだけ、メールを送る(片方だけなら、`MailSettingIncomplete` で起動しない)。
   `APP_URL`(`https://host[:port]`。メールのリンクの根拠。リクエストの `Host` は使わない。`http://` でループバック以外だと、起動時に警告する)、
-  `MAIL_HOST`、`MAIL_PORT`(既定 587)、
+  `MAIL_HOST`(IPv6 のリテラルは `[::1]` と書く。送信は確かめた)、`MAIL_PORT`(既定 587)、
   `MAIL_ENCRYPTION`(`tls` = STARTTLS を必須にする(既定。使えないサーバーには送らない)、`ssl` = 465 などの暗黙の TLS、`null` または空 = 暗号化なし(起動時に警告))、
   `MAIL_USERNAME` / `MAIL_PASSWORD`(ユーザー名が空なら認証しない。パスワードだけがあるのは設定の誤りとして拒否する)、`MAIL_FROM`(必須。送信元のアドレス)、`MAIL_CA_FILE`(任意。検証に使う CA 証明書のファイル。既定はシステムの CA)。
   証明書とホスト名の検証は常に有効で、無効にする設定はない。`all_proxy` などのプロキシの環境変数は、メールには使わない。
