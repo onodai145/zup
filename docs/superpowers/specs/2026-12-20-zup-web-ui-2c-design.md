@@ -3,7 +3,7 @@
 - 日付: 2026-12-20
 - 対象: 第2段階(Web UI)のうち 2c。
 - 親の仕様: `2026-12-18-zup-web-ui-2a-design.md`(2a 仕様)、`2026-12-20-zup-web-ui-2b-design.md`(2b 仕様)、`2026-12-18-zup-core-design.md`(コア仕様)。この文書は、2b 仕様の DB の権限を**拡張**する。
-- 状態: 確認待ち
+- 状態: 承認済み(実装計画: `docs/superpowers/plans/2026-12-20-zup-web-ui-2c.md`)
 
 ## 1. 目的と範囲
 

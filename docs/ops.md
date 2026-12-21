@@ -58,21 +58,25 @@ GRANT SELECT ON upste.users TO 'zup'@'127.0.0.1';
 GRANT SELECT, INSERT, UPDATE, DELETE ON upste.uploads TO 'zup'@'127.0.0.1';
 -- Web UI(2a): ログイン時のパスワードの再ハッシュ。
 GRANT UPDATE (password, updated_at) ON upste.users TO 'zup'@'127.0.0.1';
--- Web UI(2b): API キーの再発行と、設定の画面。users で書けるのは、ここまでの列(password、apikey、updated_at)だけ。
+-- Web UI(2b): API キーの再発行と、設定の画面。
 GRANT UPDATE (apikey, updated_at) ON upste.users TO 'zup'@'127.0.0.1';
 GRANT SELECT, INSERT, UPDATE ON upste.preferences TO 'zup'@'127.0.0.1';
+-- Web UI(2c): 管理画面の BAN と削除。users で書けるのは、ここまでの列(password、apikey、banned、updated_at)と、行の削除だけ。
+GRANT UPDATE (banned, updated_at) ON upste.users TO 'zup'@'127.0.0.1';
+GRANT DELETE ON upste.users TO 'zup'@'127.0.0.1';
 ```
 
-既存の環境で、Web UI を使い始めるときは、`-- Web UI` の3つの `GRANT` を足す。2b の2つを忘れると、アップロードの一覧、設定、API キーの再発行がエラーになる(アップロードと配信には影響しない)。
+既存の環境で、Web UI を使い始めるときは、`-- Web UI` の `GRANT` をすべて足す。2b の分を忘れると、アップロードの一覧、設定、API キーの再発行が、2c の分を忘れると、管理画面の BAN と削除がエラーになる(アップロードと配信には影響しない)。
 
-## Web UI(第2段階の 2a と 2b)
+## Web UI(第2段階の 2a〜2c)
 
-設計: `docs/superpowers/specs/2026-12-18-zup-web-ui-2a-design.md`、`docs/superpowers/specs/2026-12-20-zup-web-ui-2b-design.md`。
+設計: `docs/superpowers/specs/2026-12-18-zup-web-ui-2a-design.md`、`docs/superpowers/specs/2026-12-20-zup-web-ui-2b-design.md`、`docs/superpowers/specs/2026-12-20-zup-web-ui-2c-design.md`。
 
 - できること: ログイン、ログアウト、アカウントのトップ(API キーの表示と再発行、API の説明、ブラウザからのアップロード)、アップロードの一覧と削除、設定(タイムゾーン、1ページの件数)、bash スクリプトの配布、FAQ、所有者の閲覧を数えない処理。
-  **登録、メール確認、承認、パスワードリセット、管理画面は、旧 PHP のまま**(2c と 2d で zup に移す)。API キーを再発行しても、通知のメールは送らない(2d)。
+  管理画面は、ユーザーの一覧、BAN と解除、削除、ユーザーごとのアップロードの一覧と削除(下の「管理画面」)。
+  **登録、メール確認、承認と却下、パスワードリセットは、旧 PHP のまま**(2d で zup に移す)。API キーを再発行しても、通知のメールは送らない(2d)。
 - **共存の間は `UI_BASE_PATH=/z`** にする。画面は `/z/`、`/z/login`、`/z/assets/...` に出る。ルートの `/`、`/login`、`/u/...`、`/a/...` は PHP のまま。
-  ログインの入口を zup に切り替えると、PHP のままの画面(管理画面など)に、PHP のセッションなしで入れなくなるため。
+  ログインの入口を zup に切り替えると、PHP のままの画面(承認の画面など)に、PHP のセッションなしで入れなくなるため。
   Traefik は `PathPrefix(`/z/`)` と `Path(`/z`)` を zup に振る(`docs/docker.md`)。最終の切り替え(2d の後)で `UI_BASE_PATH` を空にする。
 - **セッションはプロセスのメモリにある。再起動すると、全員がログインし直す。** 同時に持てるセッションは、1ユーザーあたり 16 件(超えると、そのユーザーの最も長く使っていないものが消える)、全体で 4096 件(満杯なら期限切れを消し、それでも満杯なら、誰のものでも最も長く使っていないものが消える)。
   ログインしていない訪問者の状態は持たない。ログインフォームは、専用の Cookie(HTTPS では `__Host-zup_login`)から作ったトークンを使う。
@@ -97,6 +101,20 @@ GRANT SELECT, INSERT, UPDATE ON upste.preferences TO 'zup'@'127.0.0.1';
 - 削除は、行を消してから、ファイルと旧 PHP のサムネイルを消す。空になったディレクトリは残す。ファイルを消せなくても応答は成功になり、ログに `could not delete` の警告が出る。zup が開かない形の名前の行は、全件削除で行だけが消え、`left the file of a deleted upload` の警告(利用者の ID と名前)が出る。
 - 件数が非常に多い全件削除は、前段のプロキシのタイムアウトで、エラー画面になることがある。接続が切れても zup は削除を続ける(5000 件の削除中に接続を切り、全件が消えることを確認)。一覧を開き直して確認し、残っていれば、もう一度実行する。
 - アップロードの日時は、システムの tzdata(`/usr/share/zoneinfo`)で変換する。将来の切り替えを列挙しない形式(`zic -b slim`)の tzdata では、夏時間のある地域の日時が UTC で表示される(Debian 系と、配布している Docker イメージは、列挙する形式)。
+
+### 管理画面(`/a`)
+
+- 使えるのは、`admin = 1` のユーザーと番号 1 のユーザー。ほかの人には、どのメソッドでも 404(ログインしていなければログインへ)。
+- ほかの管理者への BAN・解除・削除と、管理者のアップロードの削除は、番号 1 だけができる。番号 1 の BAN と削除、自分自身の BAN と削除は、誰もできない(403)。自分のアップロードの削除はできる。
+  この規則は、画面の処理と、更新する SQL の条件の両方にある。後者は zup の処理の誤りへの備えで、乗っ取られたプロセスへの備えではない(同じ DB ユーザーが `banned` と `DELETE` の権限を持つ)。
+- メール確認と承認を待つ申請中のアカウントは、一覧に出ず、操作もできない(承認と却下は 2d)。
+- ユーザーの削除は、アカウント、設定、全アップロードとファイルを消し、元に戻せない。途中で DB が失敗したら、相手は BAN されたまま残る。もう一度削除すると、続きから終わる。
+  行を消したあとで、ディレクトリ(`uploads/<md5(id)>`、`thumbnails/<md5(id)>`)を丸ごと消すので、行のないファイルも消える。ディレクトリを消せなくても応答は成功で、`could not delete` の警告が出る。
+- BAN は、相手のセッションをすべて消す。解除しても、元のセッションは戻らない。BAN された人のファイルは、配信されない。
+- 管理者が、ほかの人のアップロードの一覧を開くと、表示した画像が、閲覧数に加わる(同じ接続元と名前は 60 分に 1 回)。
+- 操作は info、拒否は warn で、ログに残る(`admin 5 banned user 6 "name"`、`refused an admin action: by user 5, ban of user 1`)。ユーザー名は 1 行に収まる形にエスケープして出し、メールアドレスは出さない。
+- **旧 PHP の「却下」(`POST /a/users/{id}/reject`)は、相手が申請中かどうかも、番号 1 かどうかも確かめず削除する**(旧実装の不具合)。承認の画面を旧 PHP で使う間は、管理者のアカウントの扱いに注意する。
+- 本番の前提(`docs/cutover.md` の第 1 節): `uploads` と `preferences` の、`users` への外部キーが `ON DELETE CASCADE` であること。
 
 ## ファイルの権限(旧 PHP と共存するために必須)
 

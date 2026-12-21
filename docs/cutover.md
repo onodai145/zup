@@ -1,6 +1,6 @@
 # 旧 uPste(PHP)から zup(コア段階)への切り替え
 
-コア段階の zup は `POST /api/upload` と配信だけを受け持つ。Web UI、管理画面、ログインは旧 PHP のまま動かす(並行運用)。
+コア段階の zup は `POST /api/upload` と配信だけを受け持つ。Web UI(管理画面を含む)とログインは旧 PHP のまま動かす(並行運用)。zup の画面を使い始めるときは、`docs/ops.md` の「Web UI」を読む。
 スキーマを変えないので、いつでも nginx の振り分けを戻すだけで元の状態になる。
 
 ## 0. 準備(ホスト、DB ユーザー、環境ファイル)
@@ -71,10 +71,20 @@
    `preferences` の列が `tests/schema.sql` と違えば、直してから進む。行がない利用者、重複、知らないタイムゾーン名、範囲外の件数があっても、zup は動く。
    1行目は、アップロード日時の読み方の確認。`created_at` は `TIMESTAMP` で、DB のセッションのタイムゾーンを通して読み書きされる。zup も旧 PHP もこれを変えないので、書いたときと同じ値が読める。サーバーのタイムゾーンに夏時間がある場合は、時刻を戻す1時間の値が区別できない。
 
+6. **管理画面(2c)の前提**(ユーザーの削除を使う場合):
+
+   ```sql
+   SELECT TABLE_NAME, CONSTRAINT_NAME, REFERENCED_TABLE_NAME, DELETE_RULE
+   FROM information_schema.REFERENTIAL_CONSTRAINTS
+   WHERE CONSTRAINT_SCHEMA = 'upste' AND REFERENCED_TABLE_NAME = 'users';
+   ```
+
+   `uploads` と `preferences` の両方が、`DELETE_RULE = CASCADE` で出ること。`preferences` の行が出ないと、削除したユーザーの設定が残る。`RESTRICT` だと、削除が失敗し、相手は BAN されたまま残る。違っていたら、ユーザーの削除を使う前に直す。
+
 ## 2. 旧 PHP 側の設定(並行運用中のみ)
 
 旧 PHP は `uploads_size:{id}` などの集計を `Cache::rememberForever` で保持し、zup はそれを無効化できない。
-zup の画面で削除した分も、旧 PHP の集計には反映されない。
+zup の画面で削除した分も、旧 PHP の集計には反映されない。管理画面の BAN と、ユーザーの削除も同じで、旧 PHP が持つユーザー数(`users`)と、ユーザーごとの件数は、古いままになる。
 画面の集計値が古くなるのを避けるため、並行運用の間は旧 PHP の `.env` を `CACHE_DRIVER=array` にして `php artisan config:cache` を再実行する。
 ファイルキャッシュを使っていた場合は、`php artisan cache:clear` も実行する。
 
@@ -117,6 +127,9 @@ zup の画面で削除した分も、旧 PHP の集計には反映されない�
 - 閲覧数の重複抑止(同じ IP と名前は 1 回だけ数える)の時間は 60 分。旧 PHP の `Cache::put($key, 1, 60)` は Laravel 5.2 では分単位なので同じ。
   zup の記録はプロセス内だけで、再起動すると消える。最大 65536 組を覚え、満杯のときは重複抑止せずに数える。
 - アップロードの応答は成功時も `Connection: close` を付けて接続を閉じる(multipart の終端のあとに読み残しがあると、次のリクエストとして解釈されるのを避けるため)。
+- 管理画面(2c): 旧 PHP は番号 1 の BAN と削除だけを断り、ほかの管理者や自分自身には、BAN も削除もできた。zup は、ほかの管理者への BAN・解除・削除を番号 1 だけに限り、自分自身の BAN と削除も断る(403)。
+- 管理画面(2c): ユーザーの一覧は、旧 PHP が常に「承認済みかつ確認済み」だけを出した。zup は、`REQUIRE_USER_APPROVAL` と `REQUIRE_EMAIL_VERIFICATION` が有効な分だけ、その条件で隠す。
+- 管理画面(2c): ユーザーの削除と、1件のアップロードの削除は、確認の画面を挟む(GET は何も変えない)。BAN と解除は、確認なしで即時。
 
 ## 7. 戻す
 
