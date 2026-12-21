@@ -227,6 +227,24 @@ pub const Db = struct {
     pub fn updateApiKey(self: *Db, id: u64, key: []const u8, now: []const u8) !void {
         return self.run(updateApiKeyOp, .{ id, key, now });
     }
+    pub fn countAccounts(self: *Db, f: model.AccountFilter) !u64 {
+        return self.run(countAccountsOp, .{f});
+    }
+    pub fn listAccounts(self: *Db, arena: std.mem.Allocator, f: model.AccountFilter, limit: u64, offset: u64) ![]const model.Account {
+        return self.run(listAccountsOp, .{ arena, f, limit, offset });
+    }
+    pub fn findAccount(self: *Db, arena: std.mem.Allocator, id: u64) !?model.Account {
+        return self.run(findAccountOp, .{ arena, id });
+    }
+    pub fn setBanned(self: *Db, actor_id: u64, target_id: u64, banned: bool, now: []const u8) !bool {
+        return self.run(setBannedOp, .{ actor_id, target_id, banned, now });
+    }
+    pub fn deleteUser(self: *Db, actor_id: u64, target_id: u64) !bool {
+        return self.run(deleteUserOp, .{ actor_id, target_id });
+    }
+    pub fn adminDeleteUpload(self: *Db, upload_id: u64, target_id: u64, actor_id: u64) !bool {
+        return self.run(adminDeleteUploadOp, .{ upload_id, target_id, actor_id });
+    }
 };
 
 // ---- prepared statement helpers -------------------------------------------------
@@ -765,4 +783,155 @@ fn execRawOp(conn: *c.MYSQL, sql: []const u8) Error!void {
         if (errno != c.ER_DUP_ENTRY) log.warn("raw query failed ({d}): {s}", .{ errno, c.mysql_error(conn) });
         return classify(errno);
     }
+}
+
+// ---- the admin pages (2c spec) ----------------------------------------------------
+
+/// An account with its uploads counted, in one statement.
+const account_select = "SELECT u.id, u.name, u.email, u.admin, u.enabled, u.banned, u.confirmed, " ++
+    "COALESCE(TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', u.created_at), -1), " ++
+    "COUNT(o.id), CAST(COALESCE(SUM(o.size), 0) AS UNSIGNED) " ++
+    "FROM users u LEFT JOIN uploads o ON o.user_id = u.id ";
+
+/// Every users column selected: not every server infers that they depend on the key.
+const account_group = " GROUP BY u.id, u.name, u.email, u.admin, u.enabled, u.banned, u.confirmed, u.created_at";
+
+/// Two parameters: whether confirmation is required, and whether approval is.
+const account_filter = "WHERE (? = 0 OR u.confirmed = 1) AND (? = 0 OR u.enabled = 1)";
+
+fn fetchAccounts(st: Stmt, arena: std.mem.Allocator) Error![]const model.Account {
+    var id: u64 = 0;
+    var name_buf: [1100]u8 = undefined;
+    var name_len: c_ulong = 0;
+    var email_buf: [1100]u8 = undefined;
+    var email_len: c_ulong = 0;
+    var admin: i8 = 0;
+    var enabled: i8 = 0;
+    var banned: i8 = 0;
+    var confirmed: i8 = 0;
+    var created: i64 = 0;
+    var count: u64 = 0;
+    var bytes: u64 = 0;
+    var res: [10]c.MYSQL_BIND = undefined;
+    outU64(&res[0], &id);
+    outStr(&res[1], &name_buf, &name_len);
+    outStr(&res[2], &email_buf, &email_len);
+    outBool(&res[3], &admin);
+    outBool(&res[4], &enabled);
+    outBool(&res[5], &banned);
+    outBool(&res[6], &confirmed);
+    bindI64(&res[7], &created);
+    outU64(&res[8], &count);
+    outU64(&res[9], &bytes);
+    try st.bindResult(&res);
+    var list: std.ArrayList(model.Account) = .empty;
+    while (try st.fetch()) {
+        list.append(arena, .{
+            .id = id,
+            .name = arena.dupe(u8, name_buf[0..name_len]) catch return error.OutOfMemory,
+            .email = arena.dupe(u8, email_buf[0..email_len]) catch return error.OutOfMemory,
+            .admin = admin != 0,
+            .enabled = enabled != 0,
+            .banned = banned != 0,
+            .confirmed = confirmed != 0,
+            .created = if (created < 0) null else created,
+            .upload_count = count,
+            .upload_bytes = bytes,
+        }) catch return error.OutOfMemory;
+    }
+    return list.items;
+}
+
+fn countAccountsOp(conn: *c.MYSQL, f: model.AccountFilter) Error!u64 {
+    const st = try Stmt.open(conn, "SELECT COUNT(*) FROM users u " ++ account_filter);
+    defer st.close();
+    var confirmed: u64 = @intFromBool(f.require_confirmed);
+    var enabled: u64 = @intFromBool(f.require_enabled);
+    var params: [2]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &confirmed);
+    inU64(&params[1], &enabled);
+    try st.execute(&params);
+    var n: u64 = 0;
+    var res: [1]c.MYSQL_BIND = undefined;
+    outU64(&res[0], &n);
+    try st.bindResult(&res);
+    _ = try st.fetch();
+    return n;
+}
+
+fn listAccountsOp(conn: *c.MYSQL, arena: std.mem.Allocator, f: model.AccountFilter, limit_in: u64, offset_in: u64) Error![]const model.Account {
+    const st = try Stmt.open(conn, account_select ++ account_filter ++ account_group ++ " ORDER BY u.id LIMIT ? OFFSET ?");
+    defer st.close();
+    var confirmed: u64 = @intFromBool(f.require_confirmed);
+    var enabled: u64 = @intFromBool(f.require_enabled);
+    var limit = limit_in;
+    var offset = offset_in;
+    var params: [4]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &confirmed);
+    inU64(&params[1], &enabled);
+    inU64(&params[2], &limit);
+    inU64(&params[3], &offset);
+    try st.execute(&params);
+    return fetchAccounts(st, arena);
+}
+
+fn findAccountOp(conn: *c.MYSQL, arena: std.mem.Allocator, id_in: u64) Error!?model.Account {
+    const st = try Stmt.open(conn, account_select ++ "WHERE u.id = ?" ++ account_group);
+    defer st.close();
+    var id = id_in;
+    var params: [1]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &id);
+    try st.execute(&params);
+    const rows = try fetchAccounts(st, arena);
+    return if (rows.len == 0) null else rows[0];
+}
+
+// The conditions below repeat the rules of 2c spec, section 4, against a mistake in the handler:
+// never #1, never oneself, another admin only by #1.
+
+fn setBannedOp(conn: *c.MYSQL, actor_in: u64, target_in: u64, banned_in: bool, now: []const u8) Error!bool {
+    const st = try Stmt.open(conn, "UPDATE users SET banned = ?, updated_at = ? " ++
+        "WHERE id = ? AND id <> 1 AND id <> ? AND (admin = 0 OR ? = 1)");
+    defer st.close();
+    var banned: u64 = @intFromBool(banned_in);
+    var target = target_in;
+    var actor = actor_in;
+    var l: c_ulong = undefined;
+    var params: [5]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &banned);
+    inStr(&params[1], now, &l);
+    inU64(&params[2], &target);
+    inU64(&params[3], &actor);
+    inU64(&params[4], &actor);
+    try st.execute(&params);
+    return st.affected() > 0;
+}
+
+fn deleteUserOp(conn: *c.MYSQL, actor_in: u64, target_in: u64) Error!bool {
+    const st = try Stmt.open(conn, "DELETE FROM users WHERE id = ? AND id <> 1 AND id <> ? AND (admin = 0 OR ? = 1)");
+    defer st.close();
+    var target = target_in;
+    var actor = actor_in;
+    var params: [3]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &target);
+    inU64(&params[1], &actor);
+    inU64(&params[2], &actor);
+    try st.execute(&params);
+    return st.affected() > 0;
+}
+
+fn adminDeleteUploadOp(conn: *c.MYSQL, upload_in: u64, target_in: u64, actor_in: u64) Error!bool {
+    const st = try Stmt.open(conn, "DELETE FROM uploads WHERE id = ? AND user_id = ? AND EXISTS " ++
+        "(SELECT 1 FROM users u WHERE u.id = uploads.user_id AND (? = 1 OR u.id = ? OR (u.id <> 1 AND u.admin = 0)))");
+    defer st.close();
+    var upload = upload_in;
+    var target = target_in;
+    var actor = actor_in;
+    var params: [4]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &upload);
+    inU64(&params[1], &target);
+    inU64(&params[2], &actor);
+    inU64(&params[3], &actor);
+    try st.execute(&params);
+    return st.affected() > 0;
 }

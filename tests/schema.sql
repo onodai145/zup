@@ -61,3 +61,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON upste.uploads TO 'zup'@'%';
 -- Web UI (spec 2b): a new API key, and the preferences page.
 GRANT UPDATE (apikey, updated_at) ON upste.users TO 'zup'@'%';
 GRANT SELECT, INSERT, UPDATE ON upste.preferences TO 'zup'@'%';
+
+-- Web UI (spec 2c): the admin pages ban and delete users.
+GRANT UPDATE (banned, updated_at) ON upste.users TO 'zup'@'%';
+GRANT DELETE ON upste.users TO 'zup'@'%';

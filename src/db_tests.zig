@@ -96,8 +96,6 @@ test "users: updatePassword writes the hash and the time, and zup may change not
 
     // least privilege (spec 2a, section 4): the grant is for two columns of users
     try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET admin = 1 WHERE id = 3"));
-    try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET banned = 0 WHERE id = 2"));
-    try testing.expectError(error.QueryFailed, db.execRaw("DELETE FROM users WHERE id = 3"));
     try testing.expectError(error.QueryFailed, db.execRaw("INSERT INTO users (name, email, apikey, password) VALUES ('n', 'n@example.com', 'KEYN', 'x')"));
 }
 
@@ -325,8 +323,85 @@ test "least privilege: zup cannot modify users or drop tables" {
     var db = try connectAs("zup", "zup-test-pw");
     defer db.deinit();
     try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET admin = 1"));
-    try testing.expectError(error.QueryFailed, db.execRaw("DELETE FROM users"));
+    try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET enabled = 1"));
+    try testing.expectError(error.QueryFailed, db.execRaw("INSERT INTO users (name, email, apikey, password) VALUES ('n', 'n@example.com', 'KEYN', 'x')"));
+    try testing.expectError(error.QueryFailed, db.execRaw("DELETE FROM preferences"));
     try testing.expectError(error.QueryFailed, db.execRaw("DROP TABLE uploads"));
+}
+
+test "admin: accounts with their counts, the guards of spec 2c, and the foreign keys" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    try root.execRaw("INSERT INTO users (id, name, email, apikey, password, admin, enabled, banned, confirmed, created_at) VALUES " ++
+        "(4, 'admin2', 'a2@example.com', 'KEY4', 'x', 1, 1, 0, 1, '2016-01-01 03:04:05'), " ++
+        "(5, 'user', 'u@example.com', 'KEY5', 'x', 0, 1, 0, 1, NULL), " ++
+        "(6, 'admin3', 'a3@example.com', 'KEY6', 'x', 1, 1, 0, 1, NULL)");
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const now = "2026-12-20 01:02:03";
+
+    const uploads = [_]struct { u64, []const u8, u64 }{
+        .{ 5, "five1.txt", 10 }, .{ 5, "five2.txt", 20 }, .{ 4, "four1.txt", 1 }, .{ 4, "four2.txt", 2 }, .{ 1, "one.txt", 4 },
+    };
+    for (uploads) |u| try db.insertUpload(.{ .user_id = u[0], .hash = "h", .name = u[1], .size = u[2], .original_name = u[1], .original_hash = u[1], .now = now });
+
+    const both: model.AccountFilter = .{ .require_confirmed = true, .require_enabled = true };
+    try testing.expectEqual(@as(u64, 5), try db.countAccounts(both)); // 3 is pending
+    try testing.expectEqual(@as(u64, 6), try db.countAccounts(.{ .require_confirmed = false, .require_enabled = false }));
+    const page = try db.listAccounts(a, both, 2, 2);
+    try testing.expectEqual(@as(usize, 2), page.len);
+    try testing.expectEqual(@as(u64, 4), page[0].id);
+    try testing.expectEqual(@as(u64, 5), page[1].id);
+    try testing.expectEqual(@as(?i64, 1451617445), page[0].created);
+    try testing.expectEqualStrings("a2@example.com", page[0].email);
+    try testing.expect(page[0].admin and page[0].enabled and page[0].confirmed and !page[0].banned);
+    try testing.expectEqual(@as(?i64, null), page[1].created);
+    try testing.expectEqual(@as(u64, 2), page[1].upload_count);
+    try testing.expectEqual(@as(u64, 30), page[1].upload_bytes);
+    const none = (try db.findAccount(a, 2)).?;
+    try testing.expectEqual(@as(u64, 0), none.upload_count);
+    try testing.expectEqual(@as(u64, 0), none.upload_bytes);
+    try testing.expect((try db.findAccount(a, 3)) != null); // pending: the caller filters
+    try testing.expect((try db.findAccount(a, 99)) == null);
+
+    // ban and unban: never #1, never oneself, another admin only by #1
+    try testing.expect(!try db.setBanned(4, 1, true, now));
+    try testing.expect(!try db.setBanned(4, 4, true, now));
+    try testing.expect(!try db.setBanned(4, 6, true, now));
+    try testing.expect(!try db.setBanned(1, 1, true, now));
+    try testing.expect(!(try db.findAccount(a, 1)).?.banned and !(try db.findAccount(a, 6)).?.banned);
+    try testing.expect(try db.setBanned(4, 5, true, now));
+    try testing.expect((try db.findAccount(a, 5)).?.banned);
+    try testing.expect(try db.setBanned(4, 5, false, now));
+    try testing.expect(try db.setBanned(1, 6, true, now));
+
+    // an admin's deletion of a file
+    const one = (try db.findUploadByName(a, 1, "one.txt")).?;
+    try testing.expect(!try db.adminDeleteUpload(one.id, 1, 4));
+    const four1 = (try db.findUploadByName(a, 4, "four1.txt")).?;
+    const four2 = (try db.findUploadByName(a, 4, "four2.txt")).?;
+    try testing.expect(!try db.adminDeleteUpload(four1.id, 4, 6)); // another admin
+    try testing.expect(try db.adminDeleteUpload(four1.id, 4, 4)); // one's own
+    try testing.expect(try db.adminDeleteUpload(four2.id, 4, 1)); // #1
+    const five1 = (try db.findUploadByName(a, 5, "five1.txt")).?;
+    try testing.expect(!try db.adminDeleteUpload(five1.id, 4, 1)); // not that account's
+    try testing.expect(try db.adminDeleteUpload(five1.id, 5, 4));
+
+    // deleting a user: the guard, then the cascade (zup has no DELETE on preferences)
+    try db.savePreferences(5, "UTC", 6, now);
+    try testing.expect(!try db.deleteUser(4, 1));
+    try testing.expect(!try db.deleteUser(4, 4));
+    try testing.expect(!try db.deleteUser(4, 6));
+    try testing.expect(try db.deleteUser(4, 5));
+    try testing.expect((try db.findAccount(a, 5)) == null);
+    try testing.expect((try db.findPreferences(a, 5)) == null);
+    try testing.expect((try db.findDownloadTarget(a, "five2.txt")) == null);
+    try testing.expect((try db.findDownloadTarget(a, "one.txt")) != null);
+    try testing.expect(!try db.deleteUser(1, 5));
 }
 
 test "bad credentials fail fast" {
