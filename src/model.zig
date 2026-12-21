@@ -25,6 +25,11 @@ pub const LoginUser = struct {
     enabled: bool,
     banned: bool,
     confirmed: bool,
+
+    /// uPste User::isPrivilegedUser(): admins and the first user.
+    pub fn isPrivileged(self: LoginUser) bool {
+        return self.admin or self.id == 1;
+    }
 };
 
 pub const Upload = struct {
@@ -78,3 +83,25 @@ pub const Preferences = struct {
     pub const min_items = 4;
     pub const max_items = 50;
 };
+
+/// One account as the admin pages see it (2c spec, section 5).
+pub const Account = struct {
+    id: u64,
+    name: []const u8,
+    email: []const u8,
+    admin: bool,
+    enabled: bool,
+    banned: bool,
+    confirmed: bool,
+    /// `created_at` as epoch seconds; null when the column is NULL.
+    created: ?i64,
+    upload_count: u64,
+    upload_bytes: u64,
+
+    pub fn isPrivileged(self: Account) bool {
+        return self.admin or self.id == 1;
+    }
+};
+
+/// Which of the two waiting states hides an account, as the two config flags say.
+pub const AccountFilter = struct { require_confirmed: bool, require_enabled: bool };
