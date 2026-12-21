@@ -35,21 +35,34 @@ fn number(h: *Html, n: u64) pages.Error!void {
     try h.text(try std.fmt.allocPrint(h.arena, "{d}", .{n}));
 }
 
-fn pageLink(h: *Html, ctx: pages.Ctx, page: u64, label: []const u8) pages.Error!void {
+fn pageLink(h: *Html, ctx: pages.Ctx, under: []const u8, page: u64, label: []const u8) pages.Error!void {
     try h.raw("<a");
-    try pages.path(h, ctx, "href", try std.fmt.allocPrint(h.arena, "/u/uploads?page={d}", .{page}));
+    try pages.path(h, ctx, "href", try std.fmt.allocPrint(h.arena, "{s}?page={d}", .{ under, page }));
     try h.raw(">");
     try h.text(label);
     try h.raw("</a>");
 }
 
+pub const TableView = struct {
+    csrf: []const u8,
+    /// `UPLOAD_URL`, with its trailing slash.
+    upload_url: []const u8,
+    rows: []const Row,
+    /// The delete form of a row posts to `{delete_under}/{name}/delete`.
+    delete_under: []const u8 = "/u/uploads",
+    /// False for a banned owner: the files are not served, so no link and no picture.
+    served: bool = true,
+    can_delete: bool = true,
+};
+
 /// One line of the table. A name outside the allowlist (a row the server would not serve either)
 /// gets no link, no picture and no button.
-fn listRow(h: *Html, ctx: pages.Ctx, v: ListView, r: Row) pages.Error!void {
+fn listRow(h: *Html, ctx: pages.Ctx, v: TableView, r: Row) pages.Error!void {
     const usable = names.isValidName(r.name);
+    const linked = usable and v.served;
     const url = try std.fmt.allocPrint(h.arena, "{s}{s}", .{ v.upload_url, r.name });
     try h.raw("<tr><td>");
-    if (usable and isImage(r.name)) {
+    if (linked and isImage(r.name)) {
         try h.raw("<a");
         try h.attr("href", url);
         // From this origin, whatever UPLOAD_URL says: the CSP allows images from 'self' only.
@@ -58,7 +71,7 @@ fn listRow(h: *Html, ctx: pages.Ctx, v: ListView, r: Row) pages.Error!void {
         try h.raw("></a>");
     }
     try h.raw("</td><td class=\"name\">");
-    if (usable) {
+    if (linked) {
         try h.raw("<a");
         try h.attr("href", url);
         try h.raw(">");
@@ -74,14 +87,35 @@ fn listRow(h: *Html, ctx: pages.Ctx, v: ListView, r: Row) pages.Error!void {
     try h.raw("</td><td>");
     try h.text(r.uploaded);
     try h.raw("</td><td>");
-    if (usable) {
+    if (usable and v.can_delete) {
         try h.raw("<form method=\"post\"");
-        try pages.path(h, ctx, "action", try std.fmt.allocPrint(h.arena, "/u/uploads/{s}/delete", .{r.name}));
+        try pages.path(h, ctx, "action", try std.fmt.allocPrint(h.arena, "{s}/{s}/delete", .{ v.delete_under, r.name }));
         try h.raw("><input type=\"hidden\" name=\"csrf\"");
-        try h.attr("value", v.signed.csrf);
+        try h.attr("value", v.csrf);
         try h.raw("><button type=\"submit\" class=\"secondary\">Delete</button></form>");
     }
     try h.raw("</td></tr>\n");
+}
+
+pub fn table(h: *Html, ctx: pages.Ctx, v: TableView) pages.Error!void {
+    try h.raw("<div class=\"overflow-auto\"><table class=\"uploads\">\n");
+    try h.raw("<thead><tr><th>Preview</th><th>Name</th><th>Size</th><th>Views</th><th>Uploaded</th><th></th></tr></thead>\n<tbody>\n");
+    for (v.rows) |r| try listRow(h, ctx, v, r);
+    try h.raw("</tbody>\n</table></div>\n");
+}
+
+/// Nothing when there is one page.
+pub fn pagination(h: *Html, ctx: pages.Ctx, under: []const u8, page: u64, last_page: u64) pages.Error!void {
+    if (last_page <= 1) return;
+    try h.raw("<p class=\"pagination\">");
+    if (page > 1) try pageLink(h, ctx, under, page - 1, "Previous");
+    try h.raw("<span>Page ");
+    try number(h, page);
+    try h.raw(" of ");
+    try number(h, last_page);
+    try h.raw("</span>");
+    if (page < last_page) try pageLink(h, ctx, under, page + 1, "Next");
+    try h.raw("</p>\n");
 }
 
 pub fn list(arena: std.mem.Allocator, ctx: pages.Ctx, v: ListView) pages.Error![]const u8 {
@@ -94,22 +128,10 @@ pub fn list(arena: std.mem.Allocator, ctx: pages.Ctx, v: ListView) pages.Error![
     } else {
         try h.raw("<p><a role=\"button\" class=\"secondary outline\"");
         try pages.path(&h, ctx, "href", "/u/uploads/delete");
-        try h.raw(">Delete all uploads</a></p>\n<div class=\"overflow-auto\"><table class=\"uploads\">\n");
-        try h.raw("<thead><tr><th>Preview</th><th>Name</th><th>Size</th><th>Views</th><th>Uploaded</th><th></th></tr></thead>\n<tbody>\n");
-        for (v.rows) |r| try listRow(&h, ctx, v, r);
-        try h.raw("</tbody>\n</table></div>\n");
+        try h.raw(">Delete all uploads</a></p>\n");
+        try table(&h, ctx, .{ .csrf = v.signed.csrf, .upload_url = v.upload_url, .rows = v.rows });
     }
-    if (v.last_page > 1) {
-        try h.raw("<p class=\"pagination\">");
-        if (v.page > 1) try pageLink(&h, ctx, v.page - 1, "Previous");
-        try h.raw("<span>Page ");
-        try number(&h, v.page);
-        try h.raw(" of ");
-        try number(&h, v.last_page);
-        try h.raw("</span>");
-        if (v.page < v.last_page) try pageLink(&h, ctx, v.page + 1, "Next");
-        try h.raw("</p>\n");
-    }
+    try pagination(&h, ctx, "/u/uploads", v.page, v.last_page);
     try pages.end(&h);
     return h.finish();
 }
@@ -120,15 +142,21 @@ pub const ConfirmView = struct {
     original_name: []const u8,
 };
 
+pub const Back = struct { path: []const u8, label: []const u8 };
+
+const to_my_uploads: Back = .{ .path = "/u/uploads", .label = "Back to My Uploads" };
+
 /// The form that does it, and the way back.
-fn confirmForm(h: *Html, ctx: pages.Ctx, action: []const u8, csrf: []const u8) pages.Error!void {
+pub fn confirmForm(h: *Html, ctx: pages.Ctx, action: []const u8, csrf: []const u8, back: Back) pages.Error!void {
     try h.raw("<form method=\"post\"");
     try pages.path(h, ctx, "action", action);
     try h.raw("><input type=\"hidden\" name=\"csrf\"");
     try h.attr("value", csrf);
     try h.raw("><button type=\"submit\" class=\"contrast\">Delete</button></form>\n<p><a");
-    try pages.path(h, ctx, "href", "/u/uploads");
-    try h.raw(">Back to My Uploads</a></p>\n");
+    try pages.path(h, ctx, "href", back.path);
+    try h.raw(">");
+    try h.text(back.label);
+    try h.raw("</a></p>\n");
 }
 
 /// `name` satisfies names.isValidName (the handler checked).
@@ -140,7 +168,7 @@ pub fn confirmDelete(arena: std.mem.Allocator, ctx: pages.Ctx, v: ConfirmView) p
     try h.raw("</strong> (");
     try h.text(v.name);
     try h.raw(")? This cannot be undone.</p>\n");
-    try confirmForm(&h, ctx, try std.fmt.allocPrint(arena, "/u/uploads/{s}/delete", .{v.name}), v.signed.csrf);
+    try confirmForm(&h, ctx, try std.fmt.allocPrint(arena, "/u/uploads/{s}/delete", .{v.name}), v.signed.csrf, to_my_uploads);
     try h.raw("</article>\n");
     try pages.end(&h);
     return h.finish();
@@ -152,7 +180,7 @@ pub fn confirmDeleteAll(arena: std.mem.Allocator, ctx: pages.Ctx, signed: pages.
     try h.raw("<article>\n<h1>Delete all uploads</h1>\n<p>Delete all ");
     try number(&h, signed.upload_count);
     try h.raw(" uploads? This cannot be undone.</p>\n");
-    try confirmForm(&h, ctx, "/u/uploads/delete", signed.csrf);
+    try confirmForm(&h, ctx, "/u/uploads/delete", signed.csrf, to_my_uploads);
     try h.raw("</article>\n");
     try pages.end(&h);
     return h.finish();
@@ -227,4 +255,37 @@ test "confirmations: the name is escaped, the form posts with the token" {
     const all = try confirmDeleteAll(a, test_ctx, .{ .csrf = "TOKEN", .upload_count = 250 });
     try testing.expect(has(all, "Delete all 250 uploads?"));
     try testing.expect(has(all, "action=\"/z/u/uploads/delete\""));
+}
+
+test "table: another base for the forms, unserved files without link or picture, no delete button" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const rows = [_]Row{.{ .name = "aB3.png", .original_name = "one.png", .size = "1 B", .views = 0, .uploaded = "-" }};
+    const base: TableView = .{ .csrf = "TOKEN", .upload_url = "https://files.example.com/", .rows = &rows, .delete_under = "/a/users/8/uploads" };
+
+    var h = Html.init(a);
+    try table(&h, test_ctx, base);
+    const served = h.finish();
+    try testing.expect(has(served, "action=\"/z/a/users/8/uploads/aB3.png/delete\""));
+    try testing.expect(has(served, "src=\"/aB3.png\""));
+
+    var h2 = Html.init(a);
+    var hidden = base;
+    hidden.served = false;
+    try table(&h2, test_ctx, hidden);
+    const unserved = h2.finish();
+    try testing.expect(!has(unserved, "<img") and !has(unserved, "https://files.example.com/aB3.png"));
+    try testing.expect(has(unserved, "one.png") and has(unserved, "/a/users/8/uploads/aB3.png/delete"));
+
+    var h3 = Html.init(a);
+    var kept = base;
+    kept.can_delete = false;
+    try table(&h3, test_ctx, kept);
+    try testing.expect(!has(h3.finish(), "<form"));
+
+    var h4 = Html.init(a);
+    try pagination(&h4, test_ctx, "/a/users", 2, 3);
+    const pager = h4.finish();
+    try testing.expect(has(pager, "href=\"/z/a/users?page=1\"") and has(pager, "href=\"/z/a/users?page=3\""));
 }
