@@ -4,6 +4,8 @@
 const std = @import("std");
 const names = @import("names.zig");
 const proxy = @import("proxy.zig");
+const mail_message = @import("mail/message.zig");
+const mail_settings = @import("mail/settings.zig");
 
 pub const Sendfile = enum { none, x_accel, x_sendfile };
 
@@ -43,9 +45,14 @@ pub const Config = struct {
     owner_email: []const u8 = "me@example.com",
     /// URL of the key to encrypt security reports with (`OWNER_GPG`); empty: none.
     owner_gpg: []const u8 = "",
+    /// `APP_URL`: where the links in mails point (`https://host[:port]`, no path, no trailing slash).
+    /// Empty exactly when `mail` is null. The `Host` header of a request is never used for them.
+    app_url: []const u8 = "",
+    /// The mail server (spec 2d, section 3); null when `APP_URL` and `MAIL_HOST` are both unset: mail is off.
+    mail: ?mail_settings.Settings = null,
 };
 
-pub const Error = error{ MissingSetting, InvalidSetting, UnsupportedDb, OutOfMemory };
+pub const Error = error{ MissingSetting, InvalidSetting, UnsupportedDb, MailSettingIncomplete, OutOfMemory };
 
 /// Laravel env() semantics for booleans: true/(true), false/(false).
 pub fn parseBool(v: []const u8) ?bool {
@@ -104,6 +111,7 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
     const site_name = try parseText(arena, lookup.get("SITE_NAME"), "uPste", 1, 100);
     const owner_name = try parseText(arena, lookup.get("OWNER_NAME"), "Me", 1, 255);
     const owner_email = try parseText(arena, lookup.get("OWNER_EMAIL"), "me@example.com", 1, 255);
+    const mail = try parseMail(arena, lookup);
     const owner_gpg = blk: {
         const v = lookup.get("OWNER_GPG") orelse break :blk "";
         if (v.len == 0 or isNull(v)) break :blk "";
@@ -138,7 +146,114 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
         .owner_name = owner_name,
         .owner_email = owner_email,
         .owner_gpg = owner_gpg,
+        .app_url = mail.app_url,
+        .mail = mail.settings,
     };
+}
+
+const MailParts = struct { app_url: []const u8, settings: ?mail_settings.Settings };
+
+/// An unset value, or the Laravel spellings of nothing (`null`, `(null)`, empty): null.
+fn setValue(v: ?[]const u8) ?[]const u8 {
+    const s = v orelse return null;
+    if (s.len == 0 or isNull(s)) return null;
+    return s;
+}
+
+/// `APP_URL` and `MAIL_HOST` switch mail on together: one without the other is a mistake worth stopping for.
+fn parseMail(arena: std.mem.Allocator, lookup: anytype) Error!MailParts {
+    const app_raw = setValue(lookup.get("APP_URL"));
+    const host_raw = setValue(lookup.get("MAIL_HOST"));
+    if (app_raw == null and host_raw == null) return .{ .app_url = "", .settings = null };
+    const app = app_raw orelse return error.MailSettingIncomplete;
+    const host = host_raw orelse return error.MailSettingIncomplete;
+
+    const app_url = try parseAppUrl(arena, app);
+    if (!validHost(host)) return error.InvalidSetting;
+    const port = try parseBounded(u16, lookup.get("MAIL_PORT"), 587, 1, 65535);
+    const encryption: mail_settings.Encryption = blk: {
+        const v = lookup.get("MAIL_ENCRYPTION") orelse break :blk .starttls;
+        if (v.len == 0 or isNull(v)) break :blk .none;
+        if (std.ascii.eqlIgnoreCase(v, "tls")) break :blk .starttls;
+        if (std.ascii.eqlIgnoreCase(v, "ssl")) break :blk .smtps;
+        return error.InvalidSetting;
+    };
+    const username = setValue(lookup.get("MAIL_USERNAME")) orelse "";
+    const pass = setValue(lookup.get("MAIL_PASSWORD")) orelse "";
+    // A password without a user name is a mistake; a user name without a password is allowed.
+    if (username.len == 0 and pass.len > 0) return error.InvalidSetting;
+    if (hasControl(username) or hasControl(pass) or username.len > 255 or pass.len > 255) return error.InvalidSetting;
+    const from = setValue(lookup.get("MAIL_FROM")) orelse return error.MissingSetting;
+    if (!mail_message.validAddress(from)) return error.InvalidSetting;
+    const ca_file = setValue(lookup.get("MAIL_CA_FILE")) orelse "";
+    if (hasControl(ca_file) or ca_file.len > 4096) return error.InvalidSetting;
+
+    return .{ .app_url = app_url, .settings = .{
+        .host = try arena.dupe(u8, host),
+        .port = port,
+        .encryption = encryption,
+        .username = try arena.dupe(u8, username),
+        .password = try arena.dupe(u8, pass),
+        .from = try arena.dupe(u8, from),
+        .ca_file = try arena.dupe(u8, ca_file),
+    } };
+}
+
+fn hasControl(v: []const u8) bool {
+    for (v) |ch| if (ch < 0x20 or ch == 0x7f) return true;
+    return false;
+}
+
+/// A host name (letters, digits, dots, hyphens) or an IP literal in brackets. Nothing that could
+/// carry a path, a user or a port into the URL libcurl is given.
+fn validHost(h: []const u8) bool {
+    if (h.len == 0 or h.len > 253) return false;
+    if (h[0] == '[') {
+        if (h.len < 4 or h[h.len - 1] != ']') return false;
+        for (h[1 .. h.len - 1]) |ch| if (!std.ascii.isHex(ch) and ch != ':' and ch != '.') return false;
+        return true;
+    }
+    if (h[0] == '.' or h[0] == '-' or h[h.len - 1] == '.' or h[h.len - 1] == '-') return false;
+    for (h) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '.' and ch != '-') return false;
+    return true;
+}
+
+/// `http(s)://host[:port]` with nothing after it but slashes, which are dropped.
+fn parseAppUrl(arena: std.mem.Allocator, raw: []const u8) Error![]const u8 {
+    const trimmed = std.mem.trimEnd(u8, raw, "/");
+    const rest = if (std.mem.startsWith(u8, trimmed, "https://"))
+        trimmed["https://".len..]
+    else if (std.mem.startsWith(u8, trimmed, "http://"))
+        trimmed["http://".len..]
+    else
+        return error.InvalidSetting;
+    if (rest.len == 0 or trimmed.len > 200) return error.InvalidSetting;
+    var host = rest;
+    if (rest[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, rest, ']') orelse return error.InvalidSetting;
+        host = rest[0 .. close + 1];
+        if (close + 1 < rest.len) try parsePort(rest[close + 1 ..]);
+    } else if (std.mem.lastIndexOfScalar(u8, rest, ':')) |colon| {
+        host = rest[0..colon];
+        try parsePort(rest[colon..]);
+    }
+    if (!validHost(host)) return error.InvalidSetting;
+    return arena.dupe(u8, trimmed);
+}
+
+/// `:` and 1..65535.
+fn parsePort(s: []const u8) Error!void {
+    if (s.len < 2 or s[0] != ':') return error.InvalidSetting;
+    const n = std.fmt.parseInt(u16, s[1..], 10) catch return error.InvalidSetting;
+    if (n == 0) return error.InvalidSetting;
+}
+
+/// True for `http://` on a host that is not this machine: the links in mails (a password reset
+/// among them) would then cross the network in the clear. The caller warns at startup.
+pub fn plainHttpAppUrl(app_url: []const u8) bool {
+    if (!std.mem.startsWith(u8, app_url, "http://")) return false;
+    const rest = app_url["http://".len..];
+    return !(std.mem.startsWith(u8, rest, "localhost") or std.mem.startsWith(u8, rest, "127.") or std.mem.startsWith(u8, rest, "[::1]"));
 }
 
 /// An integer setting that must lie in `min..max` (inclusive).
@@ -310,6 +425,142 @@ test "UI settings: defaults, and bounds" {
     try std.testing.expectError(error.InvalidSetting, loadWith(arena, "SESSION_LIFETIME=0\n"));
     try std.testing.expectError(error.InvalidSetting, loadWith(arena, "SESSION_LIFETIME=1441\n"));
     try std.testing.expectError(error.InvalidSetting, loadWith(arena, "SITE_NAME=\n"));
+}
+
+test "mail settings: off by default, on with APP_URL and MAIL_HOST together" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const off = try loadWith(arena, "");
+    try std.testing.expect(off.mail == null);
+    try std.testing.expectEqualStrings("", off.app_url);
+    // empty and Laravel's spellings of nothing count as unset
+    const nothing = try loadWith(arena, "APP_URL=\nMAIL_HOST=null\n");
+    try std.testing.expect(nothing.mail == null);
+
+    const on = try loadWith(arena, "APP_URL=https://files.example.com/\nMAIL_HOST=smtp.example.com\nMAIL_FROM=noreply@example.com\n");
+    try std.testing.expectEqualStrings("https://files.example.com", on.app_url);
+    const m = on.mail.?;
+    try std.testing.expectEqualStrings("smtp.example.com", m.host);
+    try std.testing.expectEqual(@as(u16, 587), m.port);
+    try std.testing.expectEqual(mail_settings.Encryption.starttls, m.encryption);
+    try std.testing.expectEqualStrings("", m.username);
+    try std.testing.expectEqualStrings("noreply@example.com", m.from);
+    try std.testing.expectEqualStrings("", m.ca_file);
+
+    const full = try loadWith(arena,
+        \\APP_URL=http://localhost:8080
+        \\MAIL_HOST=[::1]
+        \\MAIL_PORT=465
+        \\MAIL_ENCRYPTION=SSL
+        \\MAIL_USERNAME=zup
+        \\MAIL_PASSWORD=p#ss word
+        \\MAIL_FROM=noreply@example.com
+        \\MAIL_CA_FILE=/etc/zup/ca.pem
+        \\
+    );
+    try std.testing.expectEqualStrings("http://localhost:8080", full.app_url);
+    try std.testing.expectEqual(mail_settings.Encryption.smtps, full.mail.?.encryption);
+    try std.testing.expectEqual(@as(u16, 465), full.mail.?.port);
+    try std.testing.expectEqualStrings("[::1]", full.mail.?.host);
+    try std.testing.expectEqualStrings("zup", full.mail.?.username);
+    try std.testing.expectEqualStrings("p#ss word", full.mail.?.password);
+    try std.testing.expectEqualStrings("/etc/zup/ca.pem", full.mail.?.ca_file);
+}
+
+test "mail settings: one of APP_URL and MAIL_HOST without the other stops the start" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectError(error.MailSettingIncomplete, loadWith(arena, "APP_URL=https://files.example.com\n"));
+    try std.testing.expectError(error.MailSettingIncomplete, loadWith(arena, "MAIL_HOST=smtp.example.com\nMAIL_FROM=a@example.com\n"));
+    try std.testing.expectError(error.MailSettingIncomplete, loadWith(arena, "APP_URL=https://files.example.com\nMAIL_HOST=\n"));
+}
+
+test "mail settings: MAIL_ENCRYPTION" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = "APP_URL=https://a.example.com\nMAIL_HOST=smtp.example.com\nMAIL_FROM=a@example.com\n";
+    const enc = struct {
+        fn of(a: std.mem.Allocator, extra: []const u8) Error!mail_settings.Encryption {
+            const text = try std.fmt.allocPrint(a, "{s}{s}", .{ base, extra });
+            return (try loadWith(a, text)).mail.?.encryption;
+        }
+    }.of;
+    try std.testing.expectEqual(mail_settings.Encryption.starttls, try enc(arena, ""));
+    try std.testing.expectEqual(mail_settings.Encryption.starttls, try enc(arena, "MAIL_ENCRYPTION=tls\n"));
+    try std.testing.expectEqual(mail_settings.Encryption.starttls, try enc(arena, "MAIL_ENCRYPTION=TLS\n"));
+    try std.testing.expectEqual(mail_settings.Encryption.smtps, try enc(arena, "MAIL_ENCRYPTION=ssl\n"));
+    try std.testing.expectEqual(mail_settings.Encryption.none, try enc(arena, "MAIL_ENCRYPTION=null\n"));
+    try std.testing.expectEqual(mail_settings.Encryption.none, try enc(arena, "MAIL_ENCRYPTION=(null)\n"));
+    try std.testing.expectEqual(mail_settings.Encryption.none, try enc(arena, "MAIL_ENCRYPTION=\n"));
+    try std.testing.expectError(error.InvalidSetting, enc(arena, "MAIL_ENCRYPTION=starttls\n"));
+    try std.testing.expectError(error.InvalidSetting, enc(arena, "MAIL_ENCRYPTION=tlsv1\n"));
+}
+
+test "mail settings: values that would reach the URL or the protocol are refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "APP_URL=https://a.example.com\nMAIL_HOST=smtp.example.com\nMAIL_FROM=a@example.com\n";
+    const bad_app = [_][]const u8{
+        "ftp://a.example.com",         "a.example.com",             "https://",                "https://a.example.com/path",
+        "https://a.example.com?x=1",   "https://a.example.com#x",   "https://u@a.example.com", "https://a.example.com:0",
+        "https://a.example.com:99999", "https://a.example.com:80x", "https://a b.example.com", "https://-a.example.com",
+        "https://[::1",                "https://[::1]x",
+    };
+    for (bad_app) |u| {
+        const text = try std.fmt.allocPrint(arena, "APP_URL={s}\nMAIL_HOST=smtp.example.com\nMAIL_FROM=a@example.com\n", .{u});
+        try std.testing.expectError(error.InvalidSetting, loadWith(arena, text));
+    }
+    const good_app = [_][]const u8{ "https://a.example.com", "http://a.example.com:8080/", "https://[::1]:8443", "http://localhost" };
+    for (good_app) |u| {
+        const text = try std.fmt.allocPrint(arena, "APP_URL={s}\nMAIL_HOST=smtp.example.com\nMAIL_FROM=a@example.com\n", .{u});
+        _ = try loadWith(arena, text);
+    }
+    const bad_host = [_][]const u8{ "smtp.example.com/x", "u@smtp.example.com", "a b", "-x.example.com", "smtp.example.com:25", "[::1", "[]", "ex!ample.com" };
+    for (bad_host) |h| {
+        const text = try std.fmt.allocPrint(arena, "APP_URL=https://a.example.com\nMAIL_HOST={s}\nMAIL_FROM=a@example.com\n", .{h});
+        try std.testing.expectError(error.InvalidSetting, loadWith(arena, text));
+    }
+    for ([_][]const u8{ "MAIL_PORT=0\n", "MAIL_PORT=65536\n", "MAIL_PORT=smtp\n" }) |extra| {
+        const text = try std.fmt.allocPrint(arena, "{s}{s}", .{ head, extra });
+        try std.testing.expectError(error.InvalidSetting, loadWith(arena, text));
+    }
+    // a password with no user name
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, head ++ "MAIL_PASSWORD=secret\n"));
+    // a control character in a credential: the .env parser cannot carry one, so build the map by hand
+    var map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    try parseDotenv(arena, "DB_CONNECTION=mysql\nDB_DATABASE=d\nDB_USERNAME=u\nSTORAGE_PATH=/s\n" ++ head, &map);
+    try map.put(arena, "MAIL_USERNAME", "zup\r\nRCPT TO:<x@example.com>");
+    try std.testing.expectError(error.InvalidSetting, load(arena, MapLookup{ .map = &map }));
+    // MAIL_USERNAME=null is how a Laravel .env says "no authentication"
+    const none = try loadWith(arena, head ++ "MAIL_USERNAME=null\nMAIL_PASSWORD=null\n");
+    try std.testing.expectEqualStrings("", none.mail.?.username);
+}
+
+test "mail settings: MAIL_FROM is required and must be an address" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "APP_URL=https://a.example.com\nMAIL_HOST=smtp.example.com\n";
+    try std.testing.expectError(error.MissingSetting, loadWith(arena, head));
+    try std.testing.expectError(error.MissingSetting, loadWith(arena, head ++ "MAIL_FROM=\n"));
+    for ([_][]const u8{ "noreply", "a b@example.com", "<a@example.com>", "Name <a@example.com>", "a@example" }) |from| {
+        const text = try std.fmt.allocPrint(arena, "{s}MAIL_FROM={s}\n", .{ head, from });
+        try std.testing.expectError(error.InvalidSetting, loadWith(arena, text));
+    }
+}
+
+test "plainHttpAppUrl: http on another host is the one to warn about" {
+    try std.testing.expect(plainHttpAppUrl("http://files.example.com"));
+    try std.testing.expect(plainHttpAppUrl("http://192.0.2.1:8080"));
+    try std.testing.expect(!plainHttpAppUrl("https://files.example.com"));
+    try std.testing.expect(!plainHttpAppUrl("http://localhost:8080"));
+    try std.testing.expect(!plainHttpAppUrl("http://127.0.0.1:8080"));
+    try std.testing.expect(!plainHttpAppUrl("http://[::1]:8080"));
 }
 
 test "SENDFILE_METHOD=null means none; trailing slashes are normalised" {
