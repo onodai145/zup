@@ -115,14 +115,17 @@ GRANT SELECT ON upste.users TO 'zup'@'<Docker ホストのアドレス>';
 GRANT SELECT, INSERT, UPDATE, DELETE ON upste.uploads TO 'zup'@'<Docker ホストのアドレス>';
 -- Web UI(2a): ログイン時のパスワードの再ハッシュ。
 GRANT UPDATE (password, updated_at) ON upste.users TO 'zup'@'<Docker ホストのアドレス>';
--- Web UI(2b): API キーの再発行と、設定の画面。users で書けるのは、ここまでの列(password、apikey、updated_at)だけ。
+-- Web UI(2b): API キーの再発行と、設定の画面。
 GRANT UPDATE (apikey, updated_at) ON upste.users TO 'zup'@'<Docker ホストのアドレス>';
 GRANT SELECT, INSERT, UPDATE ON upste.preferences TO 'zup'@'<Docker ホストのアドレス>';
+-- Web UI(2c): 管理画面の BAN と削除。users で書けるのは、ここまでの列(password、apikey、banned、updated_at)と、行の削除だけ。
+GRANT UPDATE (banned, updated_at) ON upste.users TO 'zup'@'<Docker ホストのアドレス>';
+GRANT DELETE ON upste.users TO 'zup'@'<Docker ホストのアドレス>';
 ```
 
 - 既存の `upste` ユーザー(旧 PHP 用)を流用してもつながるが、権限が広いので、専用ユーザーを勧める。
 
-## Web UI の振り分け(2a と 2b。Traefik の書式は版に依存する。v3.7 で確認)
+## Web UI の振り分け(2a〜2c。Traefik の書式は版に依存する。v3.7 で確認)
 
 共存の間は `UI_BASE_PATH=/z`(`docs/ops.md` の「Web UI」)。zup のルーターとは別に、画面用のルーターを足す(`deploy/docker/compose.example.yml` に例):
 
@@ -139,7 +142,7 @@ traefik.http.routers.zup-ui.priority=100
 ## Redis(旧 PHP のキャッシュ)
 
 旧 PHP は、`uploads_size:{id}` などの集計を `Cache::rememberForever` で持つ。zup はこれを無効化できない。
-アップロードだけでなく、zup の画面での削除も、旧 PHP の件数と使用量には反映されない(容量の上限がある場合、削除した分も使用中と数えられる)。
+アップロードだけでなく、zup の画面での削除も、旧 PHP の件数と使用量には反映されない(容量の上限がある場合、削除した分も使用中と数えられる)。管理画面の BAN と、ユーザーの削除も、旧 PHP が持つユーザー数と、ユーザーごとの件数には反映されない。
 並行運用のあいだ、旧 PHP の `CACHE_DRIVER` を `array` にするか、Redis のそのキーを消す(`docs/cutover.md` の第2節)。
 
 ## NFS

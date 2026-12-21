@@ -33,6 +33,10 @@ pub const FakeDb = struct {
     during_delete: ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } = null,
     /// How often `listUploadsBetween` was asked.
     list_batches: u32 = 0,
+    /// Runs inside the admin's writes, before their guard, so a test can change the target in between.
+    during_admin_write: ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } = null,
+    /// When set, the next `deleteUser` fails with this error.
+    fail_delete_user_once: ?anyerror = null,
 
     pub const PrefRow = struct { user_id: u64, timezone: []const u8, pagination_items: i64 };
 
@@ -48,6 +52,7 @@ pub const FakeDb = struct {
         enabled: bool = true,
         banned: bool = false,
         confirmed: bool = true,
+        created: ?i64 = null,
         /// `password` was allocated by updatePassword and is freed by deinit.
         owns_password: bool = false,
         /// `apikey` was allocated by updateApiKey and is freed by deinit.
@@ -313,7 +318,7 @@ pub const FakeDb = struct {
         return null;
     }
 
-    pub fn deleteUpload(self: *FakeDb, id: u64, user_id: u64) !void {
+    fn removeUpload(self: *FakeDb, id: u64, user_id: u64) !bool {
         if (self.fail_delete_after) |left| {
             if (left == 0) {
                 self.fail_delete_after = null;
@@ -328,8 +333,13 @@ pub const FakeDb = struct {
             self.gpa.free(r.original_name);
             self.gpa.free(r.original_hash);
             _ = self.uploads.orderedRemove(i);
-            return;
+            return true;
         };
+        return false;
+    }
+
+    pub fn deleteUpload(self: *FakeDb, id: u64, user_id: u64) !void {
+        _ = try self.removeUpload(id, user_id);
     }
 
     pub fn maxUploadId(self: *FakeDb, user_id: u64) !u64 {
@@ -384,6 +394,122 @@ pub const FakeDb = struct {
             r.apikey = copy;
             r.owns_apikey = true;
         };
+    }
+
+    // ---- the admin pages (2c spec) ----------------------------------------
+
+    fn accountOf(self: *FakeDb, arena: std.mem.Allocator, r: LoginRow) !model.Account {
+        const stats = try self.userUploadStats(r.id);
+        return .{
+            .id = r.id,
+            .name = try arena.dupe(u8, r.name),
+            .email = try arena.dupe(u8, r.email),
+            .admin = r.admin,
+            .enabled = r.enabled,
+            .banned = r.banned,
+            .confirmed = r.confirmed,
+            .created = r.created,
+            .upload_count = stats.count,
+            .upload_bytes = stats.bytes,
+        };
+    }
+
+    fn listed(r: LoginRow, f: model.AccountFilter) bool {
+        return (!f.require_confirmed or r.confirmed) and (!f.require_enabled or r.enabled);
+    }
+
+    pub fn countAccounts(self: *FakeDb, f: model.AccountFilter) !u64 {
+        var n: u64 = 0;
+        for (self.logins.items) |r| {
+            if (listed(r, f)) n += 1;
+        }
+        return n;
+    }
+
+    pub fn listAccounts(self: *FakeDb, arena: std.mem.Allocator, f: model.AccountFilter, limit: u64, offset: u64) ![]const model.Account {
+        var all: std.ArrayList(model.Account) = .empty;
+        for (self.logins.items) |r| {
+            if (listed(r, f)) try all.append(arena, try self.accountOf(arena, r));
+        }
+        std.mem.sort(model.Account, all.items, {}, byId);
+        const start: usize = @intCast(@min(offset, all.items.len));
+        const end: usize = @intCast(@min(start +| limit, all.items.len));
+        return all.items[start..end];
+    }
+
+    fn byId(_: void, a: model.Account, b: model.Account) bool {
+        return a.id < b.id;
+    }
+
+    pub fn findAccount(self: *FakeDb, arena: std.mem.Allocator, id: u64) !?model.Account {
+        for (self.logins.items) |r| if (r.id == id) return try self.accountOf(arena, r);
+        return null;
+    }
+
+    fn loginRow(self: *FakeDb, id: u64) ?*LoginRow {
+        for (self.logins.items) |*r| if (r.id == id) return r;
+        return null;
+    }
+
+    /// The condition of the SQL (2c spec, section 4), written apart from the handler's rule.
+    fn writable(actor_id: u64, target: *const LoginRow) bool {
+        return target.id != 1 and target.id != actor_id and (!target.admin or actor_id == 1);
+    }
+
+    fn adminWrite(self: *FakeDb) void {
+        if (self.during_admin_write) |hook| hook.run(hook.ctx);
+    }
+
+    pub fn setBanned(self: *FakeDb, actor_id: u64, target_id: u64, banned: bool, now: []const u8) !bool {
+        _ = now;
+        self.adminWrite();
+        const r = self.loginRow(target_id) orelse return false;
+        if (!writable(actor_id, r) or r.banned == banned) return false;
+        r.banned = banned;
+        return true;
+    }
+
+    pub fn deleteUser(self: *FakeDb, actor_id: u64, target_id: u64) !bool {
+        if (self.fail_delete_user_once) |e| {
+            self.fail_delete_user_once = null;
+            return e;
+        }
+        self.adminWrite();
+        const index = for (self.logins.items, 0..) |r, at| {
+            if (r.id == target_id) break at;
+        } else return false;
+        const r = &self.logins.items[index];
+        if (!writable(actor_id, r)) return false;
+        if (r.owns_password) self.gpa.free(r.password);
+        if (r.owns_apikey) self.gpa.free(r.apikey);
+        _ = self.logins.orderedRemove(index);
+        // The foreign keys: preferences and uploads go with the user.
+        var i: usize = 0;
+        while (i < self.prefs.items.len) {
+            if (self.prefs.items[i].user_id == target_id) {
+                self.gpa.free(self.prefs.items[i].timezone);
+                _ = self.prefs.orderedRemove(i);
+            } else i += 1;
+        }
+        i = 0;
+        while (i < self.uploads.items.len) {
+            const u = self.uploads.items[i];
+            if (u.user_id == target_id) {
+                self.gpa.free(u.name);
+                self.gpa.free(u.hash);
+                self.gpa.free(u.original_name);
+                self.gpa.free(u.original_hash);
+                _ = self.uploads.orderedRemove(i);
+            } else i += 1;
+        }
+        return true;
+    }
+
+    pub fn adminDeleteUpload(self: *FakeDb, actor_id: u64, target_id: u64, upload_id: u64) !bool {
+        self.adminWrite();
+        const r = self.loginRow(target_id) orelse return false;
+        if (!(actor_id == 1 or r.id == actor_id or (r.id != 1 and !r.admin))) return false;
+        return self.removeUpload(upload_id, target_id);
     }
 };
 
@@ -461,4 +587,58 @@ test "preferences and the API key" {
     db.duplicate_api_keys = 1;
     try std.testing.expectError(error.DuplicateName, db.updateApiKey(1, "NEW3", "now"));
     try db.updateApiKey(1, "NEW3", "now");
+}
+
+test "accounts: listed by the flags with their uploads; writes guarded like the SQL" {
+    var db = FakeDb.init(std.testing.allocator);
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // out of id order on purpose
+    try db.addLogin(.{ .id = 8, .name = "user", .email = "u@example.com", .apikey = "K8", .password = "x", .created = 100 });
+    try db.addLogin(.{ .id = 1, .name = "owner", .email = "o@example.com", .apikey = "K1", .password = "x", .admin = true });
+    try db.addLogin(.{ .id = 2, .name = "boss", .email = "b@example.com", .apikey = "K2", .password = "x", .admin = true });
+    try db.addLogin(.{ .id = 3, .name = "wait", .email = "w@example.com", .apikey = "K3", .password = "x", .enabled = false });
+    try db.addLogin(.{ .id = 4, .name = "unconfirmed", .email = "n@example.com", .apikey = "K4", .password = "x", .confirmed = false });
+    try db.seedUpload(8, "a.txt", 10, "a.txt", "h1");
+    try db.seedUpload(8, "b.txt", 20, "b.txt", "h2");
+    try db.seedUpload(2, "c.txt", 40, "c.txt", "h3");
+    try db.seedPreferences(8, "UTC", 6);
+
+    const both: model.AccountFilter = .{ .require_confirmed = true, .require_enabled = true };
+    try std.testing.expectEqual(@as(u64, 3), try db.countAccounts(both));
+    try std.testing.expectEqual(@as(u64, 5), try db.countAccounts(.{ .require_confirmed = false, .require_enabled = false }));
+    const page = try db.listAccounts(a, both, 2, 1);
+    try std.testing.expectEqual(@as(usize, 2), page.len);
+    try std.testing.expectEqual(@as(u64, 2), page[0].id);
+    try std.testing.expectEqual(@as(u64, 8), page[1].id);
+    try std.testing.expectEqual(@as(u64, 2), page[1].upload_count);
+    try std.testing.expectEqual(@as(u64, 30), page[1].upload_bytes);
+    try std.testing.expectEqual(@as(?i64, 100), page[1].created);
+    try std.testing.expectEqualStrings("wait", (try db.findAccount(a, 3)).?.name); // the caller filters
+    try std.testing.expect((try db.findAccount(a, 99)) == null);
+
+    // the guard: never #1, never oneself, an admin only by #1
+    try std.testing.expect(!try db.setBanned(2, 1, true, "now"));
+    try std.testing.expect(!try db.setBanned(2, 2, true, "now"));
+    try std.testing.expect(!try db.setBanned(8, 2, true, "now"));
+    try std.testing.expect(try db.setBanned(2, 8, true, "now"));
+    try std.testing.expect((try db.findAccount(a, 8)).?.banned);
+    try std.testing.expect(!try db.setBanned(2, 8, true, "now")); // already so: the fake reports no change (MySQL may, as updated_at moves)
+    try std.testing.expect(try db.setBanned(2, 8, false, "now"));
+    try std.testing.expect(try db.setBanned(1, 2, true, "now"));
+
+    const owners = (try db.findUploadByName(a, 2, "c.txt")).?;
+    try std.testing.expect(!try db.adminDeleteUpload(8, 2, owners.id)); // a plain id may not touch an admin's file
+    try std.testing.expect(!try db.adminDeleteUpload(1, 8, owners.id)); // the upload is not that account's
+    try std.testing.expect(try db.adminDeleteUpload(2, 2, owners.id)); // one's own
+
+    try std.testing.expect(!try db.deleteUser(2, 1));
+    try std.testing.expect(!try db.deleteUser(2, 2));
+    try std.testing.expect(try db.deleteUser(2, 8));
+    try std.testing.expect((try db.findAccount(a, 8)) == null);
+    try std.testing.expect((try db.findPreferences(a, 8)) == null); // the foreign keys
+    try std.testing.expectEqual(@as(u64, 0), (try db.userUploadStats(8)).count);
+    try std.testing.expect(!try db.deleteUser(1, 8));
 }

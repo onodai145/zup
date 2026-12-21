@@ -6,6 +6,7 @@ const Io = std.Io;
 const http = std.http;
 const Allocator = std.mem.Allocator;
 const account_ui = @import("account_ui.zig");
+const admin_ui = @import("admin_ui.zig");
 const assets = @import("assets.zig");
 const clock = @import("../clock.zig");
 const Config = @import("../config.zig").Config;
@@ -134,7 +135,7 @@ pub const Response = struct {
 /// A signed-in request on its way to a page under `/u`.
 pub const Viewer = struct { user: model.LoginUser, csrf: []const u8 };
 
-/// The pages under `/u` (2b spec, section 3).
+/// The pages under `/u` (2b spec, section 3) and `/a` (2c spec, section 3).
 const Route = union(enum) {
     home_alias,
     resources,
@@ -146,17 +147,61 @@ const Route = union(enum) {
     delete_all,
     /// The name as it came in the path; the handler checks it.
     delete_one: []const u8,
+    admin_home,
+    admin_users,
+    admin_ban: u64,
+    admin_unban: u64,
+    admin_uploads: u64,
+    admin_user_delete: u64,
+    admin_upload_delete: struct { id: u64, name: []const u8 },
 
     const Methods = enum { get, post, both };
 
     fn methods(self: Route) Methods {
         return switch (self) {
-            .home_alias, .uploads, .resources, .script, .faq => .get,
-            .delete_all, .delete_one, .preferences => .both,
-            .reset_key => .post,
+            .home_alias, .uploads, .resources, .script, .faq, .admin_home, .admin_users, .admin_uploads => .get,
+            .delete_all, .delete_one, .preferences, .admin_user_delete, .admin_upload_delete => .both,
+            .reset_key, .admin_ban, .admin_unban => .post,
+        };
+    }
+
+    fn adminOnly(self: Route) bool {
+        return switch (self) {
+            .admin_home, .admin_users, .admin_ban, .admin_unban, .admin_uploads, .admin_user_delete, .admin_upload_delete => true,
+            .home_alias, .resources, .script, .faq, .preferences, .reset_key, .uploads, .delete_all, .delete_one => false,
         };
     }
 };
+
+/// `{id}`: digits only.
+fn accountId(s: []const u8) ?u64 {
+    if (s.len == 0) return null;
+    for (s) |ch| if (!std.ascii.isDigit(ch)) return null;
+    return std.fmt.parseInt(u64, s, 10) catch null;
+}
+
+/// What follows `/a/users/`.
+fn adminUserRoute(rest: []const u8) ?Route {
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
+    const id = accountId(rest[0..slash]) orelse return null;
+    const action = rest[slash + 1 ..];
+    if (std.mem.eql(u8, action, "ban")) return .{ .admin_ban = id };
+    if (std.mem.eql(u8, action, "unban")) return .{ .admin_unban = id };
+    if (std.mem.eql(u8, action, "delete")) return .{ .admin_user_delete = id };
+    if (std.mem.eql(u8, action, "uploads")) return .{ .admin_uploads = id };
+    const uploads = "uploads/";
+    if (std.mem.startsWith(u8, action, uploads)) {
+        // `uploads/delete` is not a name: the tail is matched on its own.
+        const tail = action[uploads.len..];
+        if (std.mem.endsWith(u8, tail, "/delete")) {
+            const name = tail[0 .. tail.len - "/delete".len];
+            if (name.len > 0 and std.mem.indexOfScalar(u8, name, '/') == null) {
+                return .{ .admin_upload_delete = .{ .id = id, .name = name } };
+            }
+        }
+    }
+    return null;
+}
 
 fn route(rel: []const u8) ?Route {
     if (std.mem.eql(u8, rel, "/u")) return .home_alias;
@@ -175,6 +220,10 @@ fn route(rel: []const u8) ?Route {
             if (name.len > 0 and std.mem.indexOfScalar(u8, name, '/') == null) return .{ .delete_one = name };
         }
     }
+    if (std.mem.eql(u8, rel, "/a")) return .admin_home;
+    const users = "/a/users";
+    if (std.mem.eql(u8, rel, users)) return .admin_users;
+    if (std.mem.startsWith(u8, rel, users ++ "/")) return adminUserRoute(rel[users.len + 1 ..]);
     return null;
 }
 
@@ -275,7 +324,8 @@ pub fn matches(cfg: *const Config, path: []const u8) bool {
     const rel = relative(cfg.ui_base_path, path) orelse return false;
     if (cfg.ui_base_path.len > 0) return true;
     return std.mem.eql(u8, rel, "/") or std.mem.eql(u8, rel, "/login") or std.mem.eql(u8, rel, "/logout") or
-        std.mem.startsWith(u8, rel, "/assets/") or std.mem.eql(u8, rel, "/u") or std.mem.startsWith(u8, rel, "/u/");
+        std.mem.startsWith(u8, rel, "/assets/") or std.mem.eql(u8, rel, "/u") or std.mem.startsWith(u8, rel, "/u/") or
+        std.mem.eql(u8, rel, "/a") or std.mem.startsWith(u8, rel, "/a/");
 }
 
 fn newCookie(arena: Allocator, name: []const u8, value: []const u8, secure: bool) Allocator.Error![]const u8 {
@@ -333,17 +383,30 @@ pub fn Ui(comptime Db: type) type {
             return self.notFound(arena);
         }
 
-        /// The pages under `/u`: every one needs a session, and every POST the Origin and the token.
-        fn signedRoute(self: Self, arena: Allocator, req: Request, r: Route, now_ms: i64) !Response {
-            const get = req.method == .GET or req.method == .HEAD;
-            const post = req.method == .POST;
+        fn methodRefusal(r: Route, method: http.Method) ?Response {
+            const get = method == .GET or method == .HEAD;
+            const post = method == .POST;
             switch (r.methods()) {
                 .get => if (!get) return methodNotAllowed("GET, HEAD"),
                 .post => if (!post) return methodNotAllowed("POST"),
                 .both => if (!get and !post) return methodNotAllowed("GET, HEAD, POST"),
             }
+            return null;
+        }
+
+        /// The pages under `/u` and `/a`: every one needs a session, and every POST the Origin and
+        /// the token.
+        fn signedRoute(self: Self, arena: Allocator, req: Request, r: Route, now_ms: i64) !Response {
+            const post = req.method == .POST;
+            // The pages under /a answer 404 to anyone who is not an admin, whatever the method, so
+            // for them the method is looked at after the session (2c spec, section 3).
+            if (!r.adminOnly()) if (methodRefusal(r, req.method)) |no| return no;
             const a = try self.authenticate(arena, req, now_ms);
             const user = a.user orelse return self.toLogin(arena, a, req.secure);
+            if (r.adminOnly()) {
+                if (!user.isPrivileged()) return self.notFound(arena);
+                if (methodRefusal(r, req.method)) |no| return no;
+            }
             const s = a.session.?;
             if (post) {
                 if (!csrf.originOk(req.origin, req.host)) return self.forbidden(arena, .{}, req.secure);
@@ -360,6 +423,13 @@ pub fn Ui(comptime Db: type) type {
                 .uploads => uploads_ui.list(self, arena, req, viewer),
                 .delete_all => uploads_ui.deleteAll(self, arena, req, viewer),
                 .delete_one => |name| uploads_ui.deleteOne(self, arena, req, viewer, name),
+                .admin_home => self.redirect(arena, .see_other, "/a/users"),
+                .admin_users => admin_ui.users(self, arena, req, viewer),
+                .admin_ban => |id| admin_ui.setBanned(self, arena, viewer, id, true, now_ms),
+                .admin_unban => |id| admin_ui.setBanned(self, arena, viewer, id, false, now_ms),
+                .admin_uploads => |id| admin_ui.uploads(self, arena, req, viewer, id),
+                .admin_upload_delete => |p| admin_ui.deleteUpload(self, arena, req, viewer, p.id, p.name),
+                .admin_user_delete => |id| admin_ui.deleteUser(self, arena, req, viewer, id, now_ms),
             };
         }
 
@@ -367,15 +437,21 @@ pub fn Ui(comptime Db: type) type {
             return self.problem(arena, .not_found, "Not Found", "There is nothing here.");
         }
 
+        /// An admin asked for what the rules do not allow (2c spec, section 4).
+        pub fn refused(self: Self, arena: Allocator) !Response {
+            return self.problem(arena, .forbidden, "Forbidden", "You do not have permission to do that.");
+        }
+
         /// What the header of this user's pages shows.
         pub fn signed(self: Self, v: Viewer) !pages.Signed {
             const stats = try self.db.userUploadStats(v.user.id);
-            const privileged = v.user.admin or v.user.id == 1;
+            const privileged = v.user.isPrivileged();
             return .{
                 .csrf = v.csrf,
                 .upload_count = stats.count,
                 .upload_bytes = stats.bytes,
                 .quota = if (self.cfg.user_storage_quota > 0 and !privileged) self.cfg.user_storage_quota else null,
+                .admin = privileged,
             };
         }
 
@@ -625,6 +701,7 @@ test "matches: with a prefix everything below it, without one only the UI's own 
     try testing.expect(matches(&c, "/z"));
     try testing.expect(matches(&c, "/z/"));
     try testing.expect(matches(&c, "/z/login"));
+    try testing.expect(matches(&c, "/z/a/users"));
     try testing.expect(matches(&c, "/z/whatever/else"));
     try testing.expect(!matches(&c, "/zz"));
     try testing.expect(!matches(&c, "/login"));
@@ -639,6 +716,10 @@ test "matches: with a prefix everything below it, without one only the UI's own 
     try testing.expect(matches(&c, "/u/uploads/abc.png/delete"));
     try testing.expect(!matches(&c, "/ux"));
     try testing.expect(!matches(&c, "/u.png"));
+    try testing.expect(matches(&c, "/a"));
+    try testing.expect(matches(&c, "/a/users/8/ban"));
+    try testing.expect(!matches(&c, "/a.png"));
+    try testing.expect(!matches(&c, "/ab"));
     try testing.expect(!matches(&c, "/abc.png"));
     try testing.expect(!matches(&c, "/api/upload"));
     try testing.expect(!matches(&c, "/loginx"));

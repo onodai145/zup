@@ -23,6 +23,8 @@ pub const Signed = struct {
     upload_bytes: u64 = 0,
     /// Null: no limit applies to this user.
     quota: ?u64 = null,
+    /// The header then carries the link to the admin pages.
+    admin: bool = false,
 };
 
 pub const LoginView = struct {
@@ -87,6 +89,11 @@ pub fn begin(h: *Html, ctx: Ctx, title: []const u8, signed: ?Signed) Error!void 
         try h.text(link[1]);
         try h.raw("</a>");
     }
+    if (s.admin) {
+        try h.raw("<a");
+        try path(h, ctx, "href", "/a/users");
+        try h.raw(">Admin</a>");
+    }
     var used: [48]u8 = undefined;
     try h.raw("</nav>\n<span class=\"usage\">Uploads: ");
     try h.text(try std.fmt.allocPrint(h.arena, "{d} ({s}", .{ s.upload_count, try format.formatBytes(&used, s.upload_bytes) }));
@@ -120,6 +127,9 @@ pub fn doneMessage(code: ?[]const u8) ?Message {
         .{ "deleted_all", "All your uploads have been deleted." },
         .{ "apikey", "Your API key has been changed." },
         .{ "saved", "Your preferences have been saved." },
+        .{ "banned", "The user has been banned." },
+        .{ "unbanned", "The user has been unbanned." },
+        .{ "user_deleted", "The user has been deleted." },
     };
     for (texts) |t| if (std.mem.eql(u8, c, t[0])) return .{ .is_error = false, .text = t[1] };
     return null;

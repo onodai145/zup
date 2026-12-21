@@ -14,7 +14,7 @@ const ui = @import("ui.zig");
 const view = @import("uploads_pages.zig");
 
 /// `?page=`: 1 when it is not a number or below 1, the last page when it is past it.
-fn pageNumber(raw: ?[]const u8, last: u64) u64 {
+pub fn pageNumber(raw: ?[]const u8, last: u64) u64 {
     const s = raw orelse return 1;
     if (s.len == 0) return 1;
     for (s) |ch| if (!std.ascii.isDigit(ch)) return 1;
@@ -22,16 +22,18 @@ fn pageNumber(raw: ?[]const u8, last: u64) u64 {
     return std.math.clamp(n, 1, last);
 }
 
-pub fn list(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer) !ui.Response {
-    const prefs = (try self.db.findPreferences(arena, v.user.id)) orelse model.Preferences{};
-    const per: u64 = @intCast(std.math.clamp(prefs.pagination_items, model.Preferences.min_items, model.Preferences.max_items));
-    const signed = try self.signed(v);
-    const last: u64 = @max(1, (signed.upload_count +| (per - 1)) / per);
-    const page = pageNumber(try forms.field(arena, req.query, "page"), last);
-    const rows = try self.db.listUploads(arena, v.user.id, per, (page - 1) * per);
+pub fn perPage(prefs: model.Preferences) u64 {
+    return @intCast(std.math.clamp(prefs.pagination_items, model.Preferences.min_items, model.Preferences.max_items));
+}
 
+pub fn lastPage(count: u64, per: u64) u64 {
+    return @max(1, (count +| (per - 1)) / per);
+}
+
+/// The rows of a list page as text, dates in `timezone`.
+pub fn viewRows(self: anytype, arena: Allocator, timezone: []const u8, rows: []const model.UploadRow) ![]const view.Row {
     // Read once for the page; the arena frees it.
-    const zone = try tz.open(arena, self.io, self.state.zone_dir, prefs.timezone);
+    const zone = try tz.open(arena, self.io, self.state.zone_dir, timezone);
     const out = try arena.alloc(view.Row, rows.len);
     for (rows, out) |r, *row| {
         var size: [48]u8 = undefined;
@@ -44,11 +46,21 @@ pub fn list(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer) !ui.
             .uploaded = if (r.created) |t| try arena.dupe(u8, tz.format(&stamp, zone, t)) else "-",
         };
     }
+    return out;
+}
+
+pub fn list(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer) !ui.Response {
+    const prefs = (try self.db.findPreferences(arena, v.user.id)) orelse model.Preferences{};
+    const per = perPage(prefs);
+    const signed = try self.signed(v);
+    const last = lastPage(signed.upload_count, per);
+    const page = pageNumber(try forms.field(arena, req.query, "page"), last);
+    const rows = try self.db.listUploads(arena, v.user.id, per, (page - 1) * per);
     return .{ .body = try view.list(arena, self.ctx(), .{
         .signed = signed,
         .message = pages.doneMessage(try forms.field(arena, req.query, "done")),
         .upload_url = self.cfg.upload_url,
-        .rows = out,
+        .rows = try viewRows(self, arena, prefs.timezone, rows),
         .page = page,
         .last_page = last,
     }) };
@@ -69,7 +81,7 @@ fn unlink(io: Io, root: Io.Dir, rel: []const u8) void {
 
 /// The upload's file and the thumbnail PHP may have made. Directories stay: removing an empty
 /// one could make a concurrent upload into it fail (2b spec, section 5).
-fn removeFiles(io: Io, root: Io.Dir, user_id: u64, name: []const u8) void {
+pub fn removeFiles(io: Io, root: Io.Dir, user_id: u64, name: []const u8) void {
     if (!names.isValidName(name)) {
         // The name comes from the database as it is: escaped, so that it stays on one line.
         log.warn("left the file of a deleted upload: user {d}, name \"{f}\"", .{ user_id, std.zig.fmtString(name) });
@@ -95,23 +107,38 @@ pub fn deleteOne(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer,
     return self.redirect(arena, .see_other, "/u/uploads?done=deleted");
 }
 
-/// GET asks; POST deletes what existed when it started, a batch at a time.
-pub fn deleteAll(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer) !ui.Response {
-    if (req.method != .POST) return .{ .body = try view.confirmDeleteAll(arena, self.ctx(), try self.signed(v)) };
-    const max_id = try self.db.maxUploadId(v.user.id);
+/// Deletes the uploads `user_id` had when this started, a batch at a time: the row with
+/// `rows.delete(id)`, then, when that says a row went, the files.
+pub fn deleteExisting(self: anytype, arena: Allocator, user_id: u64, rows: anytype) !void {
+    const max_id = try self.db.maxUploadId(user_id);
     var batch_arena = std.heap.ArenaAllocator.init(arena);
     defer batch_arena.deinit();
     var after: u64 = 0;
     while (true) {
         _ = batch_arena.reset(.retain_capacity);
-        const batch = try self.db.listUploadsBetween(batch_arena.allocator(), v.user.id, after, max_id, delete_batch);
+        const batch = try self.db.listUploadsBetween(batch_arena.allocator(), user_id, after, max_id, delete_batch);
         if (batch.len == 0) break;
         for (batch) |up| {
-            try self.db.deleteUpload(up.id, v.user.id);
-            removeFiles(self.io, self.root, v.user.id, up.name);
+            if (try rows.delete(up.id)) removeFiles(self.io, self.root, user_id, up.name);
             after = up.id;
         }
     }
+}
+
+/// GET asks; POST deletes what existed when it started.
+pub fn deleteAll(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer) !ui.Response {
+    if (req.method != .POST) return .{ .body = try view.confirmDeleteAll(arena, self.ctx(), try self.signed(v)) };
+    const Db = @TypeOf(self.db);
+    // The owner's own rows: the files go even when the row was already gone (2b spec, section 5).
+    const Own = struct {
+        db: Db,
+        user_id: u64,
+        pub fn delete(own: @This(), id: u64) !bool {
+            try own.db.deleteUpload(id, own.user_id);
+            return true;
+        }
+    };
+    try deleteExisting(self, arena, v.user.id, Own{ .db = self.db, .user_id = v.user.id });
     return self.redirect(arena, .see_other, "/u/uploads?done=deleted_all");
 }
 
@@ -374,4 +401,31 @@ test "a looser collation must not let another spelling delete the upload" {
     try testing.expect(try exists(&fx, "abc.png") and fx.hasFile(file));
     try testing.expectEqual(std.http.Status.see_other, (try fx.signedPost("/u/uploads/abc.png/delete", me, "", t0)).status);
     try testing.expect(!fx.hasFile(file));
+}
+
+test "deleteExisting removes the files only of the rows the given delete removed" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    for ([_][]const u8{ "yes.txt", "no.txt" }) |name| {
+        try fx.db.seedUploadAt(8, name, name, 1, 1);
+        try fx.putFile(8, name);
+    }
+    const kept = (try fx.db.findUploadByName(fx.arena(), 8, "no.txt")).?;
+    const Rows = struct {
+        db: *FakeDb,
+        keep: u64,
+        pub fn delete(rows: @This(), id: u64) !bool {
+            if (id == rows.keep) return false; // a guard refused: the row stays
+            try rows.db.deleteUpload(id, 8);
+            return true;
+        }
+    };
+    const handler: ui.Ui(FakeDb) = .{ .cfg = &fx.cfg, .db = &fx.db, .io = testing.io, .state = &fx.state, .root = fx.tmp.dir };
+    try deleteExisting(handler, fx.arena(), 8, Rows{ .db = &fx.db, .keep = kept.id });
+    var a: [160]u8 = undefined;
+    var b: [160]u8 = undefined;
+    try testing.expect(!fx.hasFile(try storage_path.relativePath(&a, 8, "yes.txt")));
+    try testing.expect(fx.hasFile(try storage_path.relativePath(&b, 8, "no.txt")));
+    try testing.expectEqual(@as(u64, 1), (try fx.db.userUploadStats(8)).count);
 }
