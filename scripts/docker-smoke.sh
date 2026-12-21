@@ -86,6 +86,12 @@ TK=$(curl -s -m 5 -b "$JAR" -H "$H" "$U/" | token_of)
 check "web UI: delete an upload" "303" "$(curl -s -m 5 -b "$JAR" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "csrf=$TK" "$U/u/uploads/$NAME/delete")"
 check "web UI: the file is gone from the mounted storage" "0" "$(find "$ST/uploads" -name "$NAME" | wc -l | tr -d ' ')"
 
+# Stage 2d: libcurl and the CA certificates are in the image, and the image starts with mail settings.
+check "mail: libcurl is linked into the binary" "1" "$(docker run --rm --entrypoint sh "$IMAGE" -c 'ldd /usr/local/bin/zup' | grep -c 'libcurl\.so')"
+check "mail: the CA bundle is in the image" "yes" "$(docker run --rm --entrypoint sh "$IMAGE" -c 'test -s /etc/ssl/certs/ca-certificates.crt && echo yes || echo no')"
+run_app -e APP_URL=https://app.example.com -e MAIL_HOST=smtp.invalid -e MAIL_FROM=noreply@example.com || exit 1
+check_contains "mail: the image starts with mail settings, and says so" "mail is on: smtp.invalid:587 (starttls)" "$(docker logs "$APP" 2>&1)"
+
 t0=$(date +%s)
 docker stop "$APP" >/dev/null
 t1=$(date +%s)

@@ -66,7 +66,7 @@
 | `MAIL_HOST` | SMTP サーバー | なし(なければ 2d は無効) |
 | `MAIL_PORT` | ポート | `587` |
 | `MAIL_ENCRYPTION` | `tls`(STARTTLS を必須。使えなければ送らない)、`ssl`(暗黙の TLS、`smtps://`)、`null` または空(暗号化なし。起動時に警告する) | `tls` |
-| `MAIL_USERNAME`、`MAIL_PASSWORD` | 認証。どちらも空なら、認証しない | なし |
+| `MAIL_USERNAME`、`MAIL_PASSWORD` | 認証。どちらも空なら、認証しない。ユーザー名が空でパスワードだけがあるのは、設定の誤りとして起動を拒む。`null`、`(null)`、空は、未設定として扱う | なし |
 | `MAIL_FROM` | 送信元のアドレス。2d が有効なら必須。第4節の検査に通ること | なし |
 | `MAIL_CA_FILE`(新規、任意) | 検証に使う CA 証明書のファイル(私設の認証局、テスト用) | システムの CA |
 | `SITE_NAME`、`OWNER_EMAIL`、`IRC_CHANNEL`、`IRC_SERVER` | 既存、または旧と同じ。却下のメールの IRC の文は、両方があるときだけ | |
@@ -87,19 +87,19 @@
 - 件名は、固定の ASCII の文字列だけ(第10節の表)。
 - 本文は UTF-8 のプレーンテキストを base64 にして、`Content-Transfer-Encoding: base64`、`Content-Type: text/plain; charset=utf-8` で送る(名前に ASCII 以外が入っていても、行頭の `.` があっても、壊れない)。行は 76 文字で折り、改行は CRLF にする。
 - `From` は `"{SITE_NAME}" <{MAIL_FROM}>`。表示名は、`"` と `\` を含まない、印字できる ASCII のときだけ付ける。そうでなければアドレスだけにする。`Date` は RFC 5322 の形式、`Message-ID` は乱数と `MAIL_FROM` のドメインから作る。`MIME-Version: 1.0` を付ける。
-- アドレスの検査(宛先と `MAIL_FROM`): ASCII のみ、255 文字以内、`@` が 1 つ、ローカル部が 1 〜 64 文字、ドメインが `.` を含み、空白、引用符、`<`、`>`、`,`、`;`、`\`、制御文字を含まない。RFC 5322 より狭い。登録のメールの検査と同じ関数を使う。
+- アドレスの検査(宛先と `MAIL_FROM`): ASCII のみ、255 文字以内、`@` が 1 つ、ローカル部が 1 〜 64 文字、ローカル部は RFC 5322 の `atext` と、内側の単独の `.` だけ、ドメインは `.` で区切った 2 つ以上のラベル(英数字とハイフン。各 1 〜 63 文字、ハイフンで始まらず終わらない)。引用符つきのローカル部、コメント、ドメインのリテラルは受け付けない。RFC 5322 より狭い。登録のメールの検査と同じ関数を使う。
 
 ### 4.2 待ち行列(`outbox`)
 
 - 上限つき(64 通)。画面の処理は `enqueue` を呼ぶだけで、配送を待たない。満杯のときは、そのメールを捨て、`warn` でログに残す。
 - ワーカーは 1 つで、先頭から順に取り出し、配送の関数を呼ぶ。1 通の失敗が、次のメールを止めない。
-- 永続化も、再送もしない。プロセスの終了時は、処理中の 1 通を終わらせ、残りは捨てて、件数をログに残す。
+- 永続化も、再送もしない。プロセスの終了時は、処理中の 1 通を終わらせ、残りは捨てて、件数をログに残す。ただし、zup は SIGTERM を処理しないので、`docker stop` や `systemctl stop` では、この処理は動かず、待ち行列にあるメールは失われる。
 - 配送の関数は、差し替えられる。テストでは、記録するだけの関数を差し込む。`Ui(Db)` の型は変えない(UI が持つのは、`outbox` へのポインタ)。
 
 ### 4.3 SMTP の配送(`smtp_curl`)
 
 - libcurl の easy API を、ワーカーのスレッドで使う。メール 1 通につき、1 つの easy ハンドル。
-- 使えるプロトコルを `smtp` と `smtps` だけに制限する。接続は 10 秒、全体は 30 秒でタイムアウトする。`CURLOPT_NOSIGNAL` を有効にする。
+- 使えるプロトコルを `smtp` と `smtps` だけに制限する。接続は 10 秒、全体は 30 秒でタイムアウトする。`CURLOPT_NOSIGNAL` を有効にする。プロキシは使わない(`CURLOPT_PROXY` を空にする。環境の `all_proxy` などを、libcurl は SMTP にも使うため)。
 - `MAIL_ENCRYPTION=tls` は、STARTTLS を必須にする(`CURLUSESSL_ALL`)。サーバーが対応していなければ、平文にせず、失敗にする(試作で確認済み: `MAIL FROM` を出す前に、戻り値 64 で失敗する)。
 - URL は `smtp://{MAIL_HOST}:{MAIL_PORT}/{MAIL_FROM のドメイン}`(`ssl` は `smtps://`)。パスの部分が `EHLO` で名乗る名前になり、これを指定しないと、libcurl は、この機械のホスト名を名乗る。
 - 行頭の `.` の二重化(ドット・スタッフィング)は、libcurl が行う。
@@ -255,6 +255,8 @@
 
 文面に入る値(名前、メール、サイト名)は、本文の中だけに入れ、ヘッダには入れない(第4.1節)。
 
+2d-1 の時点では、zup に `/password/email` がなく、旧 PHP の画面が動くため、API キーの再発行の通知のリンクは `{APP_URL}/password/email`(`UI_BASE_PATH` の接頭辞を付けない)にする。2d-2 で、上の表のとおり、接頭辞つきに替える。
+
 ## 11. 濫用対策
 
 - **honeypot**: `my_name` が空であること。
@@ -350,7 +352,7 @@ GRANT SELECT, INSERT, DELETE ON upste.password_resets TO 'zup'@'<接続元>';
 ## 17. 未検証とリスク
 
 - **本番の `MAIL_*` は、未確認。** SMTP サーバーが STARTTLS(587)か暗黙の TLS(465)か、認証の方式、`MAIL_FROM` の許可(SPF と DKIM は中継側)。
-- libcurl は、試作で、Zig 0.17.1 から動くことを確かめた(手元は 8.24.0、OpenSSL)。変換用のヘッダには `CURL_DISABLE_TYPECHECK` が要る。Dockerfile のベース(Debian bookworm)の版、`CURLOPT_PROTOCOLS_STR`(7.85 以降)が使えること、イメージの大きさの増加は、未確認(2d-1 で、イメージを作って確かめる)。
+- libcurl は、試作で、Zig 0.17.1 から動くことを確かめた(手元は 8.24.0、OpenSSL)。変換用のヘッダには `CURL_DISABLE_TYPECHECK` が要る。Docker のイメージ(Debian bookworm)では libcurl 7.88.1-10+deb12u15、TLS は OpenSSL(`libssl3`)。`CURLOPT_PROTOCOLS_STR`(7.85 以降)が使えることを、e2e と docker-smoke で確かめた。ヘッダは `/usr/include/<アーキテクチャ>-linux-gnu/curl/` にあり、`-Dcurl-include` で指す。イメージの大きさは 95.1 MB(2d の前は約 88 MB)。
 - 旧の照合順序(`utf8_bin`)では、メールアドレスの大文字と小文字が区別される。`Me@example.com` と `me@example.com` は、別のアカウントとして登録でき、リセットの依頼は、入力と完全に一致するアドレスだけを探す。回数の制限(アドレスごと)は、小文字にして数える。
 - 空の DB への同時登録で、`INSERT ... SELECT` が管理者を 2 人作らないこと(第6.2節)は、未確認。本番には、すでにユーザーがいるので、影響は新しい環境の最初の登録だけ。
 - 待ち行列が満杯のとき、または SMTP が落ちているときは、メールが届かない。確認のメールが届かなかった人は、再送の手段がなく、管理者の削除と再登録が要る。
