@@ -381,15 +381,15 @@ test "admin: accounts with their counts, the guards of spec 2c, and the foreign 
 
     // an admin's deletion of a file
     const one = (try db.findUploadByName(a, 1, "one.txt")).?;
-    try testing.expect(!try db.adminDeleteUpload(one.id, 1, 4));
+    try testing.expect(!try db.adminDeleteUpload(4, 1, one.id));
     const four1 = (try db.findUploadByName(a, 4, "four1.txt")).?;
     const four2 = (try db.findUploadByName(a, 4, "four2.txt")).?;
-    try testing.expect(!try db.adminDeleteUpload(four1.id, 4, 6)); // another admin
-    try testing.expect(try db.adminDeleteUpload(four1.id, 4, 4)); // one's own
-    try testing.expect(try db.adminDeleteUpload(four2.id, 4, 1)); // #1
+    try testing.expect(!try db.adminDeleteUpload(6, 4, four1.id)); // another admin
+    try testing.expect(try db.adminDeleteUpload(4, 4, four1.id)); // one's own
+    try testing.expect(try db.adminDeleteUpload(1, 4, four2.id)); // #1
     const five1 = (try db.findUploadByName(a, 5, "five1.txt")).?;
-    try testing.expect(!try db.adminDeleteUpload(five1.id, 4, 1)); // not that account's
-    try testing.expect(try db.adminDeleteUpload(five1.id, 5, 4));
+    try testing.expect(!try db.adminDeleteUpload(1, 4, five1.id)); // not that account's
+    try testing.expect(try db.adminDeleteUpload(4, 5, five1.id));
 
     // deleting a user: the guard, then the cascade (zup has no DELETE on preferences)
     try db.savePreferences(5, "UTC", 6, now);

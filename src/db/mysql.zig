@@ -242,8 +242,8 @@ pub const Db = struct {
     pub fn deleteUser(self: *Db, actor_id: u64, target_id: u64) !bool {
         return self.run(deleteUserOp, .{ actor_id, target_id });
     }
-    pub fn adminDeleteUpload(self: *Db, upload_id: u64, target_id: u64, actor_id: u64) !bool {
-        return self.run(adminDeleteUploadOp, .{ upload_id, target_id, actor_id });
+    pub fn adminDeleteUpload(self: *Db, actor_id: u64, target_id: u64, upload_id: u64) !bool {
+        return self.run(adminDeleteUploadOp, .{ actor_id, target_id, upload_id });
     }
 };
 
@@ -920,7 +920,7 @@ fn deleteUserOp(conn: *c.MYSQL, actor_in: u64, target_in: u64) Error!bool {
     return st.affected() > 0;
 }
 
-fn adminDeleteUploadOp(conn: *c.MYSQL, upload_in: u64, target_in: u64, actor_in: u64) Error!bool {
+fn adminDeleteUploadOp(conn: *c.MYSQL, actor_in: u64, target_in: u64, upload_in: u64) Error!bool {
     const st = try Stmt.open(conn, "DELETE FROM uploads WHERE id = ? AND user_id = ? AND EXISTS " ++
         "(SELECT 1 FROM users u WHERE u.id = uploads.user_id AND (? = 1 OR u.id = ? OR (u.id <> 1 AND u.admin = 0)))");
     defer st.close();

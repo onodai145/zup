@@ -147,7 +147,7 @@ pub fn deleteUpload(self: anytype, arena: Allocator, req: ui.Request, v: ui.View
     if (req.method != .POST) {
         return .{ .body = try view.confirmDeleteUpload(arena, self.ctx(), .{ .signed = try self.signed(v), .id = id, .owner = target.name, .name = up.name, .original_name = up.original_name }) };
     }
-    if (!try self.db.adminDeleteUpload(up.id, id, v.user.id)) {
+    if (!try self.db.adminDeleteUpload(v.user.id, id, up.id)) {
         // No row changed: the rule first, then whether the row is still there.
         const now_is = (try findTarget(self, arena, id)) orelse return self.notFound(arena);
         if (!mayDeleteUploads(v.user.id, now_is)) return refused(self, arena, v, id, "delete an upload", true);
@@ -201,7 +201,7 @@ pub fn deleteUser(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer
         target: u64,
         actor: u64,
         pub fn delete(rows: @This(), upload_id: u64) !bool {
-            return rows.db.adminDeleteUpload(upload_id, rows.target, rows.actor);
+            return rows.db.adminDeleteUpload(rows.actor, rows.target, upload_id);
         }
     };
     try uploads_ui.deleteExisting(self, arena, id, Rows{ .db = self.db, .target = id, .actor = v.user.id });

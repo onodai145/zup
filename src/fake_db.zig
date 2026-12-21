@@ -505,7 +505,7 @@ pub const FakeDb = struct {
         return true;
     }
 
-    pub fn adminDeleteUpload(self: *FakeDb, upload_id: u64, target_id: u64, actor_id: u64) !bool {
+    pub fn adminDeleteUpload(self: *FakeDb, actor_id: u64, target_id: u64, upload_id: u64) !bool {
         self.adminWrite();
         const r = self.loginRow(target_id) orelse return false;
         if (!(actor_id == 1 or r.id == actor_id or (r.id != 1 and !r.admin))) return false;
@@ -630,9 +630,9 @@ test "accounts: listed by the flags with their uploads; writes guarded like the 
     try std.testing.expect(try db.setBanned(1, 2, true, "now"));
 
     const owners = (try db.findUploadByName(a, 2, "c.txt")).?;
-    try std.testing.expect(!try db.adminDeleteUpload(owners.id, 2, 8)); // a plain id may not touch an admin's file
-    try std.testing.expect(!try db.adminDeleteUpload(owners.id, 8, 1)); // the upload is not that account's
-    try std.testing.expect(try db.adminDeleteUpload(owners.id, 2, 2)); // one's own
+    try std.testing.expect(!try db.adminDeleteUpload(8, 2, owners.id)); // a plain id may not touch an admin's file
+    try std.testing.expect(!try db.adminDeleteUpload(1, 8, owners.id)); // the upload is not that account's
+    try std.testing.expect(try db.adminDeleteUpload(2, 2, owners.id)); // one's own
 
     try std.testing.expect(!try db.deleteUser(2, 1));
     try std.testing.expect(!try db.deleteUser(2, 2));
