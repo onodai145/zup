@@ -6,7 +6,9 @@ const clock = @import("../clock.zig");
 const format = @import("../format.zig");
 const forms = @import("forms.zig");
 const model = @import("../model.zig");
+const names = @import("../names.zig");
 const pages = @import("pages.zig");
+const storage_path = @import("../storage_path.zig");
 const tz = @import("tz.zig");
 const ui = @import("ui.zig");
 const uploads_ui = @import("uploads_ui.zig");
@@ -104,6 +106,54 @@ pub fn setBanned(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, banned_
     if (try writeBanned(self, arena, v, id, banned_now, now_ms)) |answer| return answer;
     log.info("admin {d} {s} user {d} \"{f}\"", .{ v.user.id, if (banned_now) "banned" else "unbanned", id, std.zig.fmtString(target.name) });
     return self.redirect(arena, .see_other, if (banned_now) "/a/users?done=banned" else "/a/users?done=unbanned");
+}
+
+pub fn uploads(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer, id: u64) !ui.Response {
+    const target = (try findTarget(self, arena, id)) orelse return self.notFound(arena);
+    const prefs = (try self.db.findPreferences(arena, v.user.id)) orelse model.Preferences{};
+    const per = uploads_ui.perPage(prefs);
+    const last = uploads_ui.lastPage(target.upload_count, per);
+    const page = uploads_ui.pageNumber(try forms.field(arena, req.query, "page"), last);
+    const rows = try self.db.listUploads(arena, id, per, (page - 1) * per);
+    return .{ .body = try view.userUploads(arena, self.ctx(), .{
+        .signed = try self.signed(v),
+        .message = pages.doneMessage(try forms.field(arena, req.query, "done")),
+        .name = target.name,
+        .usage = try usage(arena, target),
+        .table = .{
+            .csrf = v.csrf,
+            .upload_url = self.cfg.upload_url,
+            .rows = try uploads_ui.viewRows(self, arena, prefs.timezone, rows),
+            .delete_under = try std.fmt.allocPrint(arena, "/a/users/{d}/uploads", .{id}),
+            .served = !target.banned,
+            .can_delete = mayDeleteUploads(v.user.id, target),
+        },
+        .page = page,
+        .last_page = last,
+    }) };
+}
+
+/// GET asks; POST deletes the row first (which stops zup serving it), then the files.
+pub fn deleteUpload(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer, id: u64, name: []const u8) !ui.Response {
+    const target = (try findTarget(self, arena, id)) orelse return self.notFound(arena);
+    if (!mayDeleteUploads(v.user.id, target)) return refused(self, arena, v, id, "delete an upload");
+    if (!names.isValidName(name)) return self.notFound(arena);
+    const up = (try self.db.findUploadByName(arena, id, name)) orelse return self.notFound(arena);
+    // A looser column collation may match another spelling: only the exact name may be deleted.
+    if (!std.mem.eql(u8, up.name, name)) return self.notFound(arena);
+    if (req.method != .POST) {
+        return .{ .body = try view.confirmDeleteUpload(arena, self.ctx(), .{ .signed = try self.signed(v), .id = id, .owner = target.name, .name = up.name, .original_name = up.original_name }) };
+    }
+    if (!try self.db.adminDeleteUpload(up.id, id, v.user.id)) {
+        // No row changed: the rule first, then whether the row is still there.
+        const now_is = (try findTarget(self, arena, id)) orelse return self.notFound(arena);
+        if (!mayDeleteUploads(v.user.id, now_is)) return refused(self, arena, v, id, "delete an upload");
+        if ((try self.db.findUploadByName(arena, id, name)) == null) return self.notFound(arena);
+        return error.AdminWriteFailed;
+    }
+    uploads_ui.removeFiles(self.io, self.root, id, up.name);
+    log.info("admin {d} deleted the upload {s} of user {d} \"{f}\"", .{ v.user.id, up.name, id, std.zig.fmtString(target.name) });
+    return self.redirect(arena, .see_other, try std.fmt.allocPrint(arena, "/a/users/{d}/uploads?done=deleted", .{id}));
 }
 
 // ---- tests -----------------------------------------------------------------------------------
@@ -290,4 +340,95 @@ test "a target that changes before the write is refused, not taken as already do
     var promote: Promote = .{ .fx = &fx };
     fx.db.during_admin_write = .{ .ctx = &promote, .run = Promote.run };
     try testing.expectEqual(std.http.Status.forbidden, (try fx.signedPost("/a/users/8/ban", me, "", t0)).status);
+}
+
+fn seed(fx: *Fx, user_id: u64, name: []const u8) !void {
+    try fx.db.seedUploadAt(user_id, name, name, 10, 1797768000);
+    try fx.putFile(user_id, name);
+}
+
+fn fileOf(fx: *Fx, user_id: u64, name: []const u8) !bool {
+    var a: [160]u8 = undefined;
+    return fx.hasFile(try storage_path.relativePath(&a, user_id, name));
+}
+
+test "a user's uploads: the list, and no link or picture for a banned one" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    try seed(&fx, 8, "aaa.png");
+    try seed(&fx, 2, "bbb.png");
+    const me = try fx.signIn(t0);
+    const r = try fx.get("/a/users/8/uploads", me, t0);
+    try testing.expectEqual(std.http.Status.ok, r.status);
+    try testing.expect(has(r.body, "Uploads of user") and has(r.body, "1 (10 B)"));
+    try testing.expect(has(r.body, "src=\"/aaa.png\"") and has(r.body, "action=\"/a/users/8/uploads/aaa.png/delete\""));
+    try testing.expect(!has(r.body, "bbb.png") and !has(r.body, "Delete all"));
+    // another admin's files can be seen, not deleted
+    const boss = (try fx.get("/a/users/2/uploads", me, t0)).body;
+    try testing.expect(has(boss, "bbb.png") and !has(boss, "/uploads/bbb.png/delete"));
+
+    fx.db.logins.items[3].banned = true;
+    const hidden = (try fx.get("/a/users/8/uploads", me, t0)).body;
+    try testing.expect(has(hidden, "aaa.png") and !has(hidden, "<img") and !has(hidden, "https://files.example.com/aaa.png"));
+    try testing.expect(has(hidden, "action=\"/a/users/8/uploads/aaa.png/delete\""));
+}
+
+test "an admin deletes one upload: GET asks, POST removes the row, the file and the thumbnail" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    try seed(&fx, 8, "aaa.png");
+    const me = try fx.signIn(t0);
+    const asked = try fx.get("/a/users/8/uploads/aaa.png/delete", me, t0);
+    try testing.expectEqual(std.http.Status.ok, asked.status);
+    try testing.expect(has(asked.body, "aaa.png") and has(asked.body, "of user"));
+    try testing.expect(try fileOf(&fx, 8, "aaa.png"));
+    try testing.expectEqual(std.http.Status.forbidden, (try fx.post("/a/users/8/uploads/aaa.png/delete", "", me, t0)).status);
+    const done = try fx.signedPost("/a/users/8/uploads/aaa.png/delete", me, "", t0);
+    try testing.expectEqualStrings("/a/users/8/uploads?done=deleted", done.location.?);
+    var b: [160]u8 = undefined;
+    try testing.expect(!try fileOf(&fx, 8, "aaa.png") and !fx.hasFile(try storage_path.thumbnailPath(&b, 8, "aaa.png")));
+    try testing.expectEqual(@as(u64, 0), (try fx.db.userUploadStats(8)).count);
+    try testing.expectEqual(std.http.Status.not_found, (try fx.signedPost("/a/users/8/uploads/aaa.png/delete", me, "", t0)).status);
+}
+
+test "deleting one upload: only the account's own names, only where the rules allow" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    try seed(&fx, 8, "aaa.png");
+    try seed(&fx, 2, "bbb.png");
+    try seed(&fx, 1, "ccc.png");
+    try seed(&fx, 7, "ddd.png");
+    const me = try fx.signIn(t0);
+    // somebody else's name under this id, and names that are none
+    for ([_][]const u8{ "/a/users/8/uploads/bbb.png/delete", "/a/users/8/uploads/..png/delete", "/a/users/8/uploads/a%2Fb/delete", "/a/users/99/uploads/aaa.png/delete" }) |path| {
+        try testing.expectEqual(std.http.Status.not_found, (try fx.signedPost(path, me, "", t0)).status);
+    }
+    fx.db.loose_name_match = true;
+    try testing.expectEqual(std.http.Status.not_found, (try fx.signedPost("/a/users/8/uploads/AAA.PNG/delete", me, "", t0)).status);
+    fx.db.loose_name_match = false;
+    for ([_][]const u8{ "/a/users/2/uploads/bbb.png/delete", "/a/users/1/uploads/ccc.png/delete" }) |path| {
+        try testing.expectEqual(std.http.Status.forbidden, (try fx.get(path, me, t0)).status);
+        try testing.expectEqual(std.http.Status.forbidden, (try fx.signedPost(path, me, "", t0)).status);
+    }
+    try testing.expect(try fileOf(&fx, 8, "aaa.png") and try fileOf(&fx, 2, "bbb.png") and try fileOf(&fx, 1, "ccc.png"));
+    try testing.expectEqual(std.http.Status.see_other, (try fx.signedPost("/a/users/7/uploads/ddd.png/delete", me, "", t0)).status); // one's own
+    const owner = try fx.signInAs("owner%40example.com", t0);
+    try testing.expectEqual(std.http.Status.see_other, (try fx.signedPost("/a/users/2/uploads/bbb.png/delete", owner, "", t0)).status);
+    try testing.expect(!try fileOf(&fx, 2, "bbb.png"));
+}
+
+test "an owner promoted before the write keeps the file" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    try seed(&fx, 8, "aaa.png");
+    const me = try fx.signIn(t0);
+    var promote: Promote = .{ .fx = &fx };
+    fx.db.during_admin_write = .{ .ctx = &promote, .run = Promote.run };
+    try testing.expectEqual(std.http.Status.forbidden, (try fx.signedPost("/a/users/8/uploads/aaa.png/delete", me, "", t0)).status);
+    try testing.expect(try fileOf(&fx, 8, "aaa.png"));
+    try testing.expectEqual(@as(u64, 1), (try fx.db.userUploadStats(8)).count);
 }

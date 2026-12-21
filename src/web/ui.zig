@@ -427,8 +427,10 @@ pub fn Ui(comptime Db: type) type {
                 .admin_users => admin_ui.users(self, arena, req, viewer),
                 .admin_ban => |id| admin_ui.setBanned(self, arena, viewer, id, true, now_ms),
                 .admin_unban => |id| admin_ui.setBanned(self, arena, viewer, id, false, now_ms),
-                // Tasks 6 and 7 replace these.
-                .admin_uploads, .admin_user_delete, .admin_upload_delete => self.notFound(arena),
+                .admin_uploads => |id| admin_ui.uploads(self, arena, req, viewer, id),
+                .admin_upload_delete => |p| admin_ui.deleteUpload(self, arena, req, viewer, p.id, p.name),
+                // Task 7 replaces this.
+                .admin_user_delete => self.notFound(arena),
             };
         }
 
