@@ -2,6 +2,7 @@
 //! for a POST, the Origin and the token before anything here runs.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 const clock = @import("../clock.zig");
 const format = @import("../format.zig");
 const forms = @import("forms.zig");
@@ -154,6 +155,55 @@ pub fn deleteUpload(self: anytype, arena: Allocator, req: ui.Request, v: ui.View
     uploads_ui.removeFiles(self.io, self.root, id, up.name);
     log.info("admin {d} deleted the upload {s} of user {d} \"{f}\"", .{ v.user.id, up.name, id, std.zig.fmtString(target.name) });
     return self.redirect(arena, .see_other, try std.fmt.allocPrint(arena, "/a/users/{d}/uploads?done=deleted", .{id}));
+}
+
+/// Everything left under the user's two directories, rows or not. Called after the row is gone:
+/// an upload still running looks its row up once its file is placed, finds none and removes the
+/// file itself (2c spec, section 7).
+fn removeUserDirs(io: Io, root: Io.Dir, user_id: u64) void {
+    for ([_][]const u8{ "uploads", "thumbnails" }) |top| {
+        var buf: [64]u8 = undefined;
+        const dir = storage_path.userDir(&buf, top, user_id) catch unreachable;
+        // The row is gone, so nothing under it is served; what stays only takes up space.
+        root.deleteTree(io, dir) catch |err| log.warn("could not delete {s}: {s}", .{ dir, @errorName(err) });
+    }
+}
+
+/// GET asks; POST bans, deletes the uploads, then the account, then what is left on disk.
+pub fn deleteUser(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer, id: u64, now_ms: i64) !ui.Response {
+    const target = (try findTarget(self, arena, id)) orelse return self.notFound(arena);
+    if (!mayManage(v.user.id, target)) return refused(self, arena, v, id, "delete");
+    if (req.method != .POST) {
+        return .{ .body = try view.confirmDeleteUser(arena, self.ctx(), .{ .signed = try self.signed(v), .id = id, .name = target.name, .email = target.email, .usage = try usage(arena, target) }) };
+    }
+
+    // No new sign-in and no new upload while the files go.
+    if (try writeBanned(self, arena, v, id, true, now_ms)) |answer| return answer;
+
+    const Db = @TypeOf(self.db);
+    const Rows = struct {
+        db: Db,
+        target: u64,
+        actor: u64,
+        pub fn delete(rows: @This(), upload_id: u64) !bool {
+            return rows.db.adminDeleteUpload(upload_id, rows.target, rows.actor);
+        }
+    };
+    try uploads_ui.deleteExisting(self, arena, id, Rows{ .db = self.db, .target = id, .actor = v.user.id });
+
+    // Preferences, and any upload made meanwhile, go by the foreign keys.
+    if (!try self.db.deleteUser(v.user.id, id)) {
+        if (try findTarget(self, arena, id)) |now_is| {
+            if (!mayManage(v.user.id, now_is)) return refused(self, arena, v, id, "delete");
+            return error.AdminWriteFailed;
+        }
+        // Removed by someone else, or by a statement that was retried: its files still go.
+        removeUserDirs(self.io, self.root, id);
+        return self.notFound(arena);
+    }
+    removeUserDirs(self.io, self.root, id);
+    log.info("admin {d} deleted user {d} \"{f}\"", .{ v.user.id, id, std.zig.fmtString(target.name) });
+    return self.redirect(arena, .see_other, "/a/users?done=user_deleted");
 }
 
 // ---- tests -----------------------------------------------------------------------------------
@@ -431,4 +481,119 @@ test "an owner promoted before the write keeps the file" {
     try testing.expectEqual(std.http.Status.forbidden, (try fx.signedPost("/a/users/8/uploads/aaa.png/delete", me, "", t0)).status);
     try testing.expect(try fileOf(&fx, 8, "aaa.png"));
     try testing.expectEqual(@as(u64, 1), (try fx.db.userUploadStats(8)).count);
+}
+
+fn dirOf(fx: *Fx, top: []const u8, user_id: u64) !bool {
+    var buf: [64]u8 = undefined;
+    return fx.hasFile(try storage_path.userDir(&buf, top, user_id));
+}
+
+test "deleting a user: GET only asks; POST removes the account, every row, file and directory" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    for (0..150) |i| {
+        const name = try std.fmt.allocPrint(fx.arena(), "n{d}.txt", .{i});
+        try fx.db.seedUploadAt(8, name, name, 1, 1);
+    }
+    try fx.putFile(8, "n0.txt");
+    try fx.putFile(8, "n149.txt");
+    try fx.putFile(8, "orphan.png"); // a file without a row
+    try seed(&fx, 2, "boss.png");
+    try fx.db.seedPreferences(8, "UTC", 6);
+    const me = try fx.signIn(t0);
+    const theirs = try fx.signInAs("user%40example.com", t0);
+
+    const asked = try fx.get("/a/users/8/delete", me, t0);
+    try testing.expectEqual(std.http.Status.ok, asked.status);
+    try testing.expect(has(asked.body, "user@example.com") and has(asked.body, "150 (150 B)"));
+    const head = try fx.call(.{ .method = .HEAD, .path = "/a/users/8/delete", .host = fixture.host, .cookie = me, .client_ip = "203.0.113.5" }, t0);
+    try testing.expectEqual(std.http.Status.ok, head.status);
+    try testing.expect(!try banned(&fx, 8) and try dirOf(&fx, "uploads", 8));
+    try testing.expectEqual(std.http.Status.forbidden, (try fx.post("/a/users/8/delete", "", me, t0)).status);
+
+    const done = try fx.signedPost("/a/users/8/delete", me, "", t0);
+    try testing.expectEqualStrings("/a/users?done=user_deleted", done.location.?);
+    try testing.expect((try fx.db.findAccount(fx.arena(), 8)) == null);
+    try testing.expect((try fx.db.findPreferences(fx.arena(), 8)) == null);
+    try testing.expectEqual(@as(u64, 0), (try fx.db.userUploadStats(8)).count);
+    try testing.expect(fx.db.list_batches >= 2);
+    try testing.expect(!try dirOf(&fx, "uploads", 8) and !try dirOf(&fx, "thumbnails", 8));
+    try testing.expect(try fileOf(&fx, 2, "boss.png"));
+    try testing.expectEqualStrings("/login", (try fx.get("/", theirs, t0)).location.?);
+    try testing.expectEqual(std.http.Status.not_found, (try fx.signedPost("/a/users/8/delete", me, "", t0)).status);
+}
+
+test "deleting a user: what the rules refuse changes nothing" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    try seed(&fx, 1, "one.png");
+    try seed(&fx, 2, "two.png");
+    try seed(&fx, 7, "me.png");
+    const me = try fx.signIn(t0);
+    for ([_][]const u8{ "/a/users/1/delete", "/a/users/2/delete", "/a/users/7/delete" }) |path| {
+        try testing.expectEqual(std.http.Status.forbidden, (try fx.get(path, me, t0)).status);
+        try testing.expectEqual(std.http.Status.forbidden, (try fx.signedPost(path, me, "", t0)).status);
+    }
+    try testing.expect(try fileOf(&fx, 1, "one.png") and try fileOf(&fx, 2, "two.png") and try fileOf(&fx, 7, "me.png"));
+    try testing.expect(!try banned(&fx, 1) and !try banned(&fx, 2) and !try banned(&fx, 7));
+}
+
+test "deleting a user: a target promoted before the write keeps everything" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    try seed(&fx, 8, "aaa.png");
+    const me = try fx.signIn(t0);
+    var promote: Promote = .{ .fx = &fx };
+    fx.db.during_admin_write = .{ .ctx = &promote, .run = Promote.run };
+    try testing.expectEqual(std.http.Status.forbidden, (try fx.signedPost("/a/users/8/delete", me, "", t0)).status);
+    try testing.expect(try fileOf(&fx, 8, "aaa.png"));
+    try testing.expectEqual(@as(u64, 1), (try fx.db.userUploadStats(8)).count);
+}
+
+test "deleting a user stopped by the database leaves the account banned; again finishes it" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    for (0..5) |i| {
+        const name = try std.fmt.allocPrint(fx.arena(), "n{d}.txt", .{i});
+        try seed(&fx, 8, name);
+    }
+    const me = try fx.signIn(t0);
+    fx.db.fail_delete_after = 2;
+    try testing.expectError(error.ConnectionLost, fx.signedPost("/a/users/8/delete", me, "", t0));
+    try testing.expect(try banned(&fx, 8));
+    try testing.expectEqual(@as(u64, 3), (try fx.db.userUploadStats(8)).count);
+    fx.db.fail_delete_user_once = error.ConnectionLost;
+    try testing.expectError(error.ConnectionLost, fx.signedPost("/a/users/8/delete", me, "", t0));
+    try testing.expect((try fx.db.findAccount(fx.arena(), 8)) != null);
+    try testing.expect(try dirOf(&fx, "uploads", 8));
+    try testing.expectEqual(std.http.Status.see_other, (try fx.signedPost("/a/users/8/delete", me, "", t0)).status);
+    try testing.expect((try fx.db.findAccount(fx.arena(), 8)) == null);
+    try testing.expect(!try dirOf(&fx, "uploads", 8));
+}
+
+test "deleting a user whose row is gone at the last step: 404, and the directories still go" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    try fx.putFile(8, "orphan.png");
+    const me = try fx.signIn(t0);
+    // Another admin (or a retried statement) removed the row first. The account has no uploads,
+    // so the only admin writes are the ban and the delete.
+    const Gone = struct {
+        fx: *Fx,
+        calls: u32 = 0,
+        fn run(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.calls == 2) _ = self.fx.db.logins.orderedRemove(3);
+        }
+    };
+    var gone: Gone = .{ .fx = &fx };
+    fx.db.during_admin_write = .{ .ctx = &gone, .run = Gone.run };
+    try testing.expectEqual(std.http.Status.not_found, (try fx.signedPost("/a/users/8/delete", me, "", t0)).status);
+    try testing.expect(!try dirOf(&fx, "uploads", 8));
 }

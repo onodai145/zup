@@ -42,6 +42,11 @@ pub fn thumbnailPath(buf: []u8, user_id: u64, name: []const u8) std.fmt.BufPrint
     });
 }
 
+/// The directory above all files of a user under `top` ("uploads" or "thumbnails").
+pub fn userDir(buf: []u8, top: []const u8, user_id: u64) std.fmt.BufPrintError![]u8 {
+    return std.fmt.bufPrint(buf, "{s}/{s}", .{ top, &userDirHash(user_id) });
+}
+
 test "md5 hashes match PHP md5()" {
     try std.testing.expectEqualStrings("c4ca4238a0b923820dcc509a6f75849b", &userDirHash(1));
     try std.testing.expectEqualStrings("a1d0c6e83f027327d8461063f4ac58a6", &userDirHash(42));
@@ -67,4 +72,10 @@ test "thumbnailPath mirrors the layout under thumbnails/" {
         "thumbnails/c4ca4238a0b923820dcc509a6f75849b/0cc175b9c0f1b6a831c399e269772661/a.png",
         try thumbnailPath(&buf, 1, "a.png"),
     );
+}
+
+test "userDir is the directory above a user's files" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("uploads/c4ca4238a0b923820dcc509a6f75849b", try userDir(&buf, "uploads", 1));
+    try std.testing.expectEqualStrings("thumbnails/c4ca4238a0b923820dcc509a6f75849b", try userDir(&buf, "thumbnails", 1));
 }
