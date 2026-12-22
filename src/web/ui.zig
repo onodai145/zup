@@ -279,9 +279,11 @@ pub const State = struct {
             .sessions = session.Store.init(gpa, @as(i64, cfg.session_lifetime_min) * 60 * 1000),
             .throttle = throttle.Limiter.init(gpa),
             .sources = .{ .gpa = gpa, .max = cfg.login_rate_limit },
-            .reset_requests = throttle.Limiter.init(gpa),
-            .reset_posts = throttle.Limiter.init(gpa),
-            .reset_mails = .{ .gpa = gpa, .max = 3, .window_ms = 60 * 60 * 1000 },
+            // Those of the reset pages make room when full: a table filled with other keys must not
+            // let an address (or a source) go uncounted.
+            .reset_requests = .{ .gpa = gpa, .evict_oldest = true },
+            .reset_posts = .{ .gpa = gpa, .evict_oldest = true },
+            .reset_mails = .{ .gpa = gpa, .max = 3, .window_ms = 60 * 60 * 1000, .evict_oldest = true },
             .assets = assets.Table.init(),
             .dummy_hash = dummy_hash,
             .verify_slots = .{ .permits = slots },

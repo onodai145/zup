@@ -58,6 +58,10 @@ pub const Limiter = struct {
     max: u32 = max_attempts,
     /// How long a window lasts.
     window_ms: i64 = window_ms,
+    /// At the cap, with nothing expired: make room by dropping the entry that began longest ago,
+    /// instead of letting the new key go uncounted. For limiters where an uncounted key is the
+    /// larger harm (it can be flooded by filling the table); the dropped key starts afresh.
+    evict_oldest: bool = false,
     mutex: Io.Mutex = .init,
     map: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
 
@@ -92,7 +96,10 @@ pub const Limiter = struct {
         }
         if (self.map.count() >= max_entries) {
             self.sweep(now_ms);
-            if (self.map.count() >= max_entries) return null;
+            if (self.map.count() >= max_entries) {
+                if (!self.evict_oldest) return null;
+                self.evictOldest();
+            }
         }
         self.map.put(self.gpa, key, .{ .count = 1, .start_ms = now_ms }) catch {};
         return null;
@@ -113,6 +120,17 @@ pub const Limiter = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         _ = self.map.remove(key);
+    }
+
+    fn evictOldest(self: *Limiter) void {
+        var oldest: ?*Key = null;
+        var at: i64 = std.math.maxInt(i64);
+        var it = self.map.iterator();
+        while (it.next()) |e| if (e.value_ptr.start_ms < at) {
+            at = e.value_ptr.start_ms;
+            oldest = e.key_ptr;
+        };
+        if (oldest) |k| self.map.removeByPtr(k);
     }
 
     fn sweep(self: *Limiter, now_ms: i64) void {
@@ -266,6 +284,28 @@ test "a full limiter keeps the entries whose own window is still open" {
     // two minutes later nothing has expired: the sweep must not use the default minute
     try std.testing.expect(l.tryAcquire(std.testing.io, 120 * 1000, emailKey("late@example.com")) == null);
     try std.testing.expect(l.tryAcquire(std.testing.io, 120 * 1000, emailKey("u0@example.com")) != null);
+}
+
+test "a full limiter that evicts makes room for a new key by dropping the oldest entry" {
+    const io = std.testing.io;
+    var l = Limiter.init(std.testing.allocator);
+    defer l.deinit();
+    l.max = 1;
+    l.window_ms = 60 * 60 * 1000;
+    l.evict_oldest = true;
+    var buf: [32]u8 = undefined;
+    for (0..max_entries) |i| {
+        const email = try std.fmt.bufPrint(&buf, "u{d}@example.com", .{i});
+        try std.testing.expect(l.tryAcquire(io, @intCast(i), emailKey(email)) == null);
+    }
+    // nothing has expired, and the new address is still counted: its second try is refused
+    const late = emailKey("late@example.com");
+    try std.testing.expect(l.tryAcquire(io, 100_000, late) == null);
+    try std.testing.expect(l.tryAcquire(io, 100_001, late) != null);
+    try std.testing.expectEqual(max_entries, l.map.count());
+    // the one that went is the oldest; the next oldest is still counted
+    try std.testing.expect(!l.map.contains(emailKey("u0@example.com")));
+    try std.testing.expect(l.tryAcquire(io, 100_002, emailKey("u1@example.com")) != null);
 }
 
 test "emailKey: one address whatever its letter case" {
