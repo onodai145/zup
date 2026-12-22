@@ -426,6 +426,42 @@ if "$HERE/test-mail.sh" running; then
   check "mail: an unencrypted setting is warned about" "1" "$(grep -c 'MAIL_ENCRYPTION is off' "$WORK/server-18087.log")"
   check "mail: the instance without mail settings says nothing about mail" "0" "$(grep -c 'mail is on' "$WORK/server.log")"
   stop_extra
+  # ---- password reset (spec 2d, section 8): the link in the mail sets a new password ------------------
+  "$HERE/test-mail.sh" reset
+  start_extra 18088 UI_BASE_PATH=/z APP_URL=https://app.example.com MAIL_HOST=127.0.0.1 MAIL_PORT=11025 MAIL_ENCRYPTION=null MAIL_FROM=noreply@example.com
+  R="http://127.0.0.1:18088/z"
+  ROLD="$WORK/reset-old"; RV="$WORK/reset-visitor"
+  check "reset: sign in before" "303 /z/" "$(ui_login "$ROLD" mailer@example.com 'correct horse' 18088 /z)"
+  check_contains "reset: the login page links to zup's page" 'href="/z/password/email"' "$(curl -s -m 5 -H "$H" "$R/login")"
+  RTK=$(curl -s -m 5 -c "$RV" -H "$H" "$R/password/email" | token_of)
+  reset_ask() { curl -s -m 20 -b "$RV" -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" -H 'X-Forwarded-Host: evil.example' --data-urlencode "csrf=$RTK" --data-urlencode "email=$1" "$R/password/email" | sed 's|http://[^/]*||'; }
+  # The unknown address goes first: the queue keeps the order, so a mail for it would be there before the other.
+  check "reset: an unknown address" "303 /z/login?msg=reset_sent" "$(reset_ask nobody@example.com)"
+  check "reset: the address of an account gets the same answer" "303 /z/login?msg=reset_sent" "$(reset_ask mailer@example.com)"
+  MAILJ=""; i=0
+  while [ -z "$MAILJ" ] && [ "$i" -lt 50 ]; do MAILJ=$("$HERE/test-mail.sh" latest); i=$((i + 1)); [ -z "$MAILJ" ] && sleep 0.1; done
+  check "reset: the mail is for the account" "mailer@example.com" "$(printf '%s' "$MAILJ" | jq -r '.To[0].Address')"
+  check "reset: with the fixed subject" "Your Password Reset Link" "$(printf '%s' "$MAILJ" | jq -r '.Subject')"
+  check "reset: and it is the only mail" "1" "$(curl -s -m 5 "http://127.0.0.1:18025/api/v1/messages" | jq '.messages | length')"
+  RLINK=$(printf '%s' "$MAILJ" | jq -r '.Text' | sed -n 's|^Go here to reset your password: ||p' | tr -d '\r')
+  check_contains "reset: the link is APP_URL's, under the prefix" "https://app.example.com/z/password/reset/" "$RLINK"
+  RTOKEN=${RLINK##*/}
+  check "reset: the token is 64 hex digits" "64" "$(printf '%s' "$RTOKEN" | tr -dc '0-9a-f' | wc -c | tr -d ' ')"
+  check "reset: the database holds its hash" "1" "$(sql "SELECT COUNT(*) FROM password_resets WHERE token = SHA2('$RTOKEN', 256)" | tail -1)"
+  check "reset: and not the token" "0" "$(sql "SELECT COUNT(*) FROM password_resets WHERE token = '$RTOKEN'" | tail -1)"
+  check "reset: the link shows the form" "200" "$(curl -s -m 5 -b "$RV" -o /dev/null -w '%{http_code}' -H "$H" "$R/password/reset/$RTOKEN")"
+  check "reset: set the new password" "303 /z/" "$(curl -s -m 20 -b "$RV" -c "$RV" -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" --data-urlencode "csrf=$RTK" --data-urlencode "token=$RTOKEN" --data-urlencode 'password=battery staple' --data-urlencode 'password_confirmation=battery staple' "$R/password/reset" | sed 's|http://[^/]*||')"
+  check "reset: the new session works" "200" "$(curl -s -m 5 -b "$RV" -o /dev/null -w '%{http_code}' -H "$H" "$R/")"
+  check "reset: the old session is gone" "303" "$(curl -s -m 5 -b "$ROLD" -o /dev/null -w '%{http_code}' -H "$H" "$R/")"
+  check "reset: the old password fails" "401 " "$(ui_login "$WORK/reset-jar" mailer@example.com 'correct horse' 18088 /z)"
+  check "reset: the new one signs in" "303 /z/" "$(ui_login "$WORK/reset-jar" mailer@example.com 'battery staple' 18088 /z)"
+  check "reset: the link works once" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$R/password/reset/$RTOKEN")"
+  check "reset: the request is logged" "1" "$(grep -c 'password reset: link requested for user 90' "$WORK/server-18088.log")"
+  check "reset: the reset is logged" "1" "$(grep -c 'password reset: user 90 set a new password' "$WORK/server-18088.log")"
+  check "reset: neither the token nor an address is in the log" "0" "$(grep -c -e "$RTOKEN" -e 'mailer@example.com' -e 'nobody@example.com' "$WORK/server-18088.log")"
+  stop_extra
+  check "reset: without the mail settings the page is not there" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/password/email")"
+
   # One of the two settings alone stops the start.
   check "mail: APP_URL without MAIL_HOST is refused" "1" "$(env DB_CONNECTION=mysql DB_DATABASE=upste DB_USERNAME=zup STORAGE_PATH="$ST" APP_URL=https://app.example.com "$BIN" 2>&1 | grep -c 'invalid configuration: MailSettingIncomplete')"
   sql "DELETE FROM users WHERE id = 90" >/dev/null

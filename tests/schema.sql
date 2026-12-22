@@ -52,6 +52,14 @@ CREATE TABLE preferences (
   CONSTRAINT preferences_user_id_foreign FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_bin;
 
+CREATE TABLE password_resets (
+  email varchar(255) NOT NULL,
+  token varchar(255) NOT NULL,
+  created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY password_resets_email_index (email),
+  KEY password_resets_token_index (token)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_bin;
+
 -- Least-privilege account zup runs as (spec section 6).
 CREATE USER 'zup'@'%' IDENTIFIED BY 'zup-test-pw';
 GRANT SELECT ON upste.users TO 'zup'@'%';
@@ -65,3 +73,8 @@ GRANT SELECT, INSERT, UPDATE ON upste.preferences TO 'zup'@'%';
 -- Web UI (spec 2c): the admin pages ban and delete users.
 GRANT UPDATE (banned, updated_at) ON upste.users TO 'zup'@'%';
 GRANT DELETE ON upste.users TO 'zup'@'%';
+
+-- Web UI (spec 2d): password reset tokens.
+GRANT SELECT, INSERT, DELETE ON upste.password_resets TO 'zup'@'%';
+-- ...and the new password comes with a new remember token, so PHP's "Remember Me" cookies end too.
+GRANT UPDATE (remember_token) ON upste.users TO 'zup'@'%';

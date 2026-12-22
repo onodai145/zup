@@ -3,7 +3,7 @@
 - 日付: 2026-12-21
 - 対象: 第2段階(Web UI)のうち 2d。
 - 親の仕様: `2026-12-18-zup-web-ui-2a-design.md`(2a 仕様)、`2026-12-20-zup-web-ui-2b-design.md`(2b 仕様)、`2026-12-20-zup-web-ui-2c-design.md`(2c 仕様)、`2026-12-18-zup-core-design.md`(コア仕様)。この文書は、2c 仕様までの DB の権限を**拡張**し、2c 仕様が「2d で移す」とした項目(承認と却下、申請の件数)を引き受ける。
-- 状態: 承認済み(2026-12-21)。実装計画: 2d-1 `docs/superpowers/plans/2026-12-21-zup-web-ui-2d-1.md`(2d-2 以降は、2d-1 の後に書く)
+- 状態: 承認済み(2026-12-21)。実装計画: 2d-1 `docs/superpowers/plans/2026-12-21-zup-web-ui-2d-1.md`、2d-2 `docs/superpowers/plans/2026-12-22-zup-web-ui-2d-2.md`(2d-3 以降は、2d-2 の後に書く)
 
 ## 1. 目的と範囲
 
@@ -75,7 +75,7 @@
 
 `APP_URL` と `MAIL_HOST` は、片方だけなら起動時に拒否する(設定の誤りを見落とさない)。
 
-2d が無効のとき、この仕様の画面(`/register`、`/register/verify/…`、`/password/…`、`/a/users/requests`、`/a/users/{id}/accept`、`/a/users/{id}/reject`)は 404 を返す。ログイン画面の「登録」と「パスワード忘れ」のリンクは、**今の旧 PHP へのリンク(`UI_BASE_PATH` の接頭辞なし)のまま残す**(2c までと同じ動き)。2d が有効なときだけ、`UI_BASE_PATH` の下の zup の画面へのリンクに替える。有効でも、旧と同じく、`/register/verify/…` は `REQUIRE_EMAIL_VERIFICATION=true` のときだけ、承認の画面は `REQUIRE_USER_APPROVAL=true` のときだけ存在する(それ以外は 404)。
+2d が無効のとき、この仕様の画面(`/register`、`/register/verify/…`、`/password/…`、`/a/users/requests`、`/a/users/{id}/accept`、`/a/users/{id}/reject`)は 404 を返す。ログイン画面の「登録」と「パスワード忘れ」のリンクは、**今の旧 PHP へのリンク(`UI_BASE_PATH` の接頭辞なし)のまま残す**(2c までと同じ動き)。2d が有効なときだけ、`UI_BASE_PATH` の下の zup の画面へのリンクに替える。2d-2 の時点では、登録の画面がまだないので、「登録」のリンクは、2d が有効でも旧 PHP のまま(2d-3 で替える)。有効でも、旧と同じく、`/register/verify/…` は `REQUIRE_EMAIL_VERIFICATION=true` のときだけ、承認の画面は `REQUIRE_USER_APPROVAL=true` のときだけ存在する(それ以外は 404)。
 
 ## 4. メール送信
 
@@ -195,18 +195,18 @@
 - 検査は、メールの形式だけ。形式が不正なら 422。
 - 回数制限: 送信元ごと(第11節)。アドレスごとに、1 時間に 3 通まで。アドレスごとの回数は、登録のないアドレスも数え、超えたら、**同じ応答のまま**メールを送らない。
 - アカウントがあれば(確認前、承認待ち、BAN 中の人も含める)、そのメールの古いトークンを消し、新しいトークン(32 バイトの乱数を 16 進数にした 64 桁)を作り、SHA-256 のハッシュと時刻を `password_resets` に入れ、メールを送る。
-- 応答は、アカウントの有無にかかわらず、`/login?msg=reset_sent` へ 303。
+- 応答は、アカウントの有無にかかわらず、`/login?msg=reset_sent` へ 303。トークンを保存できないとき(権限の不足など)も、同じ応答にして `warn` に残す。アカウントのあるアドレスだけがエラーになると、有無が分かるため。
 
 ### 8.2 設定
 
-`GET /password/reset/{token}` は、トークンが 64 桁の 16 進数で、ハッシュが `password_resets` にあり、作成から 60 分以内のときだけ、フォームを出す。それ以外は 404 で「This password reset token is invalid.」。フォームは、トークンを隠し欄に持つ(メールアドレスは求めない)。
+`GET /password/reset/{token}` は、トークンが 64 桁の 16 進数で、ハッシュが `password_resets` にあり、作成から 60 分未満のときだけ、フォームを出す。それ以外は 404 で「This password reset token is invalid.」。フォームは、トークンを隠し欄に持つ(メールアドレスは求めない)。
 
 `POST /password/reset`:
 
 1. `Origin` と CSRF、回数制限。
 2. トークンを再び確かめる。無効なら、同じ 404。
 3. パスワードの規則(第6.1節)。不正なら 422 でフォームを再表示する(トークンは残す)。
-4. 条件つきで、パスワードを更新し、そのメールのトークンをすべて消す(トークンの削除に失敗した場合の扱いは第12節)。
+4. 1 つのトランザクションで、このトークンの行を消し(消せなければ、同じリンクを先に使った投稿があったので、3 と同じ 404)、そのメールのトークンをすべて消し、パスワードを更新する(どれかが失敗したら、すべて元に戻る。トークンの削除に失敗した場合の扱いは第12節)。パスワードと一緒に、`remember_token` を作り直す(旧 PHP の `resetPassword` と同じ。変えないと、共存中は、盗まれた「ログインを記憶」の Cookie が、リセット後も旧 PHP で使える)。
 5. **そのユーザーのセッションをすべて破棄する**(`destroyAllForUser`)。2a の指紋の検査(パスワードのハッシュが変われば、旧セッションが失効する)に、さらに明示的な破棄を足す。
 6. ログインが許される状態(確認済み、承認済み、BAN されていない)なら、新しいセッションを作り、アカウントのトップへ 303。そうでなければ、`/login?msg=reset_done` へ 303。
 
@@ -255,8 +255,6 @@
 
 文面に入る値(名前、メール、サイト名)は、本文の中だけに入れ、ヘッダには入れない(第4.1節)。
 
-2d-1 の時点では、zup に `/password/email` がなく、旧 PHP の画面が動くため、API キーの再発行の通知のリンクは `{APP_URL}/password/email`(`UI_BASE_PATH` の接頭辞を付けない)にする。2d-2 で、上の表のとおり、接頭辞つきに替える。
-
 ## 11. 濫用対策
 
 - **honeypot**: `my_name` が空であること。
@@ -271,12 +269,12 @@
 
 - 登録(`users` と `preferences` を 1 つのトランザクションで作る。最初のユーザーの決定を含む。名前とメールの重複を、区別できる形で返す)。名前とメールの存在の確認。
 - 確認コードでの確認(条件つき更新)と、コードの重複の確認。
-- リセットのトークン: 作る(同じメールの古い行を消してから入れる)、ハッシュで探す(メールと作成時刻)、メールで消す。パスワードの更新は、2a の `updatePassword` を使う。
+- リセットのトークン: 作る(同じメールの古い行を消してから入れる)、ハッシュで探す(メールと作成時刻)、メールで消す。パスワードの更新は、`remember_token` と 1 つの `UPDATE` で書く(`resetPassword`)。
 - 承認待ちの一覧と件数。承認と却下(2c の `setBanned` などと同じ型の条件つき SQL)。
 
 登録のトランザクションは、`BEGIN` から `COMMIT` までを 1 つの操作として `Db.run` に渡す。接続が切れて再試行されると、最初からやり直す。`COMMIT` が済んだ後に応答だけが失われた場合、やり直しは名前とメールの一意制約に当たり、「すでに使われています」と返る(二重の登録にはならない。紛らわしい表示になるが、まれなので受け入れる)。
 
-トークンの削除に失敗した場合(リセットの設定の手順 4)は、パスワードの更新を先に行うため、トークンが残る。残っても、60 分で失効する。成功と扱い、`warn` に残す。
+トークンの削除は、パスワードの更新と同じトランザクションの中にあるので、片方だけが成功することはない(失敗すれば、パスワードもトークンも元のまま。エラーの画面を返し、同じリンクで、もう一度試せる)。
 
 足す権限(`docs/ops.md` と `tests/schema.sql` の GRANT に足す。接続元は、既存の記述に合わせる):
 
@@ -284,6 +282,7 @@
 GRANT INSERT (name, email, apikey, password, admin, enabled, confirmed, confirmation_code, created_at, updated_at) ON upste.users TO 'zup'@'<接続元>';
 GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'<接続元>';
 GRANT SELECT, INSERT, DELETE ON upste.password_resets TO 'zup'@'<接続元>';
+GRANT UPDATE (remember_token) ON upste.users TO 'zup'@'<接続元>';
 ```
 
 `preferences` の `INSERT` は、2b の権限にすでに含まれる。2c で足した `DELETE ON users` は、却下に使う。

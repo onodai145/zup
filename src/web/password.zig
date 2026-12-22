@@ -23,6 +23,24 @@ pub fn verify(stored: []const u8, password: []const u8) bool {
     return true;
 }
 
+/// Fewest characters and most bytes of a new password (2d spec, section 6.1). bcrypt reads 72 bytes:
+/// anything longer is refused rather than cut.
+pub const min_new_chars = 8;
+pub const max_new_bytes = 72;
+
+/// Why `pw`, typed a second time as `confirmation`, may not become a password; null when it may.
+/// The text is for the form.
+pub fn newPasswordProblem(pw: []const u8, confirmation: []const u8) ?[]const u8 {
+    if (pw.len == 0) return "The password field is required.";
+    if (!std.mem.eql(u8, pw, confirmation)) return "The password confirmation does not match.";
+    if (pw.len > max_new_bytes) return "The password is too long (at most 72 bytes).";
+    // `verify` turns a NUL away, so such a password could be set and never used.
+    if (std.mem.indexOfScalar(u8, pw, 0) != null) return "The password contains characters that cannot be used.";
+    const chars = std.unicode.utf8CountCodepoints(pw) catch return "The password contains characters that cannot be used.";
+    if (chars < min_new_chars) return "The password must be at least 8 characters.";
+    return null;
+}
+
 /// Is `stored` shaped like a bcrypt hash that `verify` can check at all?
 pub fn isHash(stored: []const u8) bool {
     if (stored.len != hash_len) return false;
@@ -149,4 +167,30 @@ test "needsRehash compares the cost" {
 test "fingerprint tells hashes apart" {
     try std.testing.expect(!std.mem.eql(u8, &fingerprint(php_correct_horse), &fingerprint(php_80_a)));
     try std.testing.expectEqualSlices(u8, &fingerprint(php_80_a), &fingerprint(php_80_a));
+}
+
+test "newPasswordProblem: eight characters to 72 bytes, typed twice" {
+    const t = std.testing;
+    try t.expect(newPasswordProblem("abcdefgh", "abcdefgh") == null);
+    try t.expectEqualStrings("The password field is required.", newPasswordProblem("", "").?);
+    try t.expectEqualStrings("The password confirmation does not match.", newPasswordProblem("abcdefgh", "abcdefgH").?);
+    try t.expectEqualStrings("The password must be at least 8 characters.", newPasswordProblem("abcdefg", "abcdefg").?);
+    // characters, not bytes: seven of them in 21 bytes are still seven
+    try t.expectEqualStrings("The password must be at least 8 characters.", newPasswordProblem("あいうえおかき", "あいうえおかき").?);
+    try t.expect(newPasswordProblem("あいうえおかきく", "あいうえおかきく") == null);
+    const at_limit: [72]u8 = @splat('x');
+    const over: [73]u8 = @splat('x');
+    try t.expect(newPasswordProblem(&at_limit, &at_limit) == null);
+    try t.expectEqualStrings("The password is too long (at most 72 bytes).", newPasswordProblem(&over, &over).?);
+}
+
+test "newPasswordProblem: what a sign-in could never match is refused" {
+    const t = std.testing;
+    const nul = "abcd\x00efgh";
+    try t.expectEqualStrings("The password contains characters that cannot be used.", newPasswordProblem(nul, nul).?);
+    const not_utf8 = "abcdefg\xff";
+    try t.expectEqualStrings("The password contains characters that cannot be used.", newPasswordProblem(not_utf8, not_utf8).?);
+    // the reason for the first: `verify` turns every password with a NUL away
+    const h = try hash(t.io, nul, 4);
+    try t.expect(!verify(&h, nul));
 }

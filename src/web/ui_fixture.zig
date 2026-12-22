@@ -6,6 +6,8 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 const Config = @import("../config.zig").Config;
 const FakeDb = @import("../fake_db.zig").FakeDb;
+const outbox = @import("../mail/outbox.zig");
+const Recorder = @import("../mail/recorder.zig").Recorder;
 const password = @import("password.zig");
 const session = @import("session.zig");
 const storage_path = @import("../storage_path.zig");
@@ -137,6 +139,59 @@ pub const Fx = struct {
     pub fn hasFile(self: *Fx, rel: []const u8) bool {
         self.tmp.dir.access(testing.io, rel, .{}) catch return false;
         return true;
+    }
+};
+
+const marker_address = "marker@example.com";
+
+/// Mail on, as with `APP_URL` and `MAIL_HOST` set: what the pages send lands in a recorder.
+pub const Mailbox = struct {
+    rec: Recorder,
+    queue: outbox.Outbox,
+    /// Deliveries waited for so far, and how many of them were `sent`'s own markers.
+    consumed: usize,
+    markers: usize,
+
+    /// The value must stay where it is from here on: the queue points into it.
+    pub fn start(self: *Mailbox, fx: *Fx) !void {
+        self.rec = .{ .gpa = testing.allocator, .io = testing.io };
+        self.consumed = 0;
+        self.markers = 0;
+        self.queue = try outbox.Outbox.init(testing.allocator, testing.io, self.rec.deliverer(), 16);
+        errdefer self.queue.deinit();
+        try self.queue.start();
+        fx.cfg.app_url = "https://app.example.com";
+        fx.state.mail = &self.queue;
+    }
+
+    pub fn deinit(self: *Mailbox) void {
+        self.queue.deinit();
+        self.rec.deinit();
+    }
+
+    /// How many mails the pages have sent so far. The queue is first in, first out: once a marker
+    /// queued now has arrived, so has everything queued before it.
+    pub fn sent(self: *Mailbox) !usize {
+        self.queue.enqueue(.{ .kind = .new_user, .user_id = null, .to = marker_address, .subject = "marker", .body = "" });
+        while (true) {
+            try self.rec.waitFor(1);
+            self.consumed += 1;
+            if (std.mem.eql(u8, self.rec.get(self.consumed - 1).to, marker_address)) break;
+        }
+        self.markers += 1;
+        return self.consumed - self.markers;
+    }
+
+    /// The i-th mail the pages sent, among those `sent` has counted.
+    pub fn mail(self: *Mailbox, i: usize) @TypeOf(self.rec.get(0)) {
+        var n: usize = 0;
+        for (0..self.consumed) |k| {
+            const m = self.rec.get(k);
+            if (std.mem.eql(u8, m.to, marker_address)) continue;
+            if (n == i) return m;
+            n += 1;
+        }
+        unreachable;
     }
 };
 

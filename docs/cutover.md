@@ -35,6 +35,8 @@
 
    テスト側は `scripts/test-db.sh start` のあと `scripts/test-db.sh sql "<上の問い合わせ>"`。差があれば `tests/schema.sql` を直してから進む。
 
+   パスワードのリセットを zup で使うときは、`password_resets` も、上の 2 つの問い合わせの `IN (...)` に足して比べる(`email`、`token`、`created_at`。`token` は 64 文字以上)。
+
 2. **既存の名前が許可リストに収まるか**(収まらない行は、移行後に 404 になる):
 
    ```sql

@@ -4,6 +4,12 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const subject_api_key_reset = "API Key Reset";
+pub const subject_password_reset = "Your Password Reset Link";
+
+/// The mail with the link that sets a new password. `reset_url` carries the token: it is never logged.
+pub fn passwordReset(arena: Allocator, reset_url: []const u8) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(arena, "Go here to reset your password: {s}\n", .{reset_url});
+}
 
 /// The mail to the owner of an account whose API key has just been reset. `reset_url` is where the
 /// password can be reset (the caller builds it from `APP_URL`).
@@ -29,4 +35,12 @@ test "apiKeyReset: uPste's text, with the values in place" {
             "If not, we recommend resetting your password at https://files.example.com/password/email (you'll need to be logged out first).\n",
         body,
     );
+}
+
+test "passwordReset: uPste's line, with the link" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const body = try passwordReset(arena_state.allocator(), "https://files.example.com/password/reset/abc");
+    try std.testing.expectEqualStrings("Go here to reset your password: https://files.example.com/password/reset/abc\n", body);
+    try std.testing.expectEqualStrings("Your Password Reset Link", subject_password_reset);
 }

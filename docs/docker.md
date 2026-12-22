@@ -121,6 +121,10 @@ GRANT SELECT, INSERT, UPDATE ON upste.preferences TO 'zup'@'<Docker ホストの
 -- Web UI(2c): 管理画面の BAN と削除。users で書けるのは、ここまでの列(password、apikey、banned、updated_at)と、行の削除だけ。
 GRANT UPDATE (banned, updated_at) ON upste.users TO 'zup'@'<Docker ホストのアドレス>';
 GRANT DELETE ON upste.users TO 'zup'@'<Docker ホストのアドレス>';
+-- Web UI(2d): パスワードのリセットのトークン。
+GRANT SELECT, INSERT, DELETE ON upste.password_resets TO 'zup'@'<Docker ホストのアドレス>';
+-- Web UI(2d): リセットの新しいパスワードは、remember_token を作り直して一緒に書く。
+GRANT UPDATE (remember_token) ON upste.users TO 'zup'@'<Docker ホストのアドレス>';
 ```
 
 - 既存の `upste` ユーザー(旧 PHP 用)を流用してもつながるが、権限が広いので、専用ユーザーを勧める。

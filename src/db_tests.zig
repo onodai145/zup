@@ -21,6 +21,7 @@ fn connectAs(user: []const u8, pass: []const u8) !mysql.Db {
 
 fn reset(root: *mysql.Db) !void {
     try root.execRaw("DELETE FROM uploads");
+    try root.execRaw("DELETE FROM password_resets");
     try root.execRaw("DELETE FROM users");
     try root.execRaw("INSERT INTO users (id, name, email, apikey, password, admin, enabled, banned, confirmed) VALUES " ++
         "(1, 'owner', 'o@example.com', 'KEY1', 'x', 1, 1, 0, 1), " ++
@@ -501,4 +502,88 @@ test "a silent server times out as ConnectionLost" {
     try testing.expectError(error.ConnectionLost, db.execRaw("DO SLEEP(3)"));
     // The timed-out connection was dropped; the pool recovers.
     try db.execRaw("DO 1");
+}
+
+test "password_resets: one token per address, found by its hash, gone with the address" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const first: [64]u8 = @splat('1');
+    const second: [64]u8 = @splat('2');
+    const other: [64]u8 = @splat('3');
+    try testing.expect((try db.findResetToken(a, &first)) == null);
+    try db.replaceResetToken("o@example.com", &first, "2026-12-22 01:02:03");
+    try db.replaceResetToken("b@example.com", &other, "2026-12-22 01:02:03");
+    const found = (try db.findResetToken(a, &first)).?;
+    try testing.expectEqualStrings("o@example.com", found.email);
+    try testing.expectEqual(@as(i64, 1797901323), found.created); // the time as it was written, read as UTC
+
+    // a new token takes the place of the old one of that address only
+    try db.replaceResetToken("o@example.com", &second, "2026-12-22 02:00:00");
+    try testing.expect((try db.findResetToken(a, &first)) == null);
+    try testing.expect((try db.findResetToken(a, &second)) != null);
+    try testing.expect((try db.findResetToken(a, &other)) != null);
+
+    // utf8_bin: the address is matched exactly
+    try db.deleteResetTokens("O@example.com");
+    try testing.expect((try db.findResetToken(a, &second)) != null);
+    try db.deleteResetTokens("o@example.com");
+    try testing.expect((try db.findResetToken(a, &second)) == null);
+    try testing.expect((try db.findResetToken(a, &other)) != null);
+
+    // least privilege (spec 2d, section 12): rows come and go, none is changed
+    try testing.expectError(error.QueryFailed, db.execRaw("UPDATE password_resets SET email = 'x@example.com'"));
+}
+
+test "users: a reset takes its token, writes the password and a new remember token together" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    try root.execRaw("UPDATE users SET remember_token = 'old' WHERE id IN (1, 2)");
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const hash = "$2y$10$.Os16OwYO6hly9lNKkns4.jrTGpjCc2LKjMezdvqxgUAMQpKXb1D6";
+    const token: [64]u8 = @splat('r');
+    const mine: [64]u8 = @splat('m');
+    const spare: [64]u8 = @splat('s');
+    const theirs: [64]u8 = @splat('t');
+    const now = "2026-12-22 01:02:03";
+    try db.replaceResetToken("o@example.com", &mine, now);
+    try db.replaceResetToken("b@example.com", &theirs, now);
+    // a token left from the PHP application's own resets goes with it
+    try root.execRaw("INSERT INTO password_resets (email, token, created_at) VALUES ('o@example.com', 'legacy', NOW())");
+
+    // not the address of that token, or no such token: nothing is written, nothing is taken
+    try testing.expectError(error.TokenGone, db.resetPassword(1, "b@example.com", &mine, hash, &token, now));
+    try testing.expectError(error.TokenGone, db.resetPassword(1, "o@example.com", &spare, hash, &token, now));
+    try testing.expect(!std.mem.eql(u8, hash, (try db.findUserById(a, 1)).?.password));
+    try testing.expect((try db.findResetToken(a, &mine)) != null);
+    // the password column cannot take this, so the write fails after the token was taken: it is back
+    const too_long: [300]u8 = @splat('x');
+    try testing.expectError(error.QueryFailed, db.resetPassword(1, "o@example.com", &mine, &too_long, &token, now));
+    try testing.expect((try db.findResetToken(a, &mine)) != null);
+    try testing.expect((try db.findResetToken(a, "legacy")) != null);
+
+    try db.resetPassword(1, "o@example.com", &mine, hash, &token, now);
+    try testing.expectEqualStrings(hash, (try db.findUserById(a, 1)).?.password);
+    // the token is spent, whoever else comes with it; the tokens of other addresses stay
+    try testing.expect((try db.findResetToken(a, &mine)) == null);
+    try testing.expect((try db.findResetToken(a, "legacy")) == null);
+    try testing.expect((try db.findResetToken(a, &theirs)) != null);
+    try testing.expectError(error.TokenGone, db.resetPassword(1, "o@example.com", &mine, hash, &token, now));
+    // zup never reads the column: the rows tell through their names what it holds
+    try root.execRaw("UPDATE users SET name = CONCAT(name, '-new') WHERE remember_token = REPEAT('r', 64)");
+    try root.execRaw("UPDATE users SET name = CONCAT(name, '-old') WHERE remember_token = 'old'");
+    try testing.expectEqualStrings("owner-new", (try db.findUserById(a, 1)).?.name);
+    try testing.expectEqualStrings("banned-old", (try db.findUserById(a, 2)).?.name);
 }

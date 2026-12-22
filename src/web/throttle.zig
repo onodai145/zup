@@ -1,6 +1,6 @@
-//! Login attempt limiter (2a spec, section 6, step 4): at most `max_attempts` failed attempts per
-//! (email, client address) in a window of `window_ms`, like Laravel's ThrottlesLogins. An attempt
-//! is counted when it starts, not when it fails, so attempts still in flight count as well.
+//! Attempt limiter (2a spec, section 6, step 4; 2d spec, section 11): at most `max` attempts per key
+//! in a window of `window_ms`, like Laravel's ThrottlesLogins. An attempt is counted when it starts,
+//! not when it fails, so attempts still in flight count as well.
 //! Process-local and bounded: keys are SHA-256 digests, so memory does not depend on input size.
 const std = @import("std");
 const Io = std.Io;
@@ -21,6 +21,15 @@ pub fn keyFor(email: []const u8, address: []const u8) Key {
     for (email) |ch| h.update(&.{std.ascii.toLower(ch)});
     h.update(&.{0});
     h.update(address);
+    var out: Key = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// The key of one mail address, compared without regard to ASCII case.
+pub fn emailKey(email: []const u8) Key {
+    var h = Sha256.init(.{});
+    for (email) |ch| h.update(&.{std.ascii.toLower(ch)});
     var out: Key = undefined;
     h.final(&out);
     return out;
@@ -47,6 +56,12 @@ pub const Limiter = struct {
     gpa: std.mem.Allocator,
     /// Attempts one key may make in a window.
     max: u32 = max_attempts,
+    /// How long a window lasts.
+    window_ms: i64 = window_ms,
+    /// At the cap, with nothing expired: make room by dropping the entry that began longest ago,
+    /// instead of letting the new key go uncounted. For limiters where an uncounted key is the
+    /// larger harm (it can be flooded by filling the table); the dropped key starts afresh.
+    evict_oldest: bool = false,
     mutex: Io.Mutex = .init,
     map: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
 
@@ -67,7 +82,7 @@ pub const Limiter = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.map.getPtr(key)) |e| {
-            const end = e.start_ms + window_ms;
+            const end = e.start_ms + self.window_ms;
             if (now_ms >= end) {
                 e.* = .{ .count = 1, .start_ms = now_ms };
                 return null;
@@ -81,7 +96,10 @@ pub const Limiter = struct {
         }
         if (self.map.count() >= max_entries) {
             self.sweep(now_ms);
-            if (self.map.count() >= max_entries) return null;
+            if (self.map.count() >= max_entries) {
+                if (!self.evict_oldest) return null;
+                self.evictOldest();
+            }
         }
         self.map.put(self.gpa, key, .{ .count = 1, .start_ms = now_ms }) catch {};
         return null;
@@ -104,10 +122,21 @@ pub const Limiter = struct {
         _ = self.map.remove(key);
     }
 
+    fn evictOldest(self: *Limiter) void {
+        var oldest: ?*Key = null;
+        var at: i64 = std.math.maxInt(i64);
+        var it = self.map.iterator();
+        while (it.next()) |e| if (e.value_ptr.start_ms < at) {
+            at = e.value_ptr.start_ms;
+            oldest = e.key_ptr;
+        };
+        if (oldest) |k| self.map.removeByPtr(k);
+    }
+
     fn sweep(self: *Limiter, now_ms: i64) void {
         var it = self.map.iterator();
         while (it.next()) |e| {
-            if (now_ms >= e.value_ptr.start_ms + window_ms) self.map.removeByPtr(e.key_ptr);
+            if (now_ms >= e.value_ptr.start_ms + self.window_ms) self.map.removeByPtr(e.key_ptr);
         }
     }
 };
@@ -227,4 +256,59 @@ test "memory is bounded: at the cap new keys are not remembered until entries ex
     _ = l.tryAcquire(io, window_ms + 1, extra); // the old entries are expired now: swept, then recorded
     try std.testing.expect(l.map.count() < max_entries);
     try std.testing.expect(l.map.contains(extra));
+}
+
+test "a limiter's window can be another length" {
+    var l = Limiter.init(std.testing.allocator);
+    defer l.deinit();
+    l.max = 1;
+    l.window_ms = 60 * 60 * 1000;
+    const key = emailKey("me@example.com");
+    try std.testing.expect(l.tryAcquire(std.testing.io, 0, key) == null);
+    // well past the default window, still inside this one
+    try std.testing.expectEqual(@as(?u32, 3540), l.tryAcquire(std.testing.io, 60 * 1000, key));
+    try std.testing.expectEqual(@as(?u32, 1), l.tryAcquire(std.testing.io, 60 * 60 * 1000 - 1, key));
+    try std.testing.expect(l.tryAcquire(std.testing.io, 60 * 60 * 1000, key) == null);
+}
+
+test "a full limiter keeps the entries whose own window is still open" {
+    var l = Limiter.init(std.testing.allocator);
+    defer l.deinit();
+    l.max = 1;
+    l.window_ms = 60 * 60 * 1000;
+    var buf: [32]u8 = undefined;
+    for (0..max_entries) |i| {
+        const email = try std.fmt.bufPrint(&buf, "u{d}@example.com", .{i});
+        try std.testing.expect(l.tryAcquire(std.testing.io, 0, emailKey(email)) == null);
+    }
+    // two minutes later nothing has expired: the sweep must not use the default minute
+    try std.testing.expect(l.tryAcquire(std.testing.io, 120 * 1000, emailKey("late@example.com")) == null);
+    try std.testing.expect(l.tryAcquire(std.testing.io, 120 * 1000, emailKey("u0@example.com")) != null);
+}
+
+test "a full limiter that evicts makes room for a new key by dropping the oldest entry" {
+    const io = std.testing.io;
+    var l = Limiter.init(std.testing.allocator);
+    defer l.deinit();
+    l.max = 1;
+    l.window_ms = 60 * 60 * 1000;
+    l.evict_oldest = true;
+    var buf: [32]u8 = undefined;
+    for (0..max_entries) |i| {
+        const email = try std.fmt.bufPrint(&buf, "u{d}@example.com", .{i});
+        try std.testing.expect(l.tryAcquire(io, @intCast(i), emailKey(email)) == null);
+    }
+    // nothing has expired, and the new address is still counted: its second try is refused
+    const late = emailKey("late@example.com");
+    try std.testing.expect(l.tryAcquire(io, 100_000, late) == null);
+    try std.testing.expect(l.tryAcquire(io, 100_001, late) != null);
+    try std.testing.expectEqual(max_entries, l.map.count());
+    // the one that went is the oldest; the next oldest is still counted
+    try std.testing.expect(!l.map.contains(emailKey("u0@example.com")));
+    try std.testing.expect(l.tryAcquire(io, 100_002, emailKey("u1@example.com")) != null);
+}
+
+test "emailKey: one address whatever its letter case" {
+    try std.testing.expectEqualSlices(u8, &emailKey("me@example.com"), &emailKey("Me@Example.COM"));
+    try std.testing.expect(!std.mem.eql(u8, &emailKey("me@example.com"), &emailKey("you@example.com")));
 }

@@ -27,6 +27,8 @@ comptime {
     _ = @import("web/html.zig");
     _ = @import("web/pages.zig");
     _ = @import("web/password.zig");
+    _ = @import("web/password_pages.zig");
+    _ = @import("web/password_ui.zig");
     _ = @import("web/session.zig");
     _ = @import("web/throttle.zig");
     _ = @import("web/tz.zig");
