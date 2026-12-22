@@ -16,6 +16,7 @@ const model = @import("../model.zig");
 const outbox = @import("../mail/outbox.zig");
 const pages = @import("pages.zig");
 const password = @import("password.zig");
+const password_ui = @import("password_ui.zig");
 const session = @import("session.zig");
 const throttle = @import("throttle.zig");
 const tz = @import("tz.zig");
@@ -235,6 +236,9 @@ pub const State = struct {
     throttle: throttle.Limiter,
     /// Sign-in posts per source, whatever they name.
     sources: throttle.Limiter,
+    /// Password reset (2d spec, section 11): requests per source, and mails per address.
+    reset_requests: throttle.Limiter,
+    reset_mails: throttle.Limiter,
     assets: assets.Table,
     /// Verified against when the email is unknown, so that the time does not tell whether it exists.
     dummy_hash: password.Hash,
@@ -271,6 +275,8 @@ pub const State = struct {
             .sessions = session.Store.init(gpa, @as(i64, cfg.session_lifetime_min) * 60 * 1000),
             .throttle = throttle.Limiter.init(gpa),
             .sources = .{ .gpa = gpa, .max = cfg.login_rate_limit },
+            .reset_requests = throttle.Limiter.init(gpa),
+            .reset_mails = .{ .gpa = gpa, .max = 3, .window_ms = 60 * 60 * 1000 },
             .assets = assets.Table.init(),
             .dummy_hash = dummy_hash,
             .verify_slots = .{ .permits = slots },
@@ -285,6 +291,8 @@ pub const State = struct {
         self.sessions.deinit();
         self.throttle.deinit();
         self.sources.deinit();
+        self.reset_requests.deinit();
+        self.reset_mails.deinit();
         self.zones.deinit();
         if (self.zone_dir) |d| d.close(self.io);
     }
@@ -329,7 +337,7 @@ pub fn matches(cfg: *const Config, path: []const u8) bool {
     if (cfg.ui_base_path.len > 0) return true;
     return std.mem.eql(u8, rel, "/") or std.mem.eql(u8, rel, "/login") or std.mem.eql(u8, rel, "/logout") or
         std.mem.startsWith(u8, rel, "/assets/") or std.mem.eql(u8, rel, "/u") or std.mem.startsWith(u8, rel, "/u/") or
-        std.mem.eql(u8, rel, "/a") or std.mem.startsWith(u8, rel, "/a/");
+        std.mem.eql(u8, rel, "/a") or std.mem.startsWith(u8, rel, "/a/") or std.mem.startsWith(u8, rel, "/password/");
 }
 
 fn newCookie(arena: Allocator, name: []const u8, value: []const u8, secure: bool) Allocator.Error![]const u8 {
@@ -350,6 +358,24 @@ fn etagMatches(if_none_match: []const u8, etag: []const u8) bool {
     }
     return false;
 }
+
+pub fn methodNotAllowed(allow: []const u8) Response {
+    return .{ .status = .method_not_allowed, .body = "Method Not Allowed\n", .content_type = "text/plain; charset=utf-8", .allow = allow };
+}
+
+/// A form for someone who is not signed in (the login page, the password reset): the token that
+/// goes into it, and what the browser sent.
+pub const Visitor = struct {
+    token: session.Token,
+    /// The session cookie the browser sent, if any: it names nobody, or `Entry` would be an answer.
+    sid: ?[]const u8 = null,
+    /// For a page only: the headers its response has to carry.
+    set_cookie: ?[]const u8 = null,
+    set_login_cookie: ?[]const u8 = null,
+};
+
+/// Either the visitor goes on, or `answer` is the whole response.
+pub const Entry = union(enum) { visitor: Visitor, answer: Response };
 
 pub fn Ui(comptime Db: type) type {
     return struct {
@@ -382,6 +408,11 @@ pub fn Ui(comptime Db: type) type {
             if (std.mem.startsWith(u8, rel, "/assets/")) {
                 if (req.method != .GET and req.method != .HEAD) return methodNotAllowed("GET, HEAD");
                 return self.asset(arena, req, rel["/assets/".len..]);
+            }
+            if (password_ui.route(rel)) |page| {
+                // Off until `APP_URL` and `MAIL_HOST` are both set (2d spec, section 3).
+                const mail = self.state.mail orelse return self.notFound(arena);
+                return password_ui.handle(self, arena, req, now_ms, page, mail);
             }
             if (route(rel)) |r| return self.signedRoute(arena, req, r, now_ms);
             return self.notFound(arena);
@@ -463,10 +494,6 @@ pub fn Ui(comptime Db: type) type {
             return .{ .site_name = self.cfg.site_name, .base = self.cfg.ui_base_path };
         }
 
-        fn methodNotAllowed(allow: []const u8) Response {
-            return .{ .status = .method_not_allowed, .body = "Method Not Allowed\n", .content_type = "text/plain; charset=utf-8", .allow = allow };
-        }
-
         fn problem(self: Self, arena: Allocator, status: http.Status, title: []const u8, text: []const u8) !Response {
             return .{ .status = status, .body = try pages.problem(arena, self.ctx(), title, text) };
         }
@@ -541,28 +568,55 @@ pub fn Ui(comptime Db: type) type {
             }) };
         }
 
-        fn loginForm(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
+        /// The page of a form for someone who is not signed in; a signed-in visitor goes to the
+        /// account page instead.
+        pub fn visitorPage(self: Self, arena: Allocator, req: Request, now_ms: i64) !Entry {
             const a = try self.authenticate(arena, req, now_ms);
-            if (a.user != null) return self.redirect(arena, .see_other, "/");
+            if (a.user != null) return .{ .answer = try self.redirect(arena, .see_other, "/") };
 
-            var r: Response = .{};
-            if (a.stale_cookie) r.set_cookie = clearCookie(req.secure);
             // The form's token comes from a cookie of its own and the server keeps nothing, so
             // opening this page any number of times cannot get in anybody's way (spec section 17).
             // A cookie the browser already has is kept: the forms in its other tabs stay good.
+            var set_login_cookie: ?[]const u8 = null;
             const value = loginCookie(req) orelse fresh: {
                 const made = try session.randomToken(self.io);
-                r.set_login_cookie = try newCookie(arena, loginCookieName(req.secure), &made, req.secure);
+                set_login_cookie = try newCookie(arena, loginCookieName(req.secure), &made, req.secure);
                 break :fresh made;
             };
+            return .{ .visitor = .{
+                .token = csrf.loginToken(&self.state.login_key, &value),
+                .sid = a.sid,
+                .set_cookie = if (a.stale_cookie) clearCookie(req.secure) else null,
+                .set_login_cookie = set_login_cookie,
+            } };
+        }
+
+        /// The post of such a form: `Origin` and the token are checked before anything is read.
+        pub fn visitorPost(self: Self, arena: Allocator, req: Request, now_ms: i64) !Entry {
+            const a = try self.authenticate(arena, req, now_ms);
+            if (a.user != null) return .{ .answer = try self.redirect(arena, .see_other, "/") };
+            if (!csrf.originOk(req.origin, req.host)) return .{ .answer = try self.forbidden(arena, a, req.secure) };
+            const value = loginCookie(req) orelse return .{ .answer = try self.forbidden(arena, a, req.secure) };
             const token = csrf.loginToken(&self.state.login_key, &value);
+            if (!csrf.tokenMatches(&token, try forms.field(arena, req.body, "csrf"))) return .{ .answer = try self.forbidden(arena, a, req.secure) };
+            return .{ .visitor = .{ .token = token, .sid = a.sid } };
+        }
+
+        fn loginForm(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
+            const v = switch (try self.visitorPage(arena, req, now_ms)) {
+                .answer => |r| return r,
+                .visitor => |v| v,
+            };
             var message: ?pages.Message = null;
             if (try forms.field(arena, req.query, "msg")) |m| {
                 // A fixed list: nothing from the query string is ever printed.
                 if (std.mem.eql(u8, m, "loggedout")) message = .{ .is_error = false, .text = msg_logged_out };
             }
-            r.body = try pages.login(arena, self.ctx(), .{ .csrf = &token, .message = message });
-            return r;
+            return .{
+                .body = try pages.login(arena, self.ctx(), .{ .csrf = &v.token, .message = message }),
+                .set_cookie = v.set_cookie,
+                .set_login_cookie = v.set_login_cookie,
+            };
         }
 
         fn forbidden(self: Self, arena: Allocator, a: Auth, secure: bool) !Response {
@@ -572,12 +626,11 @@ pub fn Ui(comptime Db: type) type {
         }
 
         fn loginSubmit(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
-            const a = try self.authenticate(arena, req, now_ms);
-            if (a.user != null) return self.redirect(arena, .see_other, "/");
-            if (!csrf.originOk(req.origin, req.host)) return self.forbidden(arena, a, req.secure);
-            const value = loginCookie(req) orelse return self.forbidden(arena, a, req.secure);
-            const token = csrf.loginToken(&self.state.login_key, &value);
-            if (!csrf.tokenMatches(&token, try forms.field(arena, req.body, "csrf"))) return self.forbidden(arena, a, req.secure);
+            const v = switch (try self.visitorPost(arena, req, now_ms)) {
+                .answer => |r| return r,
+                .visitor => |v| v,
+            };
+            const token = v.token;
 
             const email = (try forms.field(arena, req.body, "email")) orelse "";
             const pw = (try forms.field(arena, req.body, "password")) orelse "";
@@ -637,7 +690,7 @@ pub fn Ui(comptime Db: type) type {
 
             self.state.throttle.succeed(self.io, key);
             // A new id at every login (session fixation), and what the browser held before is gone.
-            if (a.sid) |sid| self.state.sessions.destroy(self.io, sid);
+            if (v.sid) |sid| self.state.sessions.destroy(self.io, sid);
             const created = try self.state.sessions.create(self.io, now_ms, user.id, password.fingerprint(stored));
             var r = try self.redirect(arena, .see_other, "/");
             r.set_cookie = try newCookie(arena, cookieName(req.secure), &created.id, req.secure);
@@ -718,6 +771,13 @@ test "matches: with a prefix everything below it, without one only the UI's own 
     try testing.expect(matches(&c, "/u"));
     try testing.expect(matches(&c, "/u/uploads"));
     try testing.expect(matches(&c, "/u/uploads/abc.png/delete"));
+    try testing.expect(matches(&c, "/password/email"));
+    try testing.expect(matches(&c, "/password/reset"));
+    try testing.expect(matches(&c, "/password/reset/abc"));
+    // a file may be called `password`, and nothing without the slash is the UI's
+    try testing.expect(!matches(&c, "/password"));
+    try testing.expect(!matches(&c, "/password.png"));
+    try testing.expect(!matches(&c, "/passwords/x"));
     try testing.expect(!matches(&c, "/ux"));
     try testing.expect(!matches(&c, "/u.png"));
     try testing.expect(matches(&c, "/a"));
