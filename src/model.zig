@@ -33,6 +33,13 @@ pub const LoginUser = struct {
     }
 };
 
+/// A row of `password_resets`, found by the hash of its token.
+pub const ResetToken = struct {
+    email: []const u8,
+    /// Seconds from 1970 to the stored time (zup writes it in UTC); -1 when there is none.
+    created: i64,
+};
+
 pub const Upload = struct {
     id: u64,
     user_id: u64,

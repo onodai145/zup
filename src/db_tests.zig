@@ -21,6 +21,7 @@ fn connectAs(user: []const u8, pass: []const u8) !mysql.Db {
 
 fn reset(root: *mysql.Db) !void {
     try root.execRaw("DELETE FROM uploads");
+    try root.execRaw("DELETE FROM password_resets");
     try root.execRaw("DELETE FROM users");
     try root.execRaw("INSERT INTO users (id, name, email, apikey, password, admin, enabled, banned, confirmed) VALUES " ++
         "(1, 'owner', 'o@example.com', 'KEY1', 'x', 1, 1, 0, 1), " ++
@@ -501,4 +502,41 @@ test "a silent server times out as ConnectionLost" {
     try testing.expectError(error.ConnectionLost, db.execRaw("DO SLEEP(3)"));
     // The timed-out connection was dropped; the pool recovers.
     try db.execRaw("DO 1");
+}
+
+test "password_resets: one token per address, found by its hash, gone with the address" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const first: [64]u8 = @splat('1');
+    const second: [64]u8 = @splat('2');
+    const other: [64]u8 = @splat('3');
+    try testing.expect((try db.findResetToken(a, &first)) == null);
+    try db.replaceResetToken("o@example.com", &first, "2026-12-22 01:02:03");
+    try db.replaceResetToken("b@example.com", &other, "2026-12-22 01:02:03");
+    const found = (try db.findResetToken(a, &first)).?;
+    try testing.expectEqualStrings("o@example.com", found.email);
+    try testing.expectEqual(@as(i64, 1797901323), found.created); // the time as it was written, read as UTC
+
+    // a new token takes the place of the old one of that address only
+    try db.replaceResetToken("o@example.com", &second, "2026-12-22 02:00:00");
+    try testing.expect((try db.findResetToken(a, &first)) == null);
+    try testing.expect((try db.findResetToken(a, &second)) != null);
+    try testing.expect((try db.findResetToken(a, &other)) != null);
+
+    // utf8_bin: the address is matched exactly
+    try db.deleteResetTokens("O@example.com");
+    try testing.expect((try db.findResetToken(a, &second)) != null);
+    try db.deleteResetTokens("o@example.com");
+    try testing.expect((try db.findResetToken(a, &second)) == null);
+    try testing.expect((try db.findResetToken(a, &other)) != null);
+
+    // least privilege (spec 2d, section 12): rows come and go, none is changed
+    try testing.expectError(error.QueryFailed, db.execRaw("UPDATE password_resets SET email = 'x@example.com'"));
 }

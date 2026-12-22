@@ -77,6 +77,8 @@ GRANT SELECT, INSERT, UPDATE ON upste.preferences TO 'zup'@'127.0.0.1';
 -- Web UI(2c): 管理画面の BAN と削除。users で書けるのは、ここまでの列(password、apikey、banned、updated_at)と、行の削除だけ。
 GRANT UPDATE (banned, updated_at) ON upste.users TO 'zup'@'127.0.0.1';
 GRANT DELETE ON upste.users TO 'zup'@'127.0.0.1';
+-- Web UI(2d): パスワードのリセットのトークン。
+GRANT SELECT, INSERT, DELETE ON upste.password_resets TO 'zup'@'127.0.0.1';
 ```
 
 既存の環境で、Web UI を使い始めるときは、`-- Web UI` の `GRANT` をすべて足す。2b の分を忘れると、アップロードの一覧、設定、API キーの再発行が、2c の分を忘れると、管理画面の BAN と削除がエラーになる(アップロードと配信には影響しない)。

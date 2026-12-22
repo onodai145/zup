@@ -86,7 +86,11 @@ pub fn build(b: *std.Build) void {
         }),
     });
     linkMariadb(b, db_tests.root_module, mariadb, target, optimize);
-    b.step("test-db", "Run MySQL integration tests (needs scripts/test-db.sh start)").dependOn(&b.addRunArtifact(db_tests).step);
+    const run_db_tests = b.addRunArtifact(db_tests);
+    // The database is outside the build graph: without this a change to tests/schema.sql (a grant, a
+    // column) would not run the tests again.
+    run_db_tests.has_side_effects = true;
+    b.step("test-db", "Run MySQL integration tests (needs scripts/test-db.sh start)").dependOn(&run_db_tests.step);
 
     const mail_tests = b.addTest(.{
         .root_module = b.createModule(.{

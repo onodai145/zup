@@ -25,6 +25,11 @@ pub const FakeDb = struct {
     /// When set, the next updatePassword fails with this error.
     fail_update_password_once: ?anyerror = null,
     prefs: std.ArrayList(PrefRow) = .empty,
+    resets: std.ArrayList(ResetRow) = .empty,
+    /// When set, the next replaceResetToken fails with this error.
+    fail_replace_reset_once: ?anyerror = null,
+    /// When set, the next deleteResetTokens fails with this error.
+    fail_delete_resets_once: ?anyerror = null,
     /// This many `updateApiKey` calls fail with DuplicateName first.
     duplicate_api_keys: u32 = 0,
     /// When set, `deleteUpload` fails with ConnectionLost after this many more deletions.
@@ -37,6 +42,8 @@ pub const FakeDb = struct {
     during_admin_write: ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } = null,
     /// When set, the next `deleteUser` fails with this error.
     fail_delete_user_once: ?anyerror = null,
+
+    pub const ResetRow = struct { email: []const u8, token: []const u8, created: i64 };
 
     pub const PrefRow = struct { user_id: u64, timezone: []const u8, pagination_items: i64 };
 
@@ -88,6 +95,11 @@ pub const FakeDb = struct {
         self.logins.deinit(self.gpa);
         for (self.prefs.items) |p| self.gpa.free(p.timezone);
         self.prefs.deinit(self.gpa);
+        for (self.resets.items) |r| {
+            self.gpa.free(r.email);
+            self.gpa.free(r.token);
+        }
+        self.resets.deinit(self.gpa);
         self.users.deinit(self.gpa);
         self.views.deinit(self.gpa);
     }
@@ -158,6 +170,59 @@ pub const FakeDb = struct {
             r.password = copy;
             r.owns_password = true;
         };
+    }
+
+    pub fn replaceResetToken(self: *FakeDb, email: []const u8, token_hash: []const u8, now: []const u8) !void {
+        if (self.fail_replace_reset_once) |e| {
+            self.fail_replace_reset_once = null;
+            return e;
+        }
+        self.removeResets(email);
+        const owned_email = try self.gpa.dupe(u8, email);
+        errdefer self.gpa.free(owned_email);
+        const owned_token = try self.gpa.dupe(u8, token_hash);
+        errdefer self.gpa.free(owned_token);
+        try self.resets.append(self.gpa, .{ .email = owned_email, .token = owned_token, .created = try secondsOf(now) });
+    }
+
+    pub fn findResetToken(self: *FakeDb, arena: std.mem.Allocator, token_hash: []const u8) !?model.ResetToken {
+        for (self.resets.items) |r| if (std.mem.eql(u8, r.token, token_hash))
+            return .{ .email = try arena.dupe(u8, r.email), .created = r.created };
+        return null;
+    }
+
+    pub fn deleteResetTokens(self: *FakeDb, email: []const u8) !void {
+        if (self.fail_delete_resets_once) |e| {
+            self.fail_delete_resets_once = null;
+            return e;
+        }
+        self.removeResets(email);
+    }
+
+    fn removeResets(self: *FakeDb, email: []const u8) void {
+        var i: usize = 0;
+        while (i < self.resets.items.len) {
+            if (std.mem.eql(u8, self.resets.items[i].email, email)) {
+                const r = self.resets.orderedRemove(i);
+                self.gpa.free(r.email);
+                self.gpa.free(r.token);
+            } else i += 1;
+        }
+    }
+
+    /// `YYYY-MM-DD HH:MM:SS` in UTC, as `clock.formatUtc` writes it, back to seconds from 1970.
+    fn secondsOf(s: []const u8) !i64 {
+        const year = try std.fmt.parseInt(u16, s[0..4], 10);
+        const month = try std.fmt.parseInt(u4, s[5..7], 10);
+        var days: i64 = try std.fmt.parseInt(i64, s[8..10], 10) - 1;
+        var y: u16 = 1970;
+        while (y < year) : (y += 1) days += std.time.epoch.getDaysInYear(y);
+        var m: u4 = 1;
+        while (m < month) : (m += 1) days += std.time.epoch.getDaysInMonth(year, @fromBackingInt(@intCast(m)));
+        const hour = try std.fmt.parseInt(i64, s[11..13], 10);
+        const minute = try std.fmt.parseInt(i64, s[14..16], 10);
+        const second = try std.fmt.parseInt(i64, s[17..19], 10);
+        return days * 86400 + hour * 3600 + minute * 60 + second;
     }
 
     fn loginUser(arena: std.mem.Allocator, r: LoginRow) !model.LoginUser {
@@ -642,4 +707,21 @@ test "accounts: listed by the flags with their uploads; writes guarded like the 
     try std.testing.expect((try db.findPreferences(a, 8)) == null); // the foreign keys
     try std.testing.expectEqual(@as(u64, 0), (try db.userUploadStats(8)).count);
     try std.testing.expect(!try db.deleteUser(1, 8));
+}
+
+test "reset tokens: one per address, found by its hash, gone with the address" {
+    var db = FakeDb.init(std.testing.allocator);
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try db.replaceResetToken("a@example.com", "h1", "2026-12-22 01:02:03");
+    try db.replaceResetToken("b@example.com", "h2", "1970-01-01 00:00:10");
+    try std.testing.expectEqual(@as(i64, 1797901323), (try db.findResetToken(a, "h1")).?.created);
+    try std.testing.expectEqual(@as(i64, 10), (try db.findResetToken(a, "h2")).?.created);
+    try db.replaceResetToken("a@example.com", "h3", "2026-12-22 02:00:00");
+    try std.testing.expect((try db.findResetToken(a, "h1")) == null);
+    try db.deleteResetTokens("a@example.com");
+    try std.testing.expect((try db.findResetToken(a, "h3")) == null);
+    try std.testing.expectEqualStrings("b@example.com", (try db.findResetToken(a, "h2")).?.email);
 }
