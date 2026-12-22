@@ -34,6 +34,11 @@ fn cookieName(secure: bool) []const u8 {
     return if (secure) secure_cookie_name else cookie_name;
 }
 
+/// The id of the session cookie the request carries, if any (not checked).
+pub fn sessionId(req: Request) ?[]const u8 {
+    return forms.cookie(req.cookie, cookieName(req.secure));
+}
+
 /// The login form's own cookie (spec section 8): a random value the form's token is derived from.
 pub const login_cookie_name = "zup_login";
 pub const secure_login_cookie_name = "__Host-" ++ login_cookie_name;

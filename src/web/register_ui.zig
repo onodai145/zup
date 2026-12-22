@@ -35,19 +35,30 @@ const code_len = 32;
 pub const Page = union(enum) {
     /// `/register`
     form,
+    /// `/register/verify/{code}`, the code as it came. Only while confirmation is required.
+    verify: []const u8,
 };
 
 pub fn route(rel: []const u8) ?Page {
     if (std.mem.eql(u8, rel, "/register")) return .form;
+    const link = "/register/verify/";
+    if (std.mem.startsWith(u8, rel, link) and std.mem.indexOfScalar(u8, rel[link.len..], '/') == null)
+        return .{ .verify = rel[link.len..] };
     return null;
 }
 
 pub fn handle(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, page: Page, mail: *outbox.Outbox) !ui.Response {
+    if (std.meta.activeTag(page) == .verify and !self.cfg.require_email_verification) return self.notFound(arena);
     switch (page) {
         .form => return switch (req.method) {
             .GET, .HEAD => formPage(self, arena, req, now_ms),
             .POST => submit(self, arena, req, now_ms, mail),
             else => ui.methodNotAllowed("GET, HEAD, POST"),
+        },
+        // GET only: a HEAD, which a program may send to look at a link, must not confirm anything.
+        .verify => |code| return switch (req.method) {
+            .GET => verify(self, arena, req, now_ms, mail, code),
+            else => ui.methodNotAllowed("GET"),
         },
     }
 }
@@ -209,6 +220,32 @@ fn notifyOwner(self: anytype, arena: Allocator, mail: *outbox.Outbox, id: u64, n
         .subject = texts.subject_new_user,
         .body = try texts.newRegistration(arena, self.cfg.site_name, name, email, requests_url),
     });
+}
+
+fn wellFormedCode(code: []const u8) bool {
+    if (code.len != code_len) return false;
+    for (code) |ch| if (!std.ascii.isAlphanumeric(ch)) return false;
+    return true;
+}
+
+fn noPending(self: anytype, arena: Allocator) !ui.Response {
+    return .{ .status = .not_found, .body = try layout.problem(arena, self.ctx(), "Confirmation", "We couldn't find a pending registration with that confirmation code.") };
+}
+
+/// The link of the confirmation mail. The update names the code, so a second press finds nothing.
+/// Someone who is signed in already becomes the account of the link (the old session ends).
+fn verify(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail: *outbox.Outbox, code: []const u8) !ui.Response {
+    if (!wellFormedCode(code)) return self.notFound(arena);
+    const user = (try self.db.findUserByCode(arena, code)) orelse return noPending(self, arena);
+    var ts_buf: [19]u8 = undefined;
+    const now = clock.formatUtc(&ts_buf, @intCast(@divFloor(now_ms, 1000)));
+    if (!try self.db.confirmUser(user.id, code, now)) return noPending(self, arena);
+    log.info("register: user {d} confirmed", .{user.id});
+    try notifyOwner(self, arena, mail, user.id, user.name, user.email);
+    // No session for an account that may not sign in (2d spec, section 7).
+    if (user.banned) return self.redirect(arena, .see_other, "/login");
+    if (self.cfg.require_user_approval and !user.enabled) return self.redirect(arena, .see_other, "/login?msg=confirmed_pending");
+    return self.signIn(arena, req, now_ms, ui.sessionId(req), user.id, user.password);
 }
 
 // ---- tests ------------------------------------------------------------------------------------
@@ -565,4 +602,185 @@ test "a database error is an error, not a page that says the account was made" {
     fx.db.fail_register_once = error.QueryFailed;
     try testing.expectError(error.QueryFailed, send(&fx, form, .{}, "203.0.113.5", waited));
     try testing.expectEqual(@as(usize, 0), try box.sent());
+}
+
+/// An account that registered and waits for its address to be confirmed.
+fn addWaiting(fx: *Fx, id: u64, name: []const u8, code: []const u8, enabled: bool, banned: bool) !void {
+    const email = try std.fmt.allocPrint(fx.arena(), "{s}@example.com", .{name});
+    try fx.db.addLogin(.{ .id = id, .name = name, .email = email, .apikey = name, .password = &fx.hash, .enabled = enabled, .banned = banned, .confirmed = false, .confirmation_code = code });
+}
+
+const code_a = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+fn verifyPath(fx: *Fx, code: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(fx.arena(), "{s}/register/verify/{s}", .{ fx.cfg.ui_base_path, code });
+}
+
+test "verify: 404 unless confirmation is required; HEAD and POST do not confirm" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    try addWaiting(&fx, 20, "waiting", code_a, true, false);
+    fx.cfg.require_email_verification = false;
+    try testing.expectEqual(http.Status.not_found, (try fx.get(try verifyPath(&fx, code_a), null, t0)).status);
+    try testing.expect(!fx.db.logins.items[1].confirmed);
+    fx.cfg.require_email_verification = true;
+    const head = try fx.call(.{ .method = .HEAD, .path = try verifyPath(&fx, code_a), .host = fixture.host, .client_ip = "203.0.113.5" }, t0);
+    try testing.expectEqual(http.Status.method_not_allowed, head.status);
+    try testing.expectEqualStrings("GET", head.allow.?);
+    try testing.expectEqual(http.Status.method_not_allowed, (try fx.post(try verifyPath(&fx, code_a), "", null, t0)).status);
+    try testing.expect(!fx.db.logins.items[1].confirmed);
+}
+
+test "verify: a code that is not 32 letters and digits, or unknown, is 404" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    try addWaiting(&fx, 20, "waiting", code_a, true, false);
+    for ([_][]const u8{ "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%2F", "", "%00AAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }) |code| {
+        const r = try fx.get(try verifyPath(&fx, code), null, t0);
+        try testing.expectEqual(http.Status.not_found, r.status);
+    }
+    const unknown = try fx.get(try verifyPath(&fx, "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"), null, t0);
+    try testing.expectEqual(http.Status.not_found, unknown.status);
+    try testing.expect(has(unknown.body, "find a pending registration with that confirmation code."));
+    // a code that differs in case is another code
+    try testing.expectEqual(http.Status.not_found, (try fx.get(try verifyPath(&fx, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), null, t0)).status);
+    try testing.expect(!fx.db.logins.items[1].confirmed);
+    try testing.expectEqual(@as(usize, 0), try box.sent());
+}
+
+test "verify: the account is confirmed, the code is spent, the owner is told, and an account that needs no approval signs in" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    fx.cfg.owner_email = "owner@example.com";
+    fx.cfg.require_user_approval = false;
+    try addWaiting(&fx, 20, "waiting", code_a, true, false);
+    const r = try fx.get(try verifyPath(&fx, code_a), null, t0);
+    try testing.expectEqual(http.Status.see_other, r.status);
+    try testing.expectEqualStrings("/z/", r.location.?);
+    try testing.expect(r.set_cookie != null);
+    try testing.expect(fx.db.logins.items[1].confirmed);
+    try testing.expectEqualStrings("", fx.db.logins.items[1].confirmation_code);
+    try testing.expectEqual(@as(usize, 1), try box.sent());
+    try testing.expectEqualStrings("owner@example.com", box.mail(0).to);
+    try testing.expectEqualStrings("New User Registration", box.mail(0).subject);
+    try testing.expect(has(box.mail(0).body, "waiting (waiting@example.com) has just registered at uPste."));
+    try testing.expect(!has(box.mail(0).body, "Check pending requests"));
+    try testing.expectEqual(http.Status.ok, (try fx.get("/z/", fixture.cookiePair(r.set_cookie.?), t0 + 1000)).status);
+    // the second press
+    const again_ = try fx.get(try verifyPath(&fx, code_a), null, t0 + 2000);
+    try testing.expectEqual(http.Status.not_found, again_.status);
+    try testing.expectEqual(@as(usize, 1), try box.sent());
+}
+
+test "verify: two presses at once: the one that loses finds nothing, makes no session and tells nobody" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    fx.cfg.require_user_approval = false;
+    try addWaiting(&fx, 20, "waiting", code_a, true, false);
+    // the other press confirms between this one's lookup and its update
+    fx.db.lose_confirm_once = true;
+    const r = try fx.get(try verifyPath(&fx, code_a), null, t0);
+    try testing.expectEqual(http.Status.not_found, r.status);
+    try testing.expect(r.set_cookie == null);
+    try testing.expectEqual(@as(usize, 0), try box.sent());
+}
+
+test "verify: an account that waits for approval gets no session, and the owner is sent to the requests" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    fx.cfg.owner_email = "owner@example.com";
+    try addWaiting(&fx, 20, "waiting", code_a, false, false);
+    const r = try fx.get(try verifyPath(&fx, code_a), null, t0);
+    try testing.expectEqual(http.Status.see_other, r.status);
+    try testing.expectEqualStrings("/z/login?msg=confirmed_pending", r.location.?);
+    try testing.expect(r.set_cookie == null);
+    try testing.expect(fx.db.logins.items[1].confirmed and !fx.db.logins.items[1].enabled);
+    try testing.expectEqual(@as(usize, 1), try box.sent());
+    try testing.expect(has(box.mail(0).body, "Check pending requests at https://app.example.com/z/a/users/requests"));
+    const login = try fx.getQuery("/z/login", "msg=confirmed_pending", null, t0);
+    try testing.expect(has(login.body, "Your email has been confirmed. Your account has not been approved yet."));
+}
+
+test "verify: a banned account is confirmed but gets no session" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    fx.cfg.require_user_approval = false;
+    try addWaiting(&fx, 20, "waiting", code_a, true, true);
+    const r = try fx.get(try verifyPath(&fx, code_a), null, t0);
+    try testing.expectEqual(http.Status.see_other, r.status);
+    try testing.expectEqualStrings("/z/login", r.location.?);
+    try testing.expect(r.set_cookie == null);
+    try testing.expect(fx.db.logins.items[1].confirmed);
+}
+
+test "verify: someone signed in who follows another person's link becomes that person; the old session ends" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    fx.cfg.require_user_approval = false;
+    try addWaiting(&fx, 20, "waiting", code_a, true, false);
+    const me = try fx.signIn(t0);
+    const r = try fx.get(try verifyPath(&fx, code_a), me, t0 + 1000);
+    try testing.expectEqual(http.Status.see_other, r.status);
+    try testing.expect(r.set_cookie != null);
+    try testing.expectEqual(http.Status.see_other, (try fx.get("/z/", me, t0 + 2000)).status); // the old one is gone
+    try testing.expectEqual(http.Status.ok, (try fx.get("/z/", fixture.cookiePair(r.set_cookie.?), t0 + 2000)).status);
+}
+
+test "verify: a code that PHP made works the same" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    fx.cfg.require_user_approval = false;
+    try addWaiting(&fx, 20, "waiting", "x9Yz0123456789abcdefghijklmnopQR", true, false);
+    const r = try fx.get("/register/verify/x9Yz0123456789abcdefghijklmnopQR", null, t0);
+    try testing.expectEqualStrings("/", r.location.?);
+    try testing.expect(fx.db.logins.items[1].confirmed);
+}
+
+test "the whole way: register, follow the link from the mail, the account waits for approval" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const form = try openForm(&fx, t0);
+    _ = try send(&fx, form, .{}, "203.0.113.5", waited);
+    try testing.expectEqual(@as(usize, 1), try box.sent());
+    const code = codeOf(box.mail(0).body);
+    const r = try fx.get(try verifyPath(&fx, code), null, waited + 1000);
+    try testing.expectEqualStrings("/z/login?msg=confirmed_pending", r.location.?);
+    try testing.expectEqual(@as(usize, 2), try box.sent());
+    try testing.expectEqual(.new_user, box.mail(1).kind);
 }

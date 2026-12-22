@@ -34,6 +34,8 @@ pub const FakeDb = struct {
     fail_register_once: ?anyerror = null,
     /// When set, another post makes the name just before the next register does.
     lose_race_once: bool = false,
+    /// When set, another press of the same link confirms the account just before the next confirmUser does.
+    lose_confirm_once: bool = false,
     /// This many `updateApiKey` calls fail with DuplicateName first.
     duplicate_api_keys: u32 = 0,
     /// When set, `deleteUpload` fails with ConnectionLost after this many more deletions.
@@ -331,6 +333,17 @@ pub const FakeDb = struct {
     pub fn confirmUser(self: *FakeDb, id: u64, code: []const u8, now: []const u8) !bool {
         _ = now;
         if (code.len == 0) return false;
+        if (self.lose_confirm_once) {
+            self.lose_confirm_once = false;
+            // The other press was first: the code is spent, and this one changes nothing.
+            for (self.logins.items) |*r| {
+                if (r.id != id) continue;
+                r.confirmed = true;
+                if (r.owns_text) self.gpa.free(r.confirmation_code);
+                r.confirmation_code = "";
+            }
+            return false;
+        }
         for (self.logins.items) |*r| {
             if (r.id != id or !std.mem.eql(u8, r.confirmation_code, code)) continue;
             r.confirmed = true;
