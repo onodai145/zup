@@ -21,3 +21,6 @@ header.site .usage { font-size: 0.875rem; }
 .users td:last-child { white-space: nowrap; }
 .users form { margin: 0; display: inline; }
 .users button, .users a[role="button"] { display: inline-block; margin: 0; width: auto; padding: 0.25rem 0.75rem; }
+
+/* The registration form's honeypot: out of sight, out of the tab order, still in the page for programs. */
+.hp { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden; }

@@ -34,6 +34,8 @@ pub const LoginView = struct {
     message: ?Message = null,
     /// zup has the password reset itself (mail is on); otherwise it is the PHP application's.
     local_reset: bool = false,
+    /// Registration is zup's too (mail is on); otherwise it is the PHP application's.
+    local_register: bool = false,
 };
 
 pub const AccountView = struct {
@@ -150,11 +152,12 @@ pub fn login(arena: std.mem.Allocator, ctx: Ctx, v: LoginView) Error![]const u8 
     try h.attr("value", v.email);
     try h.raw("></label>\n<label>Password\n<input type=\"password\" name=\"password\" autocomplete=\"current-password\" required></label>\n");
     try h.raw("<button type=\"submit\">Login</button>\n</form>\n");
-    // Without a prefix these paths are the PHP application's. The reset is ours while mail is on;
-    // registration stays there until it moves here (2d-3).
+    // Without a prefix these paths are the PHP application's. Both are ours while mail is on.
     try h.raw("<p><a");
     if (v.local_reset) try path(&h, ctx, "href", "/password/email") else try h.raw(" href=\"/password/email\"");
-    try h.raw(">Forgot Password</a> &middot; <a href=\"/register\">Register</a></p>\n</article>\n");
+    try h.raw(">Forgot Password</a> &middot; <a");
+    if (v.local_register) try path(&h, ctx, "href", "/register") else try h.raw(" href=\"/register\"");
+    try h.raw(">Register</a></p>\n</article>\n");
     try end(&h);
     return h.finish();
 }

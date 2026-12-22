@@ -17,6 +17,7 @@ const outbox = @import("../mail/outbox.zig");
 const pages = @import("pages.zig");
 const password = @import("password.zig");
 const password_ui = @import("password_ui.zig");
+const register_ui = @import("register_ui.zig");
 const session = @import("session.zig");
 const throttle = @import("throttle.zig");
 const tz = @import("tz.zig");
@@ -62,6 +63,9 @@ const msg_banned = "You have been banned. Contact an admin if you believe that t
 const msg_logged_out = "You have been logged out.";
 const msg_reset_sent = "If that address belongs to an account, we have sent a link to reset the password.";
 const msg_reset_done = "Your password has been reset. Please sign in.";
+const msg_registered_confirm = "Please check your email for a confirmation code.";
+const msg_registered_pending = "Your account request has been successfully registered. You will receive a notification email at the address you gave when an admin accepts or rejects your request.";
+const msg_confirmed_pending = "Your email has been confirmed. Your account has not been approved yet. You will be notified via email when your account status changes.";
 /// Password checks that may wait for a slot; past them a sign-in is turned away (spec section 6).
 const max_verify_queue: u32 = 32;
 const msg_busy = "The server is busy. Please try again in a few seconds.";
@@ -349,7 +353,8 @@ pub fn matches(cfg: *const Config, path: []const u8) bool {
     if (cfg.ui_base_path.len > 0) return true;
     return std.mem.eql(u8, rel, "/") or std.mem.eql(u8, rel, "/login") or std.mem.eql(u8, rel, "/logout") or
         std.mem.startsWith(u8, rel, "/assets/") or std.mem.eql(u8, rel, "/u") or std.mem.startsWith(u8, rel, "/u/") or
-        std.mem.eql(u8, rel, "/a") or std.mem.startsWith(u8, rel, "/a/") or std.mem.startsWith(u8, rel, "/password/");
+        std.mem.eql(u8, rel, "/a") or std.mem.startsWith(u8, rel, "/a/") or std.mem.startsWith(u8, rel, "/password/") or
+        std.mem.eql(u8, rel, "/register") or std.mem.startsWith(u8, rel, "/register/");
 }
 
 fn newCookie(arena: Allocator, name: []const u8, value: []const u8, secure: bool) Allocator.Error![]const u8 {
@@ -420,6 +425,11 @@ pub fn Ui(comptime Db: type) type {
             if (std.mem.startsWith(u8, rel, "/assets/")) {
                 if (req.method != .GET and req.method != .HEAD) return methodNotAllowed("GET, HEAD");
                 return self.asset(arena, req, rel["/assets/".len..]);
+            }
+            if (register_ui.route(rel)) |page| {
+                // Off until `APP_URL` and `MAIL_HOST` are both set (2d spec, section 3).
+                const mail = self.state.mail orelse return self.notFound(arena);
+                return register_ui.handle(self, arena, req, now_ms, page, mail);
             }
             if (password_ui.route(rel)) |page| {
                 // Off until `APP_URL` and `MAIL_HOST` are both set (2d spec, section 3).
@@ -626,13 +636,16 @@ pub fn Ui(comptime Db: type) type {
                     .{ "loggedout", msg_logged_out },
                     .{ "reset_sent", msg_reset_sent },
                     .{ "reset_done", msg_reset_done },
+                    .{ "registered_confirm", msg_registered_confirm },
+                    .{ "registered_pending", msg_registered_pending },
+                    .{ "confirmed_pending", msg_confirmed_pending },
                 };
                 for (texts) |t| if (std.mem.eql(u8, m, t[0])) {
                     message = .{ .is_error = false, .text = t[1] };
                 };
             }
             return .{
-                .body = try pages.login(arena, self.ctx(), .{ .csrf = &v.token, .message = message, .local_reset = self.state.mail != null }),
+                .body = try pages.login(arena, self.ctx(), .{ .csrf = &v.token, .message = message, .local_reset = self.state.mail != null, .local_register = self.state.mail != null }),
                 .set_cookie = v.set_cookie,
                 .set_login_cookie = v.set_login_cookie,
             };
@@ -741,6 +754,7 @@ pub fn Ui(comptime Db: type) type {
                 .email = email,
                 .message = .{ .is_error = true, .text = text },
                 .local_reset = self.state.mail != null,
+                .local_register = self.state.mail != null,
             }) };
         }
 

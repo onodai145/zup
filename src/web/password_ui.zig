@@ -781,7 +781,7 @@ test "reset: a password that could not be stored is an error and the link keeps 
     try testing.expectEqual(http.Status.see_other, r.status);
 }
 
-test "login page: Forgot Password is zup's while mail is on; Register stays on the PHP application" {
+test "login page: Forgot Password and Register are zup's while mail is on, the PHP application's otherwise" {
     var fx: Fx = undefined;
     try fx.setup("/z");
     defer fx.deinit();
@@ -793,12 +793,13 @@ test "login page: Forgot Password is zup's while mail is on; Register stays on t
     defer box.deinit();
     const on = try fx.get("/z/login", null, t0);
     try testing.expect(has(on.body, "<a href=\"/z/password/email\">Forgot Password</a>"));
-    try testing.expect(has(on.body, "<a href=\"/register\">Register</a>"));
-    // the page shown again after a wrong password has the same link
+    try testing.expect(has(on.body, "<a href=\"/z/register\">Register</a>"));
+    // the page shown again after a wrong password has the same links
     const page = try fx.loginPage("/z/login", t0);
     const wrong = try fx.post("/z/login", try fx.form(page.token, "me%40example.com", "nope"), page.cookie, t0);
     try testing.expectEqual(http.Status.unauthorized, wrong.status);
     try testing.expect(has(wrong.body, "<a href=\"/z/password/email\">Forgot Password</a>"));
+    try testing.expect(has(wrong.body, "<a href=\"/z/register\">Register</a>"));
 }
 
 test "login page: what a reset redirects with" {
