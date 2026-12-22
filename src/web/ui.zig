@@ -60,6 +60,8 @@ const msg_not_confirmed = "Your account has not been confirmed. Please check you
 const msg_not_activated = "Your account has not been approved yet. You will be notified via email when your account status changes.";
 const msg_banned = "You have been banned. Contact an admin if you believe that this is an error.";
 const msg_logged_out = "You have been logged out.";
+const msg_reset_sent = "If that address belongs to an account, we have sent a link to reset the password.";
+const msg_reset_done = "Your password has been reset. Please sign in.";
 /// Password checks that may wait for a slot; past them a sign-in is turned away (spec section 6).
 const max_verify_queue: u32 = 32;
 const msg_busy = "The server is busy. Please try again in a few seconds.";
@@ -614,10 +616,17 @@ pub fn Ui(comptime Db: type) type {
             var message: ?pages.Message = null;
             if (try forms.field(arena, req.query, "msg")) |m| {
                 // A fixed list: nothing from the query string is ever printed.
-                if (std.mem.eql(u8, m, "loggedout")) message = .{ .is_error = false, .text = msg_logged_out };
+                const texts = [_]struct { []const u8, []const u8 }{
+                    .{ "loggedout", msg_logged_out },
+                    .{ "reset_sent", msg_reset_sent },
+                    .{ "reset_done", msg_reset_done },
+                };
+                for (texts) |t| if (std.mem.eql(u8, m, t[0])) {
+                    message = .{ .is_error = false, .text = t[1] };
+                };
             }
             return .{
-                .body = try pages.login(arena, self.ctx(), .{ .csrf = &v.token, .message = message }),
+                .body = try pages.login(arena, self.ctx(), .{ .csrf = &v.token, .message = message, .local_reset = self.state.mail != null }),
                 .set_cookie = v.set_cookie,
                 .set_login_cookie = v.set_login_cookie,
             };
@@ -725,6 +734,7 @@ pub fn Ui(comptime Db: type) type {
                 .csrf = token,
                 .email = email,
                 .message = .{ .is_error = true, .text = text },
+                .local_reset = self.state.mail != null,
             }) };
         }
 

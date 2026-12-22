@@ -740,3 +740,35 @@ test "reset: a password that could not be stored is an error and the link keeps 
     const r = try setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", t0);
     try testing.expectEqual(http.Status.see_other, r.status);
 }
+
+test "login page: Forgot Password is zup's while mail is on; Register stays on the PHP application" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    const off = try fx.get("/z/login", null, t0);
+    try testing.expect(has(off.body, "<a href=\"/password/email\">Forgot Password</a>"));
+    try testing.expect(has(off.body, "<a href=\"/register\">Register</a>"));
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const on = try fx.get("/z/login", null, t0);
+    try testing.expect(has(on.body, "<a href=\"/z/password/email\">Forgot Password</a>"));
+    try testing.expect(has(on.body, "<a href=\"/register\">Register</a>"));
+    // the page shown again after a wrong password has the same link
+    const page = try fx.loginPage("/z/login", t0);
+    const wrong = try fx.post("/z/login", try fx.form(page.token, "me%40example.com", "nope"), page.cookie, t0);
+    try testing.expectEqual(http.Status.unauthorized, wrong.status);
+    try testing.expect(has(wrong.body, "<a href=\"/z/password/email\">Forgot Password</a>"));
+}
+
+test "login page: what a reset redirects with" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const sent = try fx.getQuery("/login", "msg=reset_sent", null, t0);
+    try testing.expect(has(sent.body, "<p class=\"notice-info\" role=\"status\">If that address belongs to an account, we have sent a link to reset the password.</p>"));
+    const done = try fx.getQuery("/login", "msg=reset_done", null, t0);
+    try testing.expect(has(done.body, "<p class=\"notice-info\" role=\"status\">Your password has been reset. Please sign in.</p>"));
+    const other = try fx.getQuery("/login", "msg=reset_other", null, t0);
+    try testing.expect(!has(other.body, "notice-"));
+}

@@ -61,9 +61,8 @@ pub fn resetKey(self: anytype, arena: Allocator, v: ui.Viewer, now_ms: i64) !ui.
 /// queue: the page does not wait for the mail server.
 fn notifyKeyReset(self: anytype, arena: Allocator, user: model.LoginUser) !void {
     const queue = self.state.mail orelse return;
-    // The page lives under the UI's prefix, but while the old PHP application still serves the
-    // rest, its /password/email is the one that works: 2d-2 moves this link under the prefix.
-    const reset_url = try std.fmt.allocPrint(arena, "{s}/password/email", .{self.cfg.app_url});
+    // zup's own reset page, under the UI's prefix: mail is on, or there would be no queue.
+    const reset_url = try std.fmt.allocPrint(arena, "{s}{s}/password/email", .{ self.cfg.app_url, self.cfg.ui_base_path });
     queue.enqueue(.{
         .kind = .api_key_reset,
         .user_id = user.id,
@@ -248,7 +247,7 @@ test "reset key: the owner is told by mail, and the link comes from APP_URL" {
     try testing.expectEqualStrings("me@example.com", m.to);
     try testing.expectEqualStrings("API Key Reset", m.subject);
     try testing.expect(std.mem.startsWith(u8, m.body, "Hi me,\n\nSomebody, probably you, just reset your API key at uPste.\n"));
-    try testing.expect(has(m.body, "resetting your password at https://app.example.com/password/email (you'll need"));
+    try testing.expect(has(m.body, "resetting your password at https://app.example.com/z/password/email (you'll need"));
     // neither the old key nor the new one is in the mail
     try testing.expect(!has(m.body, "APIKEY7") and !has(m.body, fx.db.logins.items[0].apikey));
 }
