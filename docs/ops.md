@@ -49,7 +49,7 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
   メールは待ち行列(64 通)に入れ、別のスレッドが送る。画面の応答は SMTP を待たない。
   **満杯のとき、SMTP が落ちているとき、プロセスが止まるときは、メールが失われる**(保存も再送もしない。zup は SIGTERM を処理しないので、止めるときに待ち行列にあるメールは送られない)。
   失敗は `warn` で、`mail: <種類> to user <番号> failed (curl <コード>)`(コードは libcurl の `CURLcode`。例: 6 = 名前が引けない、7 = 接続できない、60 = 証明書の検証に失敗、64 = STARTTLS が使えない、67 = ログインに失敗)。
-  いま送るのは、API キーの再発行の通知だけ(`APP_URL` は、旧 PHP が見える側を指す。通知の本文の `/password/email` は、旧 PHP の画面)。ほかのメールは、2d-2 以降。
+  いま送るのは、API キーの再発行の通知と、パスワードのリセット。`APP_URL` は、zup の画面が見える側を指す(本文のリンクは `{APP_URL}{UI_BASE_PATH}/password/...`)。登録と承認のメールは、2d-3 以降。
 - zup は**作業ディレクトリの `.env`** も読む(実環境の変数が優先)。`deploy/zup.service` は `WorkingDirectory=/` を指定するので、
   systemd で動かすときに効くのは `EnvironmentFile`(`/etc/zup/zup.env`)だけ。手元で動かすときは、起動するディレクトリに `.env` を置ける。
 - 次の 2 組は手で揃える(自動では検査されない)。
@@ -84,14 +84,16 @@ GRANT UPDATE (remember_token) ON upste.users TO 'zup'@'127.0.0.1';
 ```
 
 既存の環境で、Web UI を使い始めるときは、`-- Web UI` の `GRANT` をすべて足す。2b の分を忘れると、アップロードの一覧、設定、API キーの再発行が、2c の分を忘れると、管理画面の BAN と削除がエラーになる(アップロードと配信には影響しない)。
+2d の `password_resets` の分を忘れると、リセットの依頼は、どのアドレスにも同じ応答を返すのにメールが届かない(ログに `password reset: the token for user <番号> was not stored`)。`remember_token` の分だけを忘れると、新しいパスワードの保存が 500 になる(パスワードは変わらない)。
 
-## Web UI(第2段階の 2a〜2c)
+## Web UI(第2段階の 2a〜2d)
 
-設計: `docs/superpowers/specs/2026-12-18-zup-web-ui-2a-design.md`、`docs/superpowers/specs/2026-12-20-zup-web-ui-2b-design.md`、`docs/superpowers/specs/2026-12-20-zup-web-ui-2c-design.md`。
+設計: `docs/superpowers/specs/2026-12-18-zup-web-ui-2a-design.md`、`docs/superpowers/specs/2026-12-20-zup-web-ui-2b-design.md`、`docs/superpowers/specs/2026-12-20-zup-web-ui-2c-design.md`、`docs/superpowers/specs/2026-12-21-zup-web-ui-2d-design.md`。
 
 - できること: ログイン、ログアウト、アカウントのトップ(API キーの表示と再発行、API の説明、ブラウザからのアップロード)、アップロードの一覧と削除、設定(タイムゾーン、1ページの件数)、bash スクリプトの配布、FAQ、所有者の閲覧を数えない処理。
   管理画面は、ユーザーの一覧、BAN と解除、削除、ユーザーごとのアップロードの一覧と削除(下の「管理画面」)。
-  **登録、メール確認、承認と却下、パスワードリセットは、旧 PHP のまま**(2d で zup に移す)。API キーを再発行しても、通知のメールは送らない(2d)。
+  メールの設定(上の `APP_URL` と `MAIL_HOST`)があれば、パスワードのリセット(下の「パスワードのリセット」)と、API キーの再発行の通知。
+  **登録、メール確認、承認と却下は、旧 PHP のまま**(2d で zup に移す)。
 - **共存の間は `UI_BASE_PATH=/z`** にする。画面は `/z/`、`/z/login`、`/z/assets/...` に出る。ルートの `/`、`/login`、`/u/...`、`/a/...` は PHP のまま。
   ログインの入口を zup に切り替えると、PHP のままの画面(承認の画面など)に、PHP のセッションなしで入れなくなるため。
   Traefik は `PathPrefix(`/z/`)` と `Path(`/z`)` を zup に振る(`docs/docker.md`)。最終の切り替え(2d の後)で `UI_BASE_PATH` を空にする。
@@ -134,6 +136,17 @@ GRANT UPDATE (remember_token) ON upste.users TO 'zup'@'127.0.0.1';
 - 操作は info、拒否は warn で、ログに残る(`admin 5 banned user 6 "name"`、`refused an admin action: by user 5, ban of user 1`)。拒否の記録は書き込み(POST)だけで、確認画面を GET で開いて断られたときは残らない。ユーザー名は 1 行に収まる形にエスケープして出し、メールアドレスは出さない。
 - **旧 PHP の「却下」(`POST /a/users/{id}/reject`)は、相手が申請中かどうかも、番号 1 かどうかも確かめず削除する**(旧実装の不具合)。承認の画面を旧 PHP で使う間は、管理者のアカウントの扱いに注意する。
 - 本番の前提(`docs/cutover.md` の第 1 節): `uploads` と `preferences` の、`users` への外部キーが `ON DELETE CASCADE` であること。
+
+### パスワードのリセット(`/password/email`)
+
+- `APP_URL` と `MAIL_HOST` を設定したときだけ、zup の画面がある(なければ `/password/…` は 404 で、ログイン画面の「Forgot Password」は、接頭辞なしの `/password/email`、つまり旧 PHP を指したまま)。「Register」は、2d-3 まで旧 PHP を指す。
+- **`SELECT, INSERT, DELETE ON password_resets` の権限が要る。** テーブルは、旧 Laravel のマイグレーションのもの(`email`、`token`、`created_at`)を使う。
+- リンクは 60 分、1 回だけ使える。DB には、トークンの SHA-256 だけを入れる。旧 PHP が出したリンクは zup では使えず、zup のリンクは旧 PHP で使えない。
+- 依頼の応答は、アカウントの有無にかかわらず同じ。同じアドレスには 1 時間に 3 通まで(超えても応答は同じ)。依頼と設定の投稿は、接続元ごとに、それぞれ 1 分に 5 回まで(超えると 429)。
+  数はメモリにあり、再起動で消える。アドレスごとの表は 10,000 件までで、満杯の間は、新しいアドレスを数えずに送る。
+- 検査に通らないアドレス(非 ASCII など。設計の第 4.1 節)のアカウントは、リセットを依頼できない(422)。
+- **リンクの URL にトークンが入る。前段のプロキシ(Traefik、nginx)のアクセスログに、`/password/reset/<トークン>` が残る。** ログを読める人は、有効な 60 分の間にそのリンクを使えるので、ログの閲覧者を絞るか、このパスを記録しない設定にする。zup のログには、トークンもアドレスも出さない。
+- 設定に成功すると、そのユーザーの zup のセッションはすべて消え、`remember_token` を作り直して、旧 PHP の「ログインを記憶」の Cookie も効かなくする。旧 PHP のログイン中のセッションは、消えない。
 
 ## ファイルの権限(旧 PHP と共存するために必須)
 

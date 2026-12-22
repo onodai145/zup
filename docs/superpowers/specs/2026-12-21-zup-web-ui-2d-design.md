@@ -3,7 +3,7 @@
 - 日付: 2026-12-21
 - 対象: 第2段階(Web UI)のうち 2d。
 - 親の仕様: `2026-12-18-zup-web-ui-2a-design.md`(2a 仕様)、`2026-12-20-zup-web-ui-2b-design.md`(2b 仕様)、`2026-12-20-zup-web-ui-2c-design.md`(2c 仕様)、`2026-12-18-zup-core-design.md`(コア仕様)。この文書は、2c 仕様までの DB の権限を**拡張**し、2c 仕様が「2d で移す」とした項目(承認と却下、申請の件数)を引き受ける。
-- 状態: 承認済み(2026-12-21)。実装計画: 2d-1 `docs/superpowers/plans/2026-12-21-zup-web-ui-2d-1.md`(2d-2 以降は、2d-1 の後に書く)
+- 状態: 承認済み(2026-12-21)。実装計画: 2d-1 `docs/superpowers/plans/2026-12-21-zup-web-ui-2d-1.md`、2d-2 `docs/superpowers/plans/2026-12-22-zup-web-ui-2d-2.md`(2d-3 以降は、2d-2 の後に書く)
 
 ## 1. 目的と範囲
 
@@ -75,7 +75,7 @@
 
 `APP_URL` と `MAIL_HOST` は、片方だけなら起動時に拒否する(設定の誤りを見落とさない)。
 
-2d が無効のとき、この仕様の画面(`/register`、`/register/verify/…`、`/password/…`、`/a/users/requests`、`/a/users/{id}/accept`、`/a/users/{id}/reject`)は 404 を返す。ログイン画面の「登録」と「パスワード忘れ」のリンクは、**今の旧 PHP へのリンク(`UI_BASE_PATH` の接頭辞なし)のまま残す**(2c までと同じ動き)。2d が有効なときだけ、`UI_BASE_PATH` の下の zup の画面へのリンクに替える。有効でも、旧と同じく、`/register/verify/…` は `REQUIRE_EMAIL_VERIFICATION=true` のときだけ、承認の画面は `REQUIRE_USER_APPROVAL=true` のときだけ存在する(それ以外は 404)。
+2d が無効のとき、この仕様の画面(`/register`、`/register/verify/…`、`/password/…`、`/a/users/requests`、`/a/users/{id}/accept`、`/a/users/{id}/reject`)は 404 を返す。ログイン画面の「登録」と「パスワード忘れ」のリンクは、**今の旧 PHP へのリンク(`UI_BASE_PATH` の接頭辞なし)のまま残す**(2c までと同じ動き)。2d が有効なときだけ、`UI_BASE_PATH` の下の zup の画面へのリンクに替える。2d-2 の時点では、登録の画面がまだないので、「登録」のリンクは、2d が有効でも旧 PHP のまま(2d-3 で替える)。有効でも、旧と同じく、`/register/verify/…` は `REQUIRE_EMAIL_VERIFICATION=true` のときだけ、承認の画面は `REQUIRE_USER_APPROVAL=true` のときだけ存在する(それ以外は 404)。
 
 ## 4. メール送信
 
@@ -195,11 +195,11 @@
 - 検査は、メールの形式だけ。形式が不正なら 422。
 - 回数制限: 送信元ごと(第11節)。アドレスごとに、1 時間に 3 通まで。アドレスごとの回数は、登録のないアドレスも数え、超えたら、**同じ応答のまま**メールを送らない。
 - アカウントがあれば(確認前、承認待ち、BAN 中の人も含める)、そのメールの古いトークンを消し、新しいトークン(32 バイトの乱数を 16 進数にした 64 桁)を作り、SHA-256 のハッシュと時刻を `password_resets` に入れ、メールを送る。
-- 応答は、アカウントの有無にかかわらず、`/login?msg=reset_sent` へ 303。
+- 応答は、アカウントの有無にかかわらず、`/login?msg=reset_sent` へ 303。トークンを保存できないとき(権限の不足など)も、同じ応答にして `warn` に残す。アカウントのあるアドレスだけがエラーになると、有無が分かるため。
 
 ### 8.2 設定
 
-`GET /password/reset/{token}` は、トークンが 64 桁の 16 進数で、ハッシュが `password_resets` にあり、作成から 60 分以内のときだけ、フォームを出す。それ以外は 404 で「This password reset token is invalid.」。フォームは、トークンを隠し欄に持つ(メールアドレスは求めない)。
+`GET /password/reset/{token}` は、トークンが 64 桁の 16 進数で、ハッシュが `password_resets` にあり、作成から 60 分未満のときだけ、フォームを出す。それ以外は 404 で「This password reset token is invalid.」。フォームは、トークンを隠し欄に持つ(メールアドレスは求めない)。
 
 `POST /password/reset`:
 
@@ -254,8 +254,6 @@
 | API キーの再発行 | 本人 | `API Key Reset` | `Hi {name},` / `Somebody, probably you, just reset your API key at {site}.` / `If this was you, you can safely ignore this email.` / `If not, we recommend resetting your password at {APP_URL}{base}/password/email (you'll need to be logged out first).` |
 
 文面に入る値(名前、メール、サイト名)は、本文の中だけに入れ、ヘッダには入れない(第4.1節)。
-
-2d-1 の時点では、zup に `/password/email` がなく、旧 PHP の画面が動くため、API キーの再発行の通知のリンクは `{APP_URL}/password/email`(`UI_BASE_PATH` の接頭辞を付けない)にする。2d-2 で、上の表のとおり、接頭辞つきに替える。
 
 ## 11. 濫用対策
 
