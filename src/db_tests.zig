@@ -541,7 +541,7 @@ test "password_resets: one token per address, found by its hash, gone with the a
     try testing.expectError(error.QueryFailed, db.execRaw("UPDATE password_resets SET email = 'x@example.com'"));
 }
 
-test "users: a reset writes the password and a new remember token in one statement" {
+test "users: a reset takes its token, writes the password and a new remember token together" {
     var root = try connectAs("root", "zup-test-root");
     defer root.deinit();
     try reset(&root);
@@ -554,8 +554,33 @@ test "users: a reset writes the password and a new remember token in one stateme
 
     const hash = "$2y$10$.Os16OwYO6hly9lNKkns4.jrTGpjCc2LKjMezdvqxgUAMQpKXb1D6";
     const token: [64]u8 = @splat('r');
-    try db.resetPassword(1, hash, &token, "2026-12-22 01:02:03");
+    const mine: [64]u8 = @splat('m');
+    const spare: [64]u8 = @splat('s');
+    const theirs: [64]u8 = @splat('t');
+    const now = "2026-12-22 01:02:03";
+    try db.replaceResetToken("o@example.com", &mine, now);
+    try db.replaceResetToken("b@example.com", &theirs, now);
+    // a token left from the PHP application's own resets goes with it
+    try root.execRaw("INSERT INTO password_resets (email, token, created_at) VALUES ('o@example.com', 'legacy', NOW())");
+
+    // not the address of that token, or no such token: nothing is written, nothing is taken
+    try testing.expectError(error.TokenGone, db.resetPassword(1, "b@example.com", &mine, hash, &token, now));
+    try testing.expectError(error.TokenGone, db.resetPassword(1, "o@example.com", &spare, hash, &token, now));
+    try testing.expect(!std.mem.eql(u8, hash, (try db.findUserById(a, 1)).?.password));
+    try testing.expect((try db.findResetToken(a, &mine)) != null);
+    // the password column cannot take this, so the write fails after the token was taken: it is back
+    const too_long: [300]u8 = @splat('x');
+    try testing.expectError(error.QueryFailed, db.resetPassword(1, "o@example.com", &mine, &too_long, &token, now));
+    try testing.expect((try db.findResetToken(a, &mine)) != null);
+    try testing.expect((try db.findResetToken(a, "legacy")) != null);
+
+    try db.resetPassword(1, "o@example.com", &mine, hash, &token, now);
     try testing.expectEqualStrings(hash, (try db.findUserById(a, 1)).?.password);
+    // the token is spent, whoever else comes with it; the tokens of other addresses stay
+    try testing.expect((try db.findResetToken(a, &mine)) == null);
+    try testing.expect((try db.findResetToken(a, "legacy")) == null);
+    try testing.expect((try db.findResetToken(a, &theirs)) != null);
+    try testing.expectError(error.TokenGone, db.resetPassword(1, "o@example.com", &mine, hash, &token, now));
     // zup never reads the column: the rows tell through their names what it holds
     try root.execRaw("UPDATE users SET name = CONCAT(name, '-new') WHERE remember_token = REPEAT('r', 64)");
     try root.execRaw("UPDATE users SET name = CONCAT(name, '-old') WHERE remember_token = 'old'");

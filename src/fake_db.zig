@@ -28,8 +28,8 @@ pub const FakeDb = struct {
     resets: std.ArrayList(ResetRow) = .empty,
     /// When set, the next replaceResetToken fails with this error.
     fail_replace_reset_once: ?anyerror = null,
-    /// When set, the next deleteResetTokens fails with this error.
-    fail_delete_resets_once: ?anyerror = null,
+    /// When set, another post takes the token just before the next resetPassword needs it.
+    take_reset_token_once: bool = false,
     /// This many `updateApiKey` calls fail with DuplicateName first.
     duplicate_api_keys: u32 = 0,
     /// When set, `deleteUpload` fails with ConnectionLost after this many more deletions.
@@ -194,10 +194,6 @@ pub const FakeDb = struct {
     }
 
     pub fn deleteResetTokens(self: *FakeDb, email: []const u8) !void {
-        if (self.fail_delete_resets_once) |e| {
-            self.fail_delete_resets_once = null;
-            return e;
-        }
         self.removeResets(email);
     }
 
@@ -227,10 +223,20 @@ pub const FakeDb = struct {
         return days * 86400 + hour * 3600 + minute * 60 + second;
     }
 
-    /// `updatePassword` and the remember token, together or not at all.
-    pub fn resetPassword(self: *FakeDb, id: u64, hash: []const u8, remember_token: []const u8, now: []const u8) !void {
+    /// The token of `email` taken, `updatePassword` and the remember token: all together or none
+    /// (the token is still there when the password could not be stored).
+    pub fn resetPassword(self: *FakeDb, id: u64, email: []const u8, token_hash: []const u8, hash: []const u8, remember_token: []const u8, now: []const u8) !void {
+        if (self.take_reset_token_once) {
+            self.take_reset_token_once = false;
+            self.removeResets(email);
+        }
+        const held = for (self.resets.items) |r| {
+            if (std.mem.eql(u8, r.email, email) and std.mem.eql(u8, r.token, token_hash)) break true;
+        } else false;
+        if (!held) return error.TokenGone;
         try self.updatePassword(id, hash, now);
         for (self.logins.items) |*r| if (r.id == id) @memcpy(&r.remember_token, remember_token);
+        self.removeResets(email);
     }
 
     fn loginUser(arena: std.mem.Allocator, r: LoginRow) !model.LoginUser {

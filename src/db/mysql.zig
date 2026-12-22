@@ -32,6 +32,8 @@ pub const Error = error{
     /// The server closed the connection (CR_SERVER_GONE_ERROR / CR_SERVER_LOST).
     ConnectionLost,
     DuplicateName,
+    /// A reset found its token gone: another post took it first, or it never was this address's.
+    TokenGone,
     OutOfMemory,
 };
 
@@ -188,8 +190,8 @@ pub const Db = struct {
     pub fn deleteResetTokens(self: *Db, email: []const u8) !void {
         return self.run(deleteResetTokensOp, .{email});
     }
-    pub fn resetPassword(self: *Db, id: u64, hash: []const u8, remember_token: []const u8, now: []const u8) !void {
-        return self.run(resetPasswordOp, .{ id, hash, remember_token, now });
+    pub fn resetPassword(self: *Db, id: u64, email: []const u8, token_hash: []const u8, hash: []const u8, remember_token: []const u8, now: []const u8) !void {
+        return self.run(resetPasswordOp, .{ id, email, token_hash, hash, remember_token, now });
     }
     pub fn sumUserUploadSize(self: *Db, user_id: u64) !u64 {
         return self.run(sumUserUploadSizeOp, .{user_id});
@@ -510,21 +512,40 @@ fn deleteResetTokensOp(conn: *c.MYSQL, email: []const u8) Error!void {
     try st.execute(&params);
 }
 
-/// The password of a reset. A new `remember_token` with it ends the PHP application's "Remember Me"
-/// cookies, as that application's own reset does.
-fn resetPasswordOp(conn: *c.MYSQL, id_in: u64, hash: []const u8, remember_token: []const u8, now: []const u8) Error!void {
-    const st = try Stmt.open(conn, "UPDATE users SET password = ?, remember_token = ?, updated_at = ? WHERE id = ?");
-    defer st.close();
-    var id = id_in;
-    var l1: c_ulong = undefined;
-    var l2: c_ulong = undefined;
-    var l3: c_ulong = undefined;
-    var params: [4]c.MYSQL_BIND = undefined;
-    inStr(&params[0], hash, &l1);
-    inStr(&params[1], remember_token, &l2);
-    inStr(&params[2], now, &l3);
-    inU64(&params[3], &id);
-    try st.execute(&params);
+/// A reset, in one transaction: the token of `email` taken (one post at a time gets it, and
+/// `TokenGone` is the other), the rest of that address's tokens with it, and the password. A new
+/// `remember_token` with the password ends the PHP application's "Remember Me" cookies, as that
+/// application's own reset does. Whatever fails leaves all of it as it was.
+fn resetPasswordOp(conn: *c.MYSQL, id_in: u64, email: []const u8, token_hash: []const u8, hash: []const u8, remember_token: []const u8, now: []const u8) Error!void {
+    try execRawOp(conn, "START TRANSACTION");
+    errdefer _ = c.mysql_real_query(conn, "ROLLBACK", 8);
+    {
+        const st = try Stmt.open(conn, "DELETE FROM password_resets WHERE token = ? AND email = ?");
+        defer st.close();
+        var l1: c_ulong = undefined;
+        var l2: c_ulong = undefined;
+        var params: [2]c.MYSQL_BIND = undefined;
+        inStr(&params[0], token_hash, &l1);
+        inStr(&params[1], email, &l2);
+        try st.execute(&params);
+        if (st.affected() == 0) return error.TokenGone;
+    }
+    try deleteResetTokensOp(conn, email);
+    {
+        const st = try Stmt.open(conn, "UPDATE users SET password = ?, remember_token = ?, updated_at = ? WHERE id = ?");
+        defer st.close();
+        var id = id_in;
+        var l1: c_ulong = undefined;
+        var l2: c_ulong = undefined;
+        var l3: c_ulong = undefined;
+        var params: [4]c.MYSQL_BIND = undefined;
+        inStr(&params[0], hash, &l1);
+        inStr(&params[1], remember_token, &l2);
+        inStr(&params[2], now, &l3);
+        inU64(&params[3], &id);
+        try st.execute(&params);
+    }
+    try execRawOp(conn, "COMMIT");
 }
 
 fn sumUserUploadSizeOp(conn: *c.MYSQL, user_id_in: u64) Error!u64 {

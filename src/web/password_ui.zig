@@ -150,10 +150,11 @@ fn setSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64) !ui.
     var ts_buf: [19]u8 = undefined;
     // With it a new remember token: nobody stays signed in to the PHP application on a cookie.
     const remember = try newToken(self.io);
-    try self.db.resetPassword(user.id, &hash, &remember, clock.formatUtc(&ts_buf, @intCast(@divFloor(now_ms, 1000))));
-    // The password is the new one from here on: a token left behind only expires.
-    self.db.deleteResetTokens(user.email) catch |err| {
-        log.warn("password reset: the tokens of user {d} were not deleted: {s}", .{ user.id, @errorName(err) });
+    // The write takes the token with it, in the same transaction: of two posts with one link,
+    // one gets the password and the other finds the link gone.
+    self.db.resetPassword(user.id, user.email, &tokenHash(token), &hash, &remember, clock.formatUtc(&ts_buf, @intCast(@divFloor(now_ms, 1000)))) catch |err| {
+        if (err == error.TokenGone) return badToken(self, arena);
+        return err;
     };
     _ = self.state.sessions.destroyAllForUser(self.io, user.id);
     log.info("password reset: user {d} set a new password", .{user.id});
@@ -745,19 +746,23 @@ test "reset: a signed-in visitor goes to the account page, from the link and fro
     try testing.expectEqualStrings(&fx.hash, fx.db.passwordOf(7).?);
 }
 
-test "reset: tokens that could not be deleted are left to expire" {
+test "reset: a link another post has just used is a 404, and nothing changes" {
     var fx: Fx = undefined;
     try fx.setup("");
     defer fx.deinit();
     var box: Mailbox = undefined;
     try box.start(&fx);
     defer box.deinit();
+    const me = try fx.signIn(t0);
     const token = try mailedToken(&fx, &box, t0);
-    fx.db.fail_delete_resets_once = error.QueryFailed;
+    const before = try testing.allocator.dupe(u8, fx.db.passwordOf(7).?);
+    defer testing.allocator.free(before);
+    // the token is taken between the check of the page and the write
+    fx.db.take_reset_token_once = true;
     const r = try setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", t0);
-    try testing.expectEqual(http.Status.see_other, r.status);
-    try testing.expectEqualStrings("/", r.location.?);
-    try testing.expect(password.verify(fx.db.passwordOf(7).?, "battery staple"));
+    try testing.expectEqual(http.Status.not_found, r.status);
+    try testing.expectEqualStrings(before, fx.db.passwordOf(7).?);
+    try testing.expect(fx.state.sessions.lookup(testing.io, t0, sessionId(me), false) != null);
 }
 
 test "reset: a password that could not be stored is an error and the link keeps working" {
