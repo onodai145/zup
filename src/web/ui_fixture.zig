@@ -115,7 +115,8 @@ pub const Fx = struct {
 
     /// The token of this session, as its account page carries it.
     pub fn csrfOf(self: *Fx, cookie: []const u8, now_ms: i64) ![]const u8 {
-        const r = try self.get("/", cookie, now_ms);
+        const path = try std.fmt.allocPrint(self.arena(), "{s}/", .{self.cfg.ui_base_path});
+        const r = try self.get(path, cookie, now_ms);
         try testing.expectEqual(http.Status.ok, r.status);
         return tokenIn(r.body);
     }

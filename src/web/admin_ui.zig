@@ -42,7 +42,7 @@ fn findTarget(self: anytype, arena: Allocator, id: u64) !?model.Account {
 }
 
 /// A refused write is logged; a GET that only asks is answered the same way but nothing was tried.
-fn refused(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, action: []const u8, write: bool) !ui.Response {
+pub fn refused(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, action: []const u8, write: bool) !ui.Response {
     if (write) log.warn("refused an admin action: by user {d}, {s} of user {d}", .{ v.user.id, action, id });
     return self.refused(arena);
 }

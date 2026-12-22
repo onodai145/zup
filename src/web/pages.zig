@@ -25,6 +25,8 @@ pub const Signed = struct {
     quota: ?u64 = null,
     /// The header then carries the link to the admin pages.
     admin: bool = false,
+    /// How many account requests wait; set for an admin when approval is on in zup (2d spec, section 5).
+    pending: ?u64 = null,
 };
 
 pub const LoginView = struct {
@@ -97,6 +99,13 @@ pub fn begin(h: *Html, ctx: Ctx, title: []const u8, signed: ?Signed) Error!void 
         try h.raw("<a");
         try path(h, ctx, "href", "/a/users");
         try h.raw(">Admin</a>");
+        if (s.pending) |n| {
+            try h.raw("<a");
+            try path(h, ctx, "href", "/a/users/requests");
+            try h.raw(">");
+            try h.text(try std.fmt.allocPrint(h.arena, "Requests ({d})", .{n}));
+            try h.raw("</a>");
+        }
     }
     var used: [48]u8 = undefined;
     try h.raw("</nav>\n<span class=\"usage\">Uploads: ");
@@ -134,6 +143,8 @@ pub fn doneMessage(code: ?[]const u8) ?Message {
         .{ "banned", "The user has been banned." },
         .{ "unbanned", "The user has been unbanned." },
         .{ "user_deleted", "The user has been deleted." },
+        .{ "accepted", "The account has been accepted." },
+        .{ "rejected", "The account has been rejected." },
     };
     for (texts) |t| if (std.mem.eql(u8, c, t[0])) return .{ .is_error = false, .text = t[1] };
     return null;
