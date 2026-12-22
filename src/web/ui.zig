@@ -243,6 +243,8 @@ pub const State = struct {
     /// The same number again for the posts of a new password.
     reset_posts: throttle.Limiter,
     reset_mails: throttle.Limiter,
+    /// Registration posts per source (2d spec, section 11).
+    register_posts: throttle.Limiter,
     assets: assets.Table,
     /// Verified against when the email is unknown, so that the time does not tell whether it exists.
     dummy_hash: password.Hash,
@@ -284,6 +286,7 @@ pub const State = struct {
             .reset_requests = .{ .gpa = gpa, .evict_oldest = true },
             .reset_posts = .{ .gpa = gpa, .evict_oldest = true },
             .reset_mails = .{ .gpa = gpa, .max = 3, .window_ms = 60 * 60 * 1000, .evict_oldest = true },
+            .register_posts = .{ .gpa = gpa, .evict_oldest = true },
             .assets = assets.Table.init(),
             .dummy_hash = dummy_hash,
             .verify_slots = .{ .permits = slots },
@@ -301,6 +304,7 @@ pub const State = struct {
         self.reset_requests.deinit();
         self.reset_posts.deinit();
         self.reset_mails.deinit();
+        self.register_posts.deinit();
         self.zones.deinit();
         if (self.zone_dir) |d| d.close(self.io);
     }
