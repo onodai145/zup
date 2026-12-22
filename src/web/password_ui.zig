@@ -1,4 +1,5 @@
-//! Password reset (2d spec, section 8): asking for a link by mail. The functions take the `ui.Ui`
+//! Password reset (2d spec, section 8): asking for a link by mail, and setting a new password with
+//! it. The functions take the `ui.Ui`
 //! value as `self`, like account_ui.zig. `ui.Ui.handle` calls `handle` only while mail is on, and
 //! hands over the queue.
 const std = @import("std");
@@ -7,11 +8,14 @@ const http = std.http;
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const clock = @import("../clock.zig");
+const model = @import("../model.zig");
 const message = @import("../mail/message.zig");
 const outbox = @import("../mail/outbox.zig");
 const texts = @import("../mail/texts.zig");
 const forms = @import("forms.zig");
+const layout = @import("pages.zig");
 const pages = @import("password_pages.zig");
+const password = @import("password.zig");
 const throttle = @import("throttle.zig");
 const fixture = @import("ui_fixture.zig");
 const ui = @import("ui.zig");
@@ -20,15 +24,26 @@ const log = std.log.scoped(.ui);
 
 const msg_email_required = "The email field is required.";
 const msg_email_invalid = "The email must be a valid email address.";
+const msg_bad_token = "This password reset token is invalid.";
+/// How long a link works.
+const token_lifetime_s = 60 * 60;
 
 /// The paths of the reset, below the prefix.
-pub const Page = enum {
+pub const Page = union(enum) {
     /// `/password/email`
     request,
+    /// `/password/reset`
+    set,
+    /// `/password/reset/{token}`, the token as it came.
+    link: []const u8,
 };
 
 pub fn route(rel: []const u8) ?Page {
     if (std.mem.eql(u8, rel, "/password/email")) return .request;
+    if (std.mem.eql(u8, rel, "/password/reset")) return .set;
+    const link = "/password/reset/";
+    if (std.mem.startsWith(u8, rel, link) and std.mem.indexOfScalar(u8, rel[link.len..], '/') == null)
+        return .{ .link = rel[link.len..] };
     return null;
 }
 
@@ -38,6 +53,11 @@ pub fn handle(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, pag
             .GET, .HEAD => requestForm(self, arena, req, now_ms),
             .POST => requestSubmit(self, arena, req, now_ms, mail),
             else => ui.methodNotAllowed("GET, HEAD, POST"),
+        },
+        .set => return if (req.method == .POST) setSubmit(self, arena, req, now_ms) else ui.methodNotAllowed("POST"),
+        .link => |token| return switch (req.method) {
+            .GET, .HEAD => linkPage(self, arena, req, now_ms, token),
+            else => ui.methodNotAllowed("GET, HEAD"),
         },
     }
 }
@@ -65,6 +85,78 @@ fn logLimited(client_ip: []const u8) void {
 
 fn tooManyText(arena: Allocator, seconds: u32) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(arena, "Too many attempts. Please try again in {d} seconds.", .{seconds});
+}
+
+fn wellFormed(token: []const u8) bool {
+    if (token.len != @typeInfo(Token).array.len) return false;
+    for (token) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return false;
+    return true;
+}
+
+/// The account whose link carries `token`; null when the link does not work (any more).
+fn accountFor(self: anytype, arena: Allocator, now_ms: i64, token: []const u8) !?model.LoginUser {
+    if (!wellFormed(token)) return null;
+    const row = (try self.db.findResetToken(arena, &tokenHash(token))) orelse return null;
+    // zup wrote the time and only zup reads it: a row from the future is not a live one either.
+    const age = @divFloor(now_ms, 1000) - row.created;
+    if (row.created < 0 or age < 0 or age >= token_lifetime_s) return null;
+    return self.db.findUserByEmail(arena, row.email);
+}
+
+fn badToken(self: anytype, arena: Allocator) !ui.Response {
+    return .{ .status = .not_found, .body = try layout.problem(arena, self.ctx(), "Reset Password", msg_bad_token) };
+}
+
+fn linkPage(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, token: []const u8) !ui.Response {
+    const v = switch (try self.visitorPage(arena, req, now_ms)) {
+        .answer => |r| return r,
+        .visitor => |v| v,
+    };
+    if ((try accountFor(self, arena, now_ms, token)) == null) {
+        var r = try badToken(self, arena);
+        r.set_cookie = v.set_cookie;
+        return r;
+    }
+    return .{
+        .body = try pages.set(arena, self.ctx(), .{ .csrf = &v.token, .token = token }),
+        .set_cookie = v.set_cookie,
+        .set_login_cookie = v.set_login_cookie,
+    };
+}
+
+fn setSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64) !ui.Response {
+    const v = switch (try self.visitorPost(arena, req, now_ms)) {
+        .answer => |r| return r,
+        .visitor => |v| v,
+    };
+    const token = (try forms.field(arena, req.body, "token")) orelse "";
+    const source = throttle.sourceKey(req.client_ip);
+    if (self.state.reset_posts.tryAcquire(self.io, now_ms, source)) |seconds| {
+        logLimited(req.client_ip);
+        return .{
+            .status = .too_many_requests,
+            .body = try pages.set(arena, self.ctx(), .{ .csrf = &v.token, .token = token, .message = .{ .is_error = true, .text = try tooManyText(arena, seconds) } }),
+            .retry_after = try std.fmt.allocPrint(arena, "{d}", .{seconds}),
+        };
+    }
+    const user = (try accountFor(self, arena, now_ms, token)) orelse return badToken(self, arena);
+    const pw = (try forms.field(arena, req.body, "password")) orelse "";
+    const confirmation = (try forms.field(arena, req.body, "password_confirmation")) orelse "";
+    if (password.newPasswordProblem(pw, confirmation)) |why| return .{
+        .status = .unprocessable_entity,
+        .body = try pages.set(arena, self.ctx(), .{ .csrf = &v.token, .token = token, .message = .{ .is_error = true, .text = why } }),
+    };
+    const hash = try password.hash(self.io, pw, self.cfg.password_hash_rounds);
+    var ts_buf: [19]u8 = undefined;
+    try self.db.updatePassword(user.id, &hash, clock.formatUtc(&ts_buf, @intCast(@divFloor(now_ms, 1000))));
+    // The password is the new one from here on: a token left behind only expires.
+    self.db.deleteResetTokens(user.email) catch |err| {
+        log.warn("password reset: the tokens of user {d} were not deleted: {s}", .{ user.id, @errorName(err) });
+    };
+    _ = self.state.sessions.destroyAllForUser(self.io, user.id);
+    log.info("password reset: user {d} set a new password", .{user.id});
+    if (self.refusal(user) != null) return self.redirect(arena, .see_other, "/login?msg=reset_done");
+    return self.signIn(arena, req, now_ms, v.sid, user.id, &hash);
 }
 
 fn requestForm(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64) !ui.Response {
@@ -381,4 +473,270 @@ test "reset request: a database that is away is an error, and costs the address 
     try testing.expectError(error.ConnectionLost, ask(&fx, "me%40example.com", "203.0.113.5", t0));
     for (0..3) |_| _ = try ask(&fx, "me%40example.com", "203.0.113.5", t0);
     try testing.expectEqual(@as(usize, 3), try box.sent());
+}
+
+/// Asks for a link for `me` and returns its token.
+fn mailedToken(fx: *Fx, box: *Mailbox, now_ms: i64) ![]const u8 {
+    const before = try box.sent();
+    _ = try ask(fx, "me%40example.com", "203.0.113.99", now_ms);
+    try testing.expectEqual(before + 1, try box.sent());
+    return tokenOf(box.mail(before).body);
+}
+
+fn linkPath(fx: *Fx, token: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(fx.arena(), "{s}/password/reset/{s}", .{ fx.cfg.ui_base_path, token });
+}
+
+/// The post of the new password, with the form token of the request page (every form of a visitor
+/// takes the same one).
+fn setPassword(fx: *Fx, token: []const u8, pw: []const u8, confirmation: []const u8, ip: []const u8, now_ms: i64) !ui.Response {
+    const base = fx.cfg.ui_base_path;
+    const page = try fx.loginPage(try std.fmt.allocPrint(fx.arena(), "{s}/password/email", .{base}), now_ms);
+    const body = try std.fmt.allocPrint(fx.arena(), "csrf={s}&token={s}&password={s}&password_confirmation={s}", .{ page.token, token, pw, confirmation });
+    const path = try std.fmt.allocPrint(fx.arena(), "{s}/password/reset", .{base});
+    return fx.call(.{ .method = .POST, .path = path, .host = fixture.host, .cookie = page.cookie, .body = body, .client_ip = ip }, now_ms);
+}
+
+fn sessionId(cookie: []const u8) []const u8 {
+    return cookie[std.mem.indexOfScalar(u8, cookie, '=').? + 1 ..];
+}
+
+test "reset link: the form for a live token carries the token and no address" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const token = try mailedToken(&fx, &box, t0);
+    const r = try fx.get(try linkPath(&fx, token), null, t0);
+    try testing.expectEqual(http.Status.ok, r.status);
+    try testing.expect(has(r.body, "<form method=\"post\" action=\"/z/password/reset\">"));
+    try testing.expect(has(r.body, try std.fmt.allocPrint(fx.arena(), "name=\"token\" value=\"{s}\"", .{token})));
+    try testing.expect(has(r.body, "name=\"password\""));
+    try testing.expect(has(r.body, "name=\"password_confirmation\""));
+    try testing.expect(!has(r.body, "me@example.com"));
+    try testing.expect(r.set_login_cookie != null);
+    const put = try fx.call(.{ .method = .POST, .path = try linkPath(&fx, token), .host = fixture.host, .client_ip = "203.0.113.5" }, t0);
+    try testing.expectEqual(http.Status.method_not_allowed, put.status);
+    const get = try fx.get("/z/password/reset", null, t0);
+    try testing.expectEqual(http.Status.method_not_allowed, get.status);
+    try testing.expectEqualStrings("POST", get.allow.?);
+}
+
+test "reset link: 404 for what is not a live token, and after an hour" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const token = try mailedToken(&fx, &box, t0);
+    var upper: [64]u8 = undefined;
+    _ = std.ascii.upperString(&upper, token);
+    const unknown: [64]u8 = @splat('0');
+    for ([_][]const u8{ "", "abc", token[0..63], &upper, &unknown, "a/b" }) |bad| {
+        const r = try fx.get(try linkPath(&fx, bad), null, t0);
+        try testing.expectEqual(http.Status.not_found, r.status);
+        if (std.mem.indexOfScalar(u8, bad, '/') == null) try testing.expect(has(r.body, "This password reset token is invalid."));
+    }
+    const path = try linkPath(&fx, token);
+    try testing.expectEqual(http.Status.ok, (try fx.get(path, null, t0 + 3_599_000)).status);
+    try testing.expectEqual(http.Status.not_found, (try fx.get(path, null, t0 + 3_600_000)).status);
+    // a creation time in the future is not a live one either
+    try testing.expectEqual(http.Status.not_found, (try fx.get(path, null, t0 - 1000)).status);
+    // the post is held to the same hour
+    const late = try setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", t0 + 3_600_000);
+    try testing.expectEqual(http.Status.not_found, late.status);
+    try testing.expectEqualStrings(&fx.hash, fx.db.passwordOf(7).?);
+}
+
+test "reset: the new password works, every old session ends and a new one starts" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const old_a = try fx.signIn(t0);
+    const old_b = try fx.signIn(t0);
+    const token = try mailedToken(&fx, &box, t0);
+    const r = try setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", t0);
+    try testing.expectEqual(http.Status.see_other, r.status);
+    try testing.expectEqualStrings("/z/", r.location.?);
+    const stored = fx.db.passwordOf(7).?;
+    try testing.expect(std.mem.startsWith(u8, stored, "$2y$04$")); // what PHP can verify, at the configured cost
+    try testing.expect(password.verify(stored, "battery staple"));
+    try testing.expect(!password.verify(stored, "correct horse"));
+    try testing.expectEqual(@as(usize, 0), fx.db.resets.items.len);
+    // destroyed in the store, not only refused by the password fingerprint
+    for ([_][]const u8{ old_a, old_b }) |c| try testing.expect(fx.state.sessions.lookup(testing.io, t0, sessionId(c), false) == null);
+    const new = fixture.cookiePair(r.set_cookie.?);
+    try testing.expectEqual(http.Status.ok, (try fx.get("/z/", new, t0)).status);
+}
+
+test "reset: a link works once" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const token = try mailedToken(&fx, &box, t0);
+    const first = try setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", t0);
+    try testing.expectEqual(http.Status.see_other, first.status);
+    const after = fx.db.passwordOf(7).?;
+    const again = try setPassword(&fx, token, "another+password", "another+password", "203.0.113.5", t0);
+    try testing.expectEqual(http.Status.not_found, again.status);
+    try testing.expectEqualStrings(after, fx.db.passwordOf(7).?);
+    try testing.expectEqual(http.Status.not_found, (try fx.get(try linkPath(&fx, token), null, t0)).status);
+}
+
+test "reset: a password against the rules is a 422 that keeps the token" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const token = try mailedToken(&fx, &box, t0);
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "battery+staple", "battery+stapler", "The password confirmation does not match." },
+        .{ "short", "short", "The password must be at least 8 characters." },
+        .{ "abcd%00efgh", "abcd%00efgh", "The password contains characters that cannot be used." },
+        .{ "", "", "The password field is required." },
+    };
+    for (cases) |c| {
+        const r = try setPassword(&fx, token, c[0], c[1], "203.0.113.5", t0);
+        try testing.expectEqual(http.Status.unprocessable_entity, r.status);
+        try testing.expect(has(r.body, c[2]));
+        try testing.expect(has(r.body, token));
+    }
+    try testing.expectEqualStrings(&fx.hash, fx.db.passwordOf(7).?);
+    try testing.expectEqual(http.Status.ok, (try fx.get(try linkPath(&fx, token), null, t0)).status);
+}
+
+test "reset: an account that may not sign in gets its new password and no session" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const states = [_]struct { banned: bool, enabled: bool, confirmed: bool }{
+        .{ .banned = true, .enabled = true, .confirmed = true },
+        .{ .banned = false, .enabled = false, .confirmed = true },
+        .{ .banned = false, .enabled = true, .confirmed = false },
+    };
+    for (states, 0..) |st, i| {
+        fx.db.logins.items[0].banned = st.banned;
+        fx.db.logins.items[0].enabled = st.enabled;
+        fx.db.logins.items[0].confirmed = st.confirmed;
+        // an hour apart: the address may be asked for three times an hour
+        const now = t0 + @as(i64, @intCast(i)) * 3_600_000;
+        const token = try mailedToken(&fx, &box, now);
+        const r = try setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", now);
+        try testing.expectEqual(http.Status.see_other, r.status);
+        try testing.expectEqualStrings("/z/login?msg=reset_done", r.location.?);
+        try testing.expect(r.set_cookie == null);
+    }
+    try testing.expect(password.verify(fx.db.passwordOf(7).?, "battery staple"));
+}
+
+test "reset: refused without the cookie, the token or the right Origin, and nothing changes" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const token = try mailedToken(&fx, &box, t0);
+    const page = try fx.loginPage("/password/email", t0);
+    const good = try std.fmt.allocPrint(fx.arena(), "csrf={s}&token={s}&password=battery+staple&password_confirmation=battery+staple", .{ page.token, token });
+    try testing.expectEqual(http.Status.forbidden, (try fx.post("/password/reset", good, null, t0)).status);
+    const cross = try fx.call(.{ .method = .POST, .path = "/password/reset", .host = fixture.host, .origin = "https://evil.example", .cookie = page.cookie, .body = good, .client_ip = "203.0.113.5" }, t0);
+    try testing.expectEqual(http.Status.forbidden, cross.status);
+    try testing.expectEqualStrings(&fx.hash, fx.db.passwordOf(7).?);
+}
+
+test "reset: five posts a minute per source, then 429, whatever the token" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const token = try mailedToken(&fx, &box, t0);
+    for (0..5) |_| try testing.expectEqual(http.Status.not_found, (try setPassword(&fx, "nope", "x", "x", "203.0.113.5", t0)).status);
+    const r = try setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", t0);
+    try testing.expectEqual(http.Status.too_many_requests, r.status);
+    try testing.expectEqualStrings("60", r.retry_after.?);
+    try testing.expect(has(r.body, "Too many attempts. Please try again in 60 seconds."));
+    try testing.expectEqualStrings(&fx.hash, fx.db.passwordOf(7).?);
+    const escaped = try setPassword(&fx, "%22%3E%3Cscript%3E", "x", "x", "203.0.113.5", t0);
+    try testing.expect(!has(escaped.body, "<script>"));
+    const later = try setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", t0 + 60_000);
+    try testing.expectEqual(http.Status.see_other, later.status);
+}
+
+test "reset: the link of an account that is gone is a 404" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const token = try mailedToken(&fx, &box, t0);
+    try testing.expectEqual(http.Status.ok, (try fx.get(try linkPath(&fx, token), null, t0)).status);
+    _ = fx.db.logins.orderedRemove(0); // the fixture's row owns nothing of its own
+    try testing.expectEqual(http.Status.not_found, (try fx.get(try linkPath(&fx, token), null, t0)).status);
+    try testing.expectEqual(http.Status.not_found, (try setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", t0)).status);
+}
+
+test "reset: a signed-in visitor goes to the account page, from the link and from the post" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const token = try mailedToken(&fx, &box, t0);
+    const me = try fx.signIn(t0);
+    const r = try fx.get(try linkPath(&fx, token), me, t0);
+    try testing.expectEqual(http.Status.see_other, r.status);
+    try testing.expectEqualStrings("/", r.location.?);
+    const p = try fx.post("/password/reset", "token=x", me, t0);
+    try testing.expectEqual(http.Status.see_other, p.status);
+    try testing.expectEqualStrings(&fx.hash, fx.db.passwordOf(7).?);
+}
+
+test "reset: tokens that could not be deleted are left to expire" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const token = try mailedToken(&fx, &box, t0);
+    fx.db.fail_delete_resets_once = error.QueryFailed;
+    const r = try setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", t0);
+    try testing.expectEqual(http.Status.see_other, r.status);
+    try testing.expectEqualStrings("/", r.location.?);
+    try testing.expect(password.verify(fx.db.passwordOf(7).?, "battery staple"));
+}
+
+test "reset: a password that could not be stored is an error and the link keeps working" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const me = try fx.signIn(t0);
+    const token = try mailedToken(&fx, &box, t0);
+    fx.db.fail_update_password_once = error.QueryFailed;
+    try testing.expectError(error.QueryFailed, setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", t0));
+    try testing.expect(fx.state.sessions.lookup(testing.io, t0, sessionId(me), false) != null);
+    const r = try setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", t0);
+    try testing.expectEqual(http.Status.see_other, r.status);
 }

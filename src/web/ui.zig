@@ -236,8 +236,10 @@ pub const State = struct {
     throttle: throttle.Limiter,
     /// Sign-in posts per source, whatever they name.
     sources: throttle.Limiter,
-    /// Password reset (2d spec, section 11): requests per source, and mails per address.
+    /// Password reset (2d spec, section 11): posts per source, and mails per address.
     reset_requests: throttle.Limiter,
+    /// The same number again for the posts of a new password.
+    reset_posts: throttle.Limiter,
     reset_mails: throttle.Limiter,
     assets: assets.Table,
     /// Verified against when the email is unknown, so that the time does not tell whether it exists.
@@ -276,6 +278,7 @@ pub const State = struct {
             .throttle = throttle.Limiter.init(gpa),
             .sources = .{ .gpa = gpa, .max = cfg.login_rate_limit },
             .reset_requests = throttle.Limiter.init(gpa),
+            .reset_posts = throttle.Limiter.init(gpa),
             .reset_mails = .{ .gpa = gpa, .max = 3, .window_ms = 60 * 60 * 1000 },
             .assets = assets.Table.init(),
             .dummy_hash = dummy_hash,
@@ -292,6 +295,7 @@ pub const State = struct {
         self.throttle.deinit();
         self.sources.deinit();
         self.reset_requests.deinit();
+        self.reset_posts.deinit();
         self.reset_mails.deinit();
         self.zones.deinit();
         if (self.zone_dir) |d| d.close(self.io);
@@ -538,7 +542,7 @@ pub fn Ui(comptime Db: type) type {
         }
 
         /// Why this account may not sign in (order as in the original: confirmation, approval, ban).
-        fn refusal(self: Self, user: model.LoginUser) ?[]const u8 {
+        pub fn refusal(self: Self, user: model.LoginUser) ?[]const u8 {
             if (self.cfg.require_email_verification and !user.confirmed) return msg_not_confirmed;
             if (self.cfg.require_user_approval and !user.enabled) return msg_not_activated;
             if (user.banned) return msg_banned;
@@ -689,9 +693,15 @@ pub fn Ui(comptime Db: type) type {
             }
 
             self.state.throttle.succeed(self.io, key);
-            // A new id at every login (session fixation), and what the browser held before is gone.
-            if (v.sid) |sid| self.state.sessions.destroy(self.io, sid);
-            const created = try self.state.sessions.create(self.io, now_ms, user.id, password.fingerprint(stored));
+            return self.signIn(arena, req, now_ms, v.sid, user.id, stored);
+        }
+
+        /// A new session for `user_id`, whose stored hash is `stored`, and the way to the account
+        /// page. `old` is the id the browser held before: a new one at every sign-in (session
+        /// fixation), and the old one is gone.
+        pub fn signIn(self: Self, arena: Allocator, req: Request, now_ms: i64, old: ?[]const u8, user_id: u64, stored: []const u8) !Response {
+            if (old) |sid| self.state.sessions.destroy(self.io, sid);
+            const created = try self.state.sessions.create(self.io, now_ms, user_id, password.fingerprint(stored));
             var r = try self.redirect(arena, .see_other, "/");
             r.set_cookie = try newCookie(arena, cookieName(req.secure), &created.id, req.secure);
             return r;
