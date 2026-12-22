@@ -540,3 +540,25 @@ test "password_resets: one token per address, found by its hash, gone with the a
     // least privilege (spec 2d, section 12): rows come and go, none is changed
     try testing.expectError(error.QueryFailed, db.execRaw("UPDATE password_resets SET email = 'x@example.com'"));
 }
+
+test "users: a reset writes the password and a new remember token in one statement" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    try root.execRaw("UPDATE users SET remember_token = 'old' WHERE id IN (1, 2)");
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const hash = "$2y$10$.Os16OwYO6hly9lNKkns4.jrTGpjCc2LKjMezdvqxgUAMQpKXb1D6";
+    const token: [64]u8 = @splat('r');
+    try db.resetPassword(1, hash, &token, "2026-12-22 01:02:03");
+    try testing.expectEqualStrings(hash, (try db.findUserById(a, 1)).?.password);
+    // zup never reads the column: the rows tell through their names what it holds
+    try root.execRaw("UPDATE users SET name = CONCAT(name, '-new') WHERE remember_token = REPEAT('r', 64)");
+    try root.execRaw("UPDATE users SET name = CONCAT(name, '-old') WHERE remember_token = 'old'");
+    try testing.expectEqualStrings("owner-new", (try db.findUserById(a, 1)).?.name);
+    try testing.expectEqualStrings("banned-old", (try db.findUserById(a, 2)).?.name);
+}

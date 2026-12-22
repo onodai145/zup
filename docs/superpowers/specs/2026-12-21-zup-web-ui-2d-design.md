@@ -206,7 +206,7 @@
 1. `Origin` と CSRF、回数制限。
 2. トークンを再び確かめる。無効なら、同じ 404。
 3. パスワードの規則(第6.1節)。不正なら 422 でフォームを再表示する(トークンは残す)。
-4. 条件つきで、パスワードを更新し、そのメールのトークンをすべて消す(トークンの削除に失敗した場合の扱いは第12節)。
+4. 条件つきで、パスワードを更新し、そのメールのトークンをすべて消す(トークンの削除に失敗した場合の扱いは第12節)。パスワードと一緒に、`remember_token` を作り直す(旧 PHP の `resetPassword` と同じ。変えないと、共存中は、盗まれた「ログインを記憶」の Cookie が、リセット後も旧 PHP で使える)。
 5. **そのユーザーのセッションをすべて破棄する**(`destroyAllForUser`)。2a の指紋の検査(パスワードのハッシュが変われば、旧セッションが失効する)に、さらに明示的な破棄を足す。
 6. ログインが許される状態(確認済み、承認済み、BAN されていない)なら、新しいセッションを作り、アカウントのトップへ 303。そうでなければ、`/login?msg=reset_done` へ 303。
 
@@ -271,7 +271,7 @@
 
 - 登録(`users` と `preferences` を 1 つのトランザクションで作る。最初のユーザーの決定を含む。名前とメールの重複を、区別できる形で返す)。名前とメールの存在の確認。
 - 確認コードでの確認(条件つき更新)と、コードの重複の確認。
-- リセットのトークン: 作る(同じメールの古い行を消してから入れる)、ハッシュで探す(メールと作成時刻)、メールで消す。パスワードの更新は、2a の `updatePassword` を使う。
+- リセットのトークン: 作る(同じメールの古い行を消してから入れる)、ハッシュで探す(メールと作成時刻)、メールで消す。パスワードの更新は、`remember_token` と 1 つの `UPDATE` で書く(`resetPassword`)。
 - 承認待ちの一覧と件数。承認と却下(2c の `setBanned` などと同じ型の条件つき SQL)。
 
 登録のトランザクションは、`BEGIN` から `COMMIT` までを 1 つの操作として `Db.run` に渡す。接続が切れて再試行されると、最初からやり直す。`COMMIT` が済んだ後に応答だけが失われた場合、やり直しは名前とメールの一意制約に当たり、「すでに使われています」と返る(二重の登録にはならない。紛らわしい表示になるが、まれなので受け入れる)。
@@ -284,6 +284,7 @@
 GRANT INSERT (name, email, apikey, password, admin, enabled, confirmed, confirmation_code, created_at, updated_at) ON upste.users TO 'zup'@'<接続元>';
 GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'<接続元>';
 GRANT SELECT, INSERT, DELETE ON upste.password_resets TO 'zup'@'<接続元>';
+GRANT UPDATE (remember_token) ON upste.users TO 'zup'@'<接続元>';
 ```
 
 `preferences` の `INSERT` は、2b の権限にすでに含まれる。2c で足した `DELETE ON users` は、却下に使う。

@@ -62,7 +62,7 @@ pub fn handle(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, pag
     }
 }
 
-/// A token of the link: 32 random bytes, in hex.
+/// 32 random bytes in hex: the token of a link, and a new `remember_token`.
 const Token = [64]u8;
 
 fn newToken(io: Io) !Token {
@@ -148,7 +148,9 @@ fn setSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64) !ui.
     };
     const hash = try password.hash(self.io, pw, self.cfg.password_hash_rounds);
     var ts_buf: [19]u8 = undefined;
-    try self.db.updatePassword(user.id, &hash, clock.formatUtc(&ts_buf, @intCast(@divFloor(now_ms, 1000))));
+    // With it a new remember token: nobody stays signed in to the PHP application on a cookie.
+    const remember = try newToken(self.io);
+    try self.db.resetPassword(user.id, &hash, &remember, clock.formatUtc(&ts_buf, @intCast(@divFloor(now_ms, 1000))));
     // The password is the new one from here on: a token left behind only expires.
     self.db.deleteResetTokens(user.email) catch |err| {
         log.warn("password reset: the tokens of user {d} were not deleted: {s}", .{ user.id, @errorName(err) });
@@ -771,4 +773,24 @@ test "login page: what a reset redirects with" {
     try testing.expect(has(done.body, "<p class=\"notice-info\" role=\"status\">Your password has been reset. Please sign in.</p>"));
     const other = try fx.getQuery("/login", "msg=reset_other", null, t0);
     try testing.expect(!has(other.body, "notice-"));
+}
+
+test "reset: the PHP application's Remember Me cookie ends with the old password" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const before = fx.db.logins.items[0].remember_token;
+    const token = try mailedToken(&fx, &box, t0);
+    fx.db.fail_update_password_once = error.QueryFailed;
+    try testing.expectError(error.QueryFailed, setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", t0));
+    try testing.expectEqualStrings(&before, &fx.db.logins.items[0].remember_token);
+    _ = try setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", t0);
+    const after = fx.db.logins.items[0].remember_token;
+    try testing.expect(!std.mem.eql(u8, &before, &after));
+    for (after) |ch| try testing.expect(std.ascii.isAlphanumeric(ch));
+    // and it is not the token of the link, which was in a mail
+    try testing.expect(!std.mem.eql(u8, token, &after));
 }

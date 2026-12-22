@@ -60,6 +60,8 @@ pub const FakeDb = struct {
         banned: bool = false,
         confirmed: bool = true,
         created: ?i64 = null,
+        /// What the PHP application's "Remember Me" cookie must match.
+        remember_token: [64]u8 = @splat('0'),
         /// `password` was allocated by updatePassword and is freed by deinit.
         owns_password: bool = false,
         /// `apikey` was allocated by updateApiKey and is freed by deinit.
@@ -223,6 +225,12 @@ pub const FakeDb = struct {
         const minute = try std.fmt.parseInt(i64, s[14..16], 10);
         const second = try std.fmt.parseInt(i64, s[17..19], 10);
         return days * 86400 + hour * 3600 + minute * 60 + second;
+    }
+
+    /// `updatePassword` and the remember token, together or not at all.
+    pub fn resetPassword(self: *FakeDb, id: u64, hash: []const u8, remember_token: []const u8, now: []const u8) !void {
+        try self.updatePassword(id, hash, now);
+        for (self.logins.items) |*r| if (r.id == id) @memcpy(&r.remember_token, remember_token);
     }
 
     fn loginUser(arena: std.mem.Allocator, r: LoginRow) !model.LoginUser {
