@@ -461,6 +461,98 @@ if "$HERE/test-mail.sh" running; then
   check "reset: neither the token nor an address is in the log" "0" "$(grep -c -e "$RTOKEN" -e 'mailer@example.com' -e 'nobody@example.com' "$WORK/server-18088.log")"
   stop_extra
   check "reset: without the mail settings the page is not there" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/password/email")"
+  # ---- registration, confirmation, approval (spec 2d, sections 6, 7 and 9) --------------------------------
+  "$HERE/test-mail.sh" reset
+  start_extra 18089 UI_BASE_PATH=/r APP_URL=https://app.example.com MAIL_HOST=127.0.0.1 MAIL_PORT=11025 MAIL_ENCRYPTION=null MAIL_FROM=noreply@example.com OWNER_EMAIL=owner@example.com REQUIRE_USER_APPROVAL=true REQUIRE_EMAIL_VERIFICATION=true IRC_CHANNEL='#zup' IRC_SERVER=irc.example.com
+  G="http://127.0.0.1:18089/r"
+  GV="$WORK/reg-visitor"
+  GPAGE=$(curl -s -m 5 -c "$GV" -H "$H" "$G/register")
+  GTK=$(printf '%s' "$GPAGE" | token_of)
+  GTIME=$(printf '%s' "$GPAGE" | sed -n 's/.*name="my_time" value="\([^"]*\)".*/\1/p' | head -1)
+  check_contains "register: the login page links to zup's page" 'href="/r/register"' "$(curl -s -m 5 -H "$H" "$G/login")"
+  check_contains "register: the form has a signed time and a honeypot" 'class="hp"' "$GPAGE"
+  reg_post() { # name email my_time honeypot
+    curl -s -m 20 -b "$GV" -o "$WORK/reg-body" -w '%{http_code} %{redirect_url}' -H "$H" \
+      --data-urlencode "csrf=$GTK" --data-urlencode "my_time=$3" --data-urlencode "name=$1" --data-urlencode "email=$2" \
+      --data-urlencode 'password=battery staple' --data-urlencode 'password_confirmation=battery staple' --data-urlencode "my_name=$4" \
+      "$G/register" | sed 's|http://[^/]*||'
+  }
+  # Posted at once: five seconds have not passed.
+  check "register: a form posted at once is refused" "422 " "$(reg_post newbie newbie@example.com "$GTIME" '')"
+  check_contains "register: without saying why" "Something went wrong. Please try again." "$(cat "$WORK/reg-body")"
+  check "register: nothing was made" "0" "$(sql "SELECT COUNT(*) FROM users WHERE name = 'newbie'" | tail -1)"
+  sleep 6
+  check "register: the honeypot, after the wait" "422 " "$(reg_post newbie newbie@example.com "$GTIME" 'bot')"
+  check "register: a name that is taken" "422 " "$(reg_post adm newbie@example.com "$GTIME" '')"
+  check_contains "register: and says so" "The name has already been taken." "$(cat "$WORK/reg-body")"
+  check "register: a good post asks for the confirmation" "303 /r/login?msg=registered_confirm" "$(reg_post newbie newbie@example.com "$GTIME" '')"
+  check "register: the account waits, unconfirmed" "0 0" "$(sql "SELECT CONCAT(confirmed, ' ', enabled) FROM users WHERE name = 'newbie'" | tail -1)"
+  check "register: the preferences row came with it" "1" "$(sql "SELECT COUNT(*) FROM preferences p JOIN users u ON u.id = p.user_id WHERE u.name = 'newbie'" | tail -1)"
+  check "register: the password is a bcrypt hash" '$2' "$(sql "SELECT LEFT(password, 2) FROM users WHERE name = 'newbie'" | tail -1)"
+  MAILJ=""; i=0
+  while [ -z "$MAILJ" ] && [ "$i" -lt 50 ]; do MAILJ=$("$HERE/test-mail.sh" latest); i=$((i + 1)); [ -z "$MAILJ" ] && sleep 0.1; done
+  check "register: the mail is for the applicant" "newbie@example.com" "$(printf '%s' "$MAILJ" | jq -r '.To[0].Address')"
+  check "register: with the fixed subject" "Account Confirmation" "$(printf '%s' "$MAILJ" | jq -r '.Subject')"
+  GLINK=$(printf '%s' "$MAILJ" | jq -r '.Text' | grep -o 'https://app.example.com/r/register/verify/[A-Za-z0-9]*' | head -1)
+  GCODE=${GLINK##*/}
+  check "register: the code is 32 characters" "32" "$(printf '%s' "$GCODE" | wc -c | tr -d ' ')"
+  check "register: it is the one in the database" "1" "$(sql "SELECT COUNT(*) FROM users WHERE name = 'newbie' AND confirmation_code = '$GCODE'" | tail -1)"
+  check "register: the unconfirmed account cannot sign in" "403 " "$(ui_login "$WORK/reg-jar" newbie@example.com 'battery staple' 18089 /r)"
+  check "verify: HEAD does not confirm" "405" "$(curl -s -m 5 -I -o /dev/null -w '%{http_code}' -H "$H" "$G/register/verify/$GCODE")"
+  check "verify: an unknown code is 404" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$G/register/verify/$(printf 'x%.0s' $(seq 1 32))")"
+  check "verify: the link confirms, and approval is still to come" "303 /r/login?msg=confirmed_pending" "$(curl -s -m 5 -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" "$G/register/verify/$GCODE" | sed 's|http://[^/]*||')"
+  check "verify: confirmed, the code spent" "1 " "$(sql "SELECT CONCAT(confirmed, ' ', IFNULL(confirmation_code, '')) FROM users WHERE name = 'newbie'" | tail -1)"
+  check "verify: the second press is 404" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$G/register/verify/$GCODE")"
+  MAILJ=""; i=0
+  while [ -z "$MAILJ" ] && [ "$i" -lt 50 ]; do MAILJ=$("$HERE/test-mail.sh" latest); [ "$(printf '%s' "$MAILJ" | jq -r '.Subject')" = "New User Registration" ] && break; MAILJ=""; i=$((i + 1)); sleep 0.1; done
+  check "verify: the owner is told" "owner@example.com" "$(printf '%s' "$MAILJ" | jq -r '.To[0].Address')"
+  check_contains "verify: with the link to the requests" "https://app.example.com/r/a/users/requests" "$(printf '%s' "$MAILJ" | jq -r '.Text')"
+  check "verify: the unapproved account cannot sign in" "403 " "$(ui_login "$WORK/reg-jar" newbie@example.com 'battery staple' 18089 /r)"
+  # the admin
+  AJ="$WORK/reg-admin"
+  check "approval: the admin signs in" "303 /r/" "$(ui_login "$AJ" adm@example.com 'correct horse' 18089 /r)"
+  check_contains "approval: the list shows the request" "newbie@example.com" "$(curl -s -m 5 -b "$AJ" -H "$H" "$G/a/users/requests")"
+  check_contains "approval: and the count is in the navigation" "Requests (" "$(curl -s -m 5 -b "$AJ" -H "$H" "$G/")"
+  check "approval: /a goes to the requests" "303 /r/a/users/requests" "$(curl -s -m 5 -b "$AJ" -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" "$G/a" | sed 's|http://[^/]*||')"
+  GNEW=$(sql "SELECT id FROM users WHERE name = 'newbie'" | tail -1)
+  ATK=$(curl -s -m 5 -b "$AJ" -H "$H" "$G/a/users/requests" | token_of)
+  "$HERE/test-mail.sh" reset
+  check "approval: accept" "303 /r/a/users/requests?done=accepted" "$(curl -s -m 20 -b "$AJ" -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" --data-urlencode "csrf=$ATK" "$G/a/users/$GNEW/accept" | sed 's|http://[^/]*||')"
+  check "approval: the account is enabled" "1" "$(sql "SELECT enabled FROM users WHERE id = $GNEW" | tail -1)"
+  MAILJ=""; i=0
+  while [ -z "$MAILJ" ] && [ "$i" -lt 50 ]; do MAILJ=$("$HERE/test-mail.sh" latest); i=$((i + 1)); [ -z "$MAILJ" ] && sleep 0.1; done
+  check "approval: the applicant is told" "newbie@example.com" "$(printf '%s' "$MAILJ" | jq -r '.To[0].Address')"
+  check "approval: with the fixed subject" "Account Request Accepted" "$(printf '%s' "$MAILJ" | jq -r '.Subject')"
+  check "approval: a second press finds no request" "404" "$(curl -s -m 20 -b "$AJ" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "csrf=$ATK" "$G/a/users/$GNEW/accept")"
+  check "approval: the person signs in" "303 /r/" "$(ui_login "$WORK/reg-jar" newbie@example.com 'battery staple' 18089 /r)"
+  # a second applicant is rejected
+  sql "INSERT INTO users (id,name,email,apikey,password,admin,enabled,banned,confirmed) VALUES (91,'nope','nope@example.com','NOPEKEY','$PWHASH',0,0,0,1);" >/dev/null
+  sql "INSERT INTO preferences (user_id) VALUES (91);" >/dev/null
+  "$HERE/test-mail.sh" reset
+  check_contains "reject: the confirmation page" "nope@example.com" "$(curl -s -m 5 -b "$AJ" -H "$H" "$G/a/users/91/reject")"
+  check "reject: GET changed nothing" "1" "$(sql "SELECT COUNT(*) FROM users WHERE id = 91" | tail -1)"
+  check "reject: POST" "303 /r/a/users/requests?done=rejected" "$(curl -s -m 20 -b "$AJ" -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" --data-urlencode "csrf=$ATK" "$G/a/users/91/reject" | sed 's|http://[^/]*||')"
+  check "reject: the account and its preferences are gone" "0 0" "$(sql "SELECT CONCAT((SELECT COUNT(*) FROM users WHERE id = 91), ' ', (SELECT COUNT(*) FROM preferences WHERE user_id = 91))" | tail -1)"
+  MAILJ=""; i=0
+  while [ -z "$MAILJ" ] && [ "$i" -lt 50 ]; do MAILJ=$("$HERE/test-mail.sh" latest); i=$((i + 1)); [ -z "$MAILJ" ] && sleep 0.1; done
+  check "reject: the applicant is told" "Account Request Rejected" "$(printf '%s' "$MAILJ" | jq -r '.Subject')"
+  check_contains "reject: with the IRC line" "come by #zup on irc.example.com" "$(printf '%s' "$MAILJ" | jq -r '.Text')"
+  check "reject: a second press is 404" "404" "$(curl -s -m 20 -b "$AJ" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "csrf=$ATK" "$G/a/users/91/reject")"
+  # the logs: ids, never an address, a code or a password
+  check "log: the account is logged" "1" "$(grep -c "register: user $GNEW created" "$WORK/server-18089.log")"
+  check "log: the confirmation is logged" "1" "$(grep -c "register: user $GNEW confirmed" "$WORK/server-18089.log")"
+  check "log: the approval and the rejection are logged" "2" "$(grep -c -e "admin 5: accepted user $GNEW" -e 'admin 5: rejected user 91' "$WORK/server-18089.log")"
+  check "log: the refused posts are logged, with the source only" "yes" "$([ "$(grep -c -e 'register: the honeypot was filled in by' -e 'register: a form that was' "$WORK/server-18089.log")" -ge 2 ] && echo yes || echo no)"
+  check "log: no address, code or password" "0" "$(grep -c -e 'newbie@example.com' -e 'nope@example.com' -e "$GCODE" -e 'battery staple' "$WORK/server-18089.log")"
+  # more than five posts from one source in a minute: one of them is limited
+  GLIM=0
+  for n in 1 2 3 4 5 6; do
+    case "$(reg_post "x$n" "x$n@example.com" "$GTIME" 'bot')" in 429*) GLIM=1 ;; esac
+  done
+  check "register: past five posts a minute, 429" "1" "$GLIM"
+  stop_extra
+  sql "DELETE FROM users WHERE name = 'newbie'" >/dev/null
+  check "register: without the mail settings the page is not there" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/register")"
 
   # One of the two settings alone stops the start.
   check "mail: APP_URL without MAIL_HOST is refused" "1" "$(env DB_CONNECTION=mysql DB_DATABASE=upste DB_USERNAME=zup STORAGE_PATH="$ST" APP_URL=https://app.example.com "$BIN" 2>&1 | grep -c 'invalid configuration: MailSettingIncomplete')"
