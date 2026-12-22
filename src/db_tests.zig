@@ -735,3 +735,97 @@ test "register: the columns granted are the only ones zup may write when it make
     try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET admin = 1 WHERE id = 2"));
     try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET banned = 0, email = 'x@example.com' WHERE id = 2"));
 }
+
+/// #20 waits for approval, #21 has not confirmed its address, #22 waits but is banned, #23 is approved,
+/// #24 is an admin who waits, #25 is an admin (not the owner) who may answer requests.
+fn seedRequests(root: *mysql.Db) !void {
+    try reset(root);
+    try root.execRaw("INSERT INTO users (id, name, email, apikey, password, admin, enabled, banned, confirmed) VALUES " ++
+        "(20, 'wait', 'w@example.com', 'KEY20', 'x', 0, 0, 0, 1), " ++
+        "(21, 'unconfirmed', 'u@example.com', 'KEY21', 'x', 0, 0, 0, 0), " ++
+        "(22, 'bannedwait', 'bw@example.com', 'KEY22', 'x', 0, 0, 1, 1), " ++
+        "(23, 'approved', 'a@example.com', 'KEY23', 'x', 0, 1, 0, 1), " ++
+        "(24, 'adminwait', 'aw@example.com', 'KEY24', 'x', 1, 0, 0, 1), " ++
+        "(25, 'admin2', 'a2@example.com', 'KEY25', 'x', 1, 1, 0, 1)");
+    try root.execRaw("INSERT INTO preferences (user_id, timezone, pagination_items) VALUES (20, 'UTC', 6), (24, 'UTC', 6)");
+}
+
+fn idsOf(rows: []const model.Account, buf: []u64) []const u64 {
+    for (rows, 0..) |r, i| buf[i] = r.id;
+    return buf[0..rows.len];
+}
+
+test "requests: the waiting, confirmed when that is required, oldest first, paged" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try seedRequests(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var buf: [8]u64 = undefined;
+
+    try testing.expectEqual(@as(u64, 2), try db.countRequests(true)); // 20 and 24; 3 (reset's) has not confirmed
+    try testing.expectEqual(@as(u64, 4), try db.countRequests(false)); // and 3 and 21; 22 is banned
+    try testing.expectEqualSlices(u64, &.{ 20, 24 }, idsOf(try db.listRequests(a, true, 10, 0), &buf));
+    try testing.expectEqualSlices(u64, &.{ 3, 20, 21, 24 }, idsOf(try db.listRequests(a, false, 10, 0), &buf));
+    try testing.expectEqualSlices(u64, &.{24}, idsOf(try db.listRequests(a, true, 1, 1), &buf));
+    try testing.expectEqualSlices(u64, &.{}, idsOf(try db.listRequests(a, true, 1, 2), &buf));
+}
+
+test "requests: accept is one conditional UPDATE with the rules of 2c" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try seedRequests(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const now = "2026-12-23 03:00:00";
+
+    try testing.expect(!try db.acceptUser(25, 24, true, now)); // an admin, and 25 is not the owner
+    try testing.expect(!try db.acceptUser(25, 22, true, now)); // banned
+    try testing.expect(!try db.acceptUser(25, 21, true, now)); // its address is not confirmed
+    try testing.expect(!try db.acceptUser(25, 23, true, now)); // already approved
+    try testing.expect(!try db.acceptUser(25, 1, true, now)); // never #1
+    try testing.expect(!try db.acceptUser(25, 99, true, now)); // not there
+    try testing.expect(!(try db.findUserById(a, 24)).?.enabled);
+    try testing.expect(try db.acceptUser(25, 20, true, now));
+    try testing.expect(!try db.acceptUser(25, 20, true, now)); // the second press
+    try testing.expect((try db.findUserById(a, 20)).?.enabled);
+    try testing.expect(try db.acceptUser(1, 24, true, now)); // the owner may accept an admin
+    try testing.expect((try db.findUserById(a, 24)).?.enabled);
+    // without the need for a confirmed address, 21 may be approved
+    try testing.expect(try db.acceptUser(25, 21, false, now));
+    // and nothing but `enabled` and the time changed
+    const row = (try db.findUserById(a, 21)).?;
+    try testing.expect(!row.confirmed and !row.admin and !row.banned);
+}
+
+test "requests: reject is one conditional DELETE, and the preferences row goes with it" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try seedRequests(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    try testing.expect(!try db.rejectUser(25, 24, true)); // an admin, and 25 is not the owner
+    try testing.expect(!try db.rejectUser(25, 23, true)); // approved: not a request
+    try testing.expect(!try db.rejectUser(25, 22, true)); // banned
+    try testing.expect(!try db.rejectUser(25, 21, true)); // not confirmed
+    try testing.expect(!try db.rejectUser(25, 25, true)); // oneself
+    try testing.expect(!try db.rejectUser(25, 1, true));
+    try testing.expect((try db.findUserById(a, 24)) != null and (try db.findUserById(a, 23)) != null);
+    try testing.expect((try db.findPreferences(a, 20)) != null);
+    try testing.expect(try db.rejectUser(25, 20, true));
+    try testing.expect(!try db.rejectUser(25, 20, true));
+    try testing.expect((try db.findUserById(a, 20)) == null);
+    try testing.expect((try db.findPreferences(a, 20)) == null);
+    try testing.expect(try db.rejectUser(1, 24, true));
+    try testing.expect((try db.findUserById(a, 24)) == null);
+}

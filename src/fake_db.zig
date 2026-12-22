@@ -655,6 +655,46 @@ pub const FakeDb = struct {
         if (self.during_admin_write) |hook| hook.run(hook.ctx);
     }
 
+    /// Who waits for an answer (the SQL's `request_condition`).
+    fn waiting(r: LoginRow, require_confirmed: bool) bool {
+        return !r.enabled and !r.banned and (!require_confirmed or r.confirmed);
+    }
+
+    pub fn countRequests(self: *FakeDb, require_confirmed: bool) !u64 {
+        var n: u64 = 0;
+        for (self.logins.items) |r| {
+            if (waiting(r, require_confirmed)) n += 1;
+        }
+        return n;
+    }
+
+    pub fn listRequests(self: *FakeDb, arena: std.mem.Allocator, require_confirmed: bool, limit: u64, offset: u64) ![]const model.Account {
+        var all: std.ArrayList(model.Account) = .empty;
+        for (self.logins.items) |r| {
+            if (waiting(r, require_confirmed)) try all.append(arena, try self.accountOf(arena, r));
+        }
+        std.mem.sort(model.Account, all.items, {}, byId);
+        const start: usize = @intCast(@min(offset, all.items.len));
+        const end: usize = @intCast(@min(start +| limit, all.items.len));
+        return all.items[start..end];
+    }
+
+    pub fn acceptUser(self: *FakeDb, actor_id: u64, target_id: u64, require_confirmed: bool, now: []const u8) !bool {
+        _ = now;
+        self.adminWrite();
+        const r = self.loginRow(target_id) orelse return false;
+        if (!writable(actor_id, r) or !waiting(r.*, require_confirmed)) return false;
+        r.enabled = true;
+        return true;
+    }
+
+    pub fn rejectUser(self: *FakeDb, actor_id: u64, target_id: u64, require_confirmed: bool) !bool {
+        self.adminWrite();
+        const r = self.loginRow(target_id) orelse return false;
+        if (!waiting(r.*, require_confirmed)) return false;
+        return self.deleteRow(actor_id, target_id);
+    }
+
     pub fn setBanned(self: *FakeDb, actor_id: u64, target_id: u64, banned: bool, now: []const u8) !bool {
         _ = now;
         self.adminWrite();
@@ -670,6 +710,11 @@ pub const FakeDb = struct {
             return e;
         }
         self.adminWrite();
+        return self.deleteRow(actor_id, target_id);
+    }
+
+    /// The row and what hangs on it, when the rule lets `actor_id` do it.
+    fn deleteRow(self: *FakeDb, actor_id: u64, target_id: u64) !bool {
         const index = for (self.logins.items, 0..) |r, at| {
             if (r.id == target_id) break at;
         } else return false;
@@ -879,4 +924,24 @@ test "register and confirm follow the rules of the statement" {
     try std.testing.expect(try db.confirmUser(second.id, code, "2026-12-23 02:00:00"));
     try std.testing.expect(!try db.confirmUser(second.id, code, "2026-12-23 02:00:00"));
     try std.testing.expect(!try db.codeTaken(code));
+}
+
+test "requests: the fake follows the SQL's conditions" {
+    var db = FakeDb.init(std.testing.allocator);
+    defer db.deinit();
+    try db.addLogin(.{ .id = 1, .name = "owner", .email = "o@example.com", .apikey = "K1", .password = "x", .admin = true });
+    try db.addLogin(.{ .id = 20, .name = "wait", .email = "w@example.com", .apikey = "K20", .password = "x", .enabled = false });
+    try db.addLogin(.{ .id = 21, .name = "unconfirmed", .email = "u@example.com", .apikey = "K21", .password = "x", .enabled = false, .confirmed = false });
+    try db.addLogin(.{ .id = 24, .name = "adminwait", .email = "a@example.com", .apikey = "K24", .password = "x", .admin = true, .enabled = false });
+    try db.addLogin(.{ .id = 25, .name = "admin2", .email = "a2@example.com", .apikey = "K25", .password = "x", .admin = true });
+    try std.testing.expectEqual(@as(u64, 2), try db.countRequests(true));
+    try std.testing.expectEqual(@as(u64, 3), try db.countRequests(false));
+    try std.testing.expect(!try db.acceptUser(25, 24, true, ""));
+    try std.testing.expect(!try db.acceptUser(25, 21, true, ""));
+    try std.testing.expect(try db.acceptUser(25, 20, true, ""));
+    try std.testing.expect(!try db.acceptUser(25, 20, true, ""));
+    try std.testing.expect(!try db.rejectUser(25, 24, true));
+    try std.testing.expect(!try db.rejectUser(25, 20, true)); // approved now
+    try std.testing.expect(try db.rejectUser(1, 24, true));
+    try std.testing.expect(db.loginRow(24) == null);
 }

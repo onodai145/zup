@@ -277,6 +277,18 @@ pub const Db = struct {
     pub fn adminDeleteUpload(self: *Db, actor_id: u64, target_id: u64, upload_id: u64) !bool {
         return self.run(adminDeleteUploadOp, .{ actor_id, target_id, upload_id });
     }
+    pub fn countRequests(self: *Db, require_confirmed: bool) !u64 {
+        return self.run(countRequestsOp, .{require_confirmed});
+    }
+    pub fn listRequests(self: *Db, arena: std.mem.Allocator, require_confirmed: bool, limit: u64, offset: u64) ![]const model.Account {
+        return self.run(listRequestsOp, .{ arena, require_confirmed, limit, offset });
+    }
+    pub fn acceptUser(self: *Db, actor_id: u64, target_id: u64, require_confirmed: bool, now: []const u8) !bool {
+        return self.run(acceptUserOp, .{ actor_id, target_id, require_confirmed, now });
+    }
+    pub fn rejectUser(self: *Db, actor_id: u64, target_id: u64, require_confirmed: bool) !bool {
+        return self.run(rejectUserOp, .{ actor_id, target_id, require_confirmed });
+    }
 };
 
 // ---- prepared statement helpers -------------------------------------------------
@@ -1092,6 +1104,78 @@ fn listAccountsOp(conn: *c.MYSQL, arena: std.mem.Allocator, f: model.AccountFilt
     inU64(&params[3], &offset);
     try st.execute(&params);
     return fetchAccounts(st, arena);
+}
+
+// ---- the requests (2d spec, section 9) ---------------------------------------------------------
+
+/// Who waits for an answer: not banned, not approved, and confirmed when that is required.
+/// One parameter: whether confirmation is required.
+const request_condition = "(? = 0 OR u.confirmed = 1) AND u.enabled = 0 AND u.banned = 0";
+
+fn countRequestsOp(conn: *c.MYSQL, require_confirmed: bool) Error!u64 {
+    const st = try Stmt.open(conn, "SELECT COUNT(*) FROM users u WHERE " ++ request_condition);
+    defer st.close();
+    var confirmed: u64 = @intFromBool(require_confirmed);
+    var params: [1]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &confirmed);
+    try st.execute(&params);
+    var n: u64 = 0;
+    var res: [1]c.MYSQL_BIND = undefined;
+    outU64(&res[0], &n);
+    try st.bindResult(&res);
+    _ = try st.fetch();
+    return n;
+}
+
+fn listRequestsOp(conn: *c.MYSQL, arena: std.mem.Allocator, require_confirmed: bool, limit_in: u64, offset_in: u64) Error![]const model.Account {
+    const st = try Stmt.open(conn, account_select ++ "WHERE " ++ request_condition ++ account_group ++ " ORDER BY u.id LIMIT ? OFFSET ?");
+    defer st.close();
+    var confirmed: u64 = @intFromBool(require_confirmed);
+    var limit = limit_in;
+    var offset = offset_in;
+    var params: [3]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &confirmed);
+    inU64(&params[1], &limit);
+    inU64(&params[2], &offset);
+    try st.execute(&params);
+    return fetchAccounts(st, arena);
+}
+
+/// The rules of 2c spec, section 4 (never #1, never oneself, another admin only by #1) and the
+/// state of a request, repeated against a mistake in the handler or a change since it looked.
+const answer_condition = "id = ? AND id <> 1 AND id <> ? AND (admin = 0 OR ? = 1) " ++
+    "AND enabled = 0 AND banned = 0 AND (? = 0 OR confirmed = 1)";
+
+fn acceptUserOp(conn: *c.MYSQL, actor_in: u64, target_in: u64, require_confirmed: bool, now: []const u8) Error!bool {
+    const st = try Stmt.open(conn, "UPDATE users SET enabled = 1, updated_at = ? WHERE " ++ answer_condition);
+    defer st.close();
+    var target = target_in;
+    var actor = actor_in;
+    var confirmed: u64 = @intFromBool(require_confirmed);
+    var l: c_ulong = undefined;
+    var params: [5]c.MYSQL_BIND = undefined;
+    inStr(&params[0], now, &l);
+    inU64(&params[1], &target);
+    inU64(&params[2], &actor);
+    inU64(&params[3], &actor);
+    inU64(&params[4], &confirmed);
+    try st.execute(&params);
+    return st.affected() > 0;
+}
+
+fn rejectUserOp(conn: *c.MYSQL, actor_in: u64, target_in: u64, require_confirmed: bool) Error!bool {
+    const st = try Stmt.open(conn, "DELETE FROM users WHERE " ++ answer_condition);
+    defer st.close();
+    var target = target_in;
+    var actor = actor_in;
+    var confirmed: u64 = @intFromBool(require_confirmed);
+    var params: [4]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &target);
+    inU64(&params[1], &actor);
+    inU64(&params[2], &actor);
+    inU64(&params[3], &confirmed);
+    try st.execute(&params);
+    return st.affected() > 0;
 }
 
 fn findAccountOp(conn: *c.MYSQL, arena: std.mem.Allocator, id_in: u64) Error!?model.Account {
