@@ -217,13 +217,18 @@ fn sendLink(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail:
         return;
     };
     const url = try std.fmt.allocPrint(arena, "{s}{s}/password/reset/{s}", .{ self.cfg.app_url, self.cfg.ui_base_path, token });
-    mail.enqueue(.{
+    const queued = mail.tryEnqueue(.{
         .kind = .password_reset,
         .user_id = user.id,
         .to = user.email,
         .subject = texts.subject_password_reset,
         .body = try texts.passwordReset(arena, url),
     });
+    if (!queued) {
+        // No mail went, so the address has not had one of its three: it may ask again.
+        self.state.reset_mails.release(self.io, key);
+        return;
+    }
     log.info("password reset: link requested for user {d}", .{user.id});
 }
 
@@ -413,6 +418,34 @@ test "reset request: three mails an hour per address, the answer unchanged and t
     // an hour after the first, the address may be asked for again
     _ = try ask(&fx, "me%40example.com", "203.0.113.5", t0 + 60 * 60 * 1000);
     try testing.expectEqual(@as(usize, 4), try box.sent());
+}
+
+test "reset request: a mail the full queue dropped costs the address nothing" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    var gate: Io.Semaphore = .{};
+    box.rec.gate = &gate;
+    // Fill the queue while the worker is held at the gate.
+    var filled: usize = 0;
+    while (box.queue.tryEnqueue(.{ .kind = .new_user, .user_id = null, .to = "filler@example.com", .subject = "filler", .body = "" })) filled += 1;
+    // Three requests, the answer as ever, and none of the mails went.
+    for (0..3) |i| {
+        const r = try ask(&fx, "me%40example.com", "203.0.113.5", t0 + @as(i64, @intCast(i)) * 1000);
+        try testing.expectEqualStrings("/login?msg=reset_sent", r.location.?);
+    }
+    for (0..filled) |_| gate.post(testing.io);
+    try box.rec.waitFor(filled);
+    box.consumed += filled;
+    box.markers += filled;
+    // The queue has room again: the address still has its three, and the mail goes.
+    _ = try ask(&fx, "me%40example.com", "203.0.113.5", t0 + 10_000);
+    gate.post(testing.io);
+    gate.post(testing.io);
+    try testing.expectEqual(@as(usize, 1), try box.sent());
 }
 
 test "reset request: addresses without an account are counted too, whatever their case" {

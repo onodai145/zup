@@ -82,24 +82,32 @@ pub const Outbox = struct {
 
     /// Never blocks and never fails the page: a mail that cannot go is logged and dropped.
     pub fn enqueue(self: *Outbox, m: Mail) void {
+        _ = self.tryEnqueue(m);
+    }
+
+    /// As `enqueue`, and says whether the mail is in the queue. A caller that has used up
+    /// something for the mail (a quota) may give it back when it is not.
+    pub fn tryEnqueue(self: *Outbox, m: Mail) bool {
         if (!message.validAddress(m.to)) {
             log.warn("{s} was not queued: the recipient address is not acceptable", .{@tagName(m.kind)});
-            return;
+            return false;
         }
         const node = self.copy(m) catch {
             log.warn("{s} was not queued: out of memory", .{@tagName(m.kind)});
-            return;
+            return false;
         };
         const n = self.queue.put(self.io, &.{node}, 0) catch {
             self.destroy(node);
             log.warn("{s} was not queued: the queue is closed", .{@tagName(m.kind)});
-            return;
+            return false;
         };
         if (n == 0) {
             self.destroy(node);
             _ = self.dropped.fetchAdd(1, .monotonic);
             log.warn("mail: queue is full, {s} was dropped", .{@tagName(m.kind)});
+            return false;
         }
+        return true;
     }
 
     fn worker(self: *Outbox) Io.Cancelable!void {
@@ -194,6 +202,25 @@ test "a full queue drops the new mail and keeps the others, in order" {
     try std.testing.expectEqualStrings("A", rec.get(0).subject);
     try std.testing.expectEqualStrings("B", rec.get(1).subject);
     try std.testing.expectEqualStrings("C", rec.get(2).subject);
+}
+
+test "tryEnqueue says whether the mail was queued" {
+    var gate: Io.Semaphore = .{};
+    var rec: Recorder = .{ .gpa = std.testing.allocator, .io = std.testing.io, .gate = &gate };
+    defer rec.deinit();
+    var ob = try Outbox.init(std.testing.allocator, std.testing.io, rec.deliverer(), 1);
+    defer ob.deinit();
+    try ob.start();
+    try std.testing.expect(ob.tryEnqueue(sample(.confirm, "A")));
+    try rec.waitStarted(1); // the worker holds A, blocked on the gate: the queue itself is empty
+    try std.testing.expect(ob.tryEnqueue(sample(.confirm, "B")));
+    try std.testing.expect(!ob.tryEnqueue(sample(.confirm, "C"))); // no room
+    var bad = sample(.confirm, "D");
+    bad.to = "not an address";
+    try std.testing.expect(!ob.tryEnqueue(bad));
+    gate.post(std.testing.io);
+    gate.post(std.testing.io);
+    try rec.waitFor(2);
 }
 
 test "a failed delivery does not stop the next mail" {
