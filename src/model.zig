@@ -40,6 +40,25 @@ pub const ResetToken = struct {
     created: i64,
 };
 
+/// What a registration writes (2d spec, section 6). The account is made in one step: whether it is
+/// the first, and so an admin, is decided by the statement itself.
+pub const NewUser = struct {
+    name: []const u8,
+    email: []const u8,
+    apikey: []const u8,
+    /// The stored bcrypt hash.
+    password: []const u8,
+    /// 32 characters; kept only while the account is not confirmed.
+    confirmation_code: []const u8,
+    require_confirmation: bool,
+    require_approval: bool,
+    /// `Y-m-d H:i:s` in UTC, for `created_at` and `updated_at`.
+    now: []const u8,
+};
+
+/// What the statement made of it.
+pub const Registered = struct { id: u64, first: bool, enabled: bool, confirmed: bool };
+
 pub const Upload = struct {
     id: u64,
     user_id: u64,

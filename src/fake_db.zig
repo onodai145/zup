@@ -30,6 +30,10 @@ pub const FakeDb = struct {
     fail_replace_reset_once: ?anyerror = null,
     /// When set, another post takes the token just before the next resetPassword needs it.
     take_reset_token_once: bool = false,
+    /// When set, the next register fails with this error.
+    fail_register_once: ?anyerror = null,
+    /// When set, another post makes the name just before the next register does.
+    lose_race_once: bool = false,
     /// This many `updateApiKey` calls fail with DuplicateName first.
     duplicate_api_keys: u32 = 0,
     /// When set, `deleteUpload` fails with ConnectionLost after this many more deletions.
@@ -66,6 +70,10 @@ pub const FakeDb = struct {
         owns_password: bool = false,
         /// `apikey` was allocated by updateApiKey and is freed by deinit.
         owns_apikey: bool = false,
+        /// The code of an address that is not confirmed yet; empty when there is none.
+        confirmation_code: []const u8 = "",
+        /// `name`, `email` and `confirmation_code` were allocated by `register` and are freed by deinit.
+        owns_text: bool = false,
     };
     pub const Row = struct {
         id: u64,
@@ -93,6 +101,11 @@ pub const FakeDb = struct {
         for (self.logins.items) |r| {
             if (r.owns_password) self.gpa.free(r.password);
             if (r.owns_apikey) self.gpa.free(r.apikey);
+            if (r.owns_text) {
+                self.gpa.free(r.name);
+                self.gpa.free(r.email);
+                self.gpa.free(r.confirmation_code);
+            }
         }
         self.logins.deinit(self.gpa);
         for (self.prefs.items) |p| self.gpa.free(p.timezone);
@@ -237,6 +250,95 @@ pub const FakeDb = struct {
         try self.updatePassword(id, hash, now);
         for (self.logins.items) |*r| if (r.id == id) @memcpy(&r.remember_token, remember_token);
         self.removeResets(email);
+    }
+
+    pub fn nameTaken(self: *FakeDb, name: []const u8) !bool {
+        for (self.logins.items) |r| if (std.mem.eql(u8, r.name, name)) return true;
+        return false;
+    }
+
+    pub fn emailTaken(self: *FakeDb, email: []const u8) !bool {
+        for (self.logins.items) |r| if (std.mem.eql(u8, r.email, email)) return true;
+        return false;
+    }
+
+    pub fn codeTaken(self: *FakeDb, code: []const u8) !bool {
+        if (code.len == 0) return false;
+        for (self.logins.items) |r| if (std.mem.eql(u8, r.confirmation_code, code)) return true;
+        return false;
+    }
+
+    /// The account and its first-user rule, as the statement of the real database does them. A new
+    /// row is the last one of `logins`.
+    pub fn register(self: *FakeDb, n: model.NewUser) !model.Registered {
+        if (self.fail_register_once) |e| {
+            self.fail_register_once = null;
+            return e;
+        }
+        var next: u64 = 1;
+        for (self.logins.items) |r| next = @max(next, r.id + 1);
+        if (self.lose_race_once) {
+            self.lose_race_once = false;
+            // Someone else's post made the name an instant ago.
+            try self.addLogin(.{ .id = next, .name = n.name, .email = "other@example.net", .apikey = "OTHERKEY", .password = "x" });
+            return error.DuplicateName;
+        }
+        if (self.duplicate_api_keys > 0) {
+            self.duplicate_api_keys -= 1;
+            return error.DuplicateName;
+        }
+        for (self.logins.items) |r| {
+            if (std.mem.eql(u8, r.name, n.name) or std.mem.eql(u8, r.email, n.email) or std.mem.eql(u8, r.apikey, n.apikey))
+                return error.DuplicateName;
+        }
+        const first = self.logins.items.len == 0;
+        const confirmed = first or !n.require_confirmation;
+        const enabled = first or !n.require_approval;
+        const name = try self.gpa.dupe(u8, n.name);
+        errdefer self.gpa.free(name);
+        const email = try self.gpa.dupe(u8, n.email);
+        errdefer self.gpa.free(email);
+        const apikey = try self.gpa.dupe(u8, n.apikey);
+        errdefer self.gpa.free(apikey);
+        const pw = try self.gpa.dupe(u8, n.password);
+        errdefer self.gpa.free(pw);
+        const code = try self.gpa.dupe(u8, if (confirmed) "" else n.confirmation_code);
+        errdefer self.gpa.free(code);
+        try self.logins.append(self.gpa, .{
+            .id = next,
+            .name = name,
+            .email = email,
+            .apikey = apikey,
+            .password = pw,
+            .admin = first,
+            .enabled = enabled,
+            .confirmed = confirmed,
+            .confirmation_code = code,
+            .created = try secondsOf(n.now),
+            .owns_password = true,
+            .owns_apikey = true,
+            .owns_text = true,
+        });
+        return .{ .id = next, .first = first, .enabled = enabled, .confirmed = confirmed };
+    }
+
+    pub fn findUserByCode(self: *FakeDb, arena: std.mem.Allocator, code: []const u8) !?model.LoginUser {
+        if (code.len == 0) return null;
+        for (self.logins.items) |r| if (std.mem.eql(u8, r.confirmation_code, code)) return try loginUser(arena, r);
+        return null;
+    }
+
+    pub fn confirmUser(self: *FakeDb, id: u64, code: []const u8, now: []const u8) !bool {
+        _ = now;
+        if (code.len == 0) return false;
+        for (self.logins.items) |*r| {
+            if (r.id != id or !std.mem.eql(u8, r.confirmation_code, code)) continue;
+            r.confirmed = true;
+            if (r.owns_text) self.gpa.free(r.confirmation_code);
+            r.confirmation_code = "";
+            return true;
+        }
+        return false;
     }
 
     fn loginUser(arena: std.mem.Allocator, r: LoginRow) !model.LoginUser {
@@ -562,6 +664,11 @@ pub const FakeDb = struct {
         if (!writable(actor_id, r)) return false;
         if (r.owns_password) self.gpa.free(r.password);
         if (r.owns_apikey) self.gpa.free(r.apikey);
+        if (r.owns_text) {
+            self.gpa.free(r.name);
+            self.gpa.free(r.email);
+            self.gpa.free(r.confirmation_code);
+        }
         _ = self.logins.orderedRemove(index);
         // The foreign keys: preferences and uploads go with the user.
         var i: usize = 0;
@@ -738,4 +845,25 @@ test "reset tokens: one per address, found by its hash, gone with the address" {
     try db.deleteResetTokens("a@example.com");
     try std.testing.expect((try db.findResetToken(a, "h3")) == null);
     try std.testing.expectEqualStrings("b@example.com", (try db.findResetToken(a, "h2")).?.email);
+}
+
+test "register and confirm follow the rules of the statement" {
+    var db = FakeDb.init(std.testing.allocator);
+    defer db.deinit();
+    const code: *const [32]u8 = &@as([32]u8, @splat('C'));
+    const base: model.NewUser = .{ .name = "first", .email = "first@example.com", .apikey = "K1", .password = "x", .confirmation_code = code, .require_confirmation = true, .require_approval = true, .now = "2026-12-23 01:02:03" };
+    const first = try db.register(base);
+    try std.testing.expect(first.first and first.enabled and first.confirmed);
+    var second_in = base;
+    second_in.name = "second";
+    second_in.email = "second@example.com";
+    second_in.apikey = "K2";
+    const second = try db.register(second_in);
+    try std.testing.expect(!second.first and !second.enabled and !second.confirmed);
+    try std.testing.expect(try db.codeTaken(code));
+    try std.testing.expectError(error.DuplicateName, db.register(second_in));
+    try std.testing.expect(!try db.confirmUser(second.id, &@as([32]u8, @splat('D')), "2026-12-23 02:00:00"));
+    try std.testing.expect(try db.confirmUser(second.id, code, "2026-12-23 02:00:00"));
+    try std.testing.expect(!try db.confirmUser(second.id, code, "2026-12-23 02:00:00"));
+    try std.testing.expect(!try db.codeTaken(code));
 }

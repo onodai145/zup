@@ -99,7 +99,7 @@ test "users: updatePassword writes the hash and the time, and zup may change not
 
     // least privilege (spec 2a, section 4): the grant is for two columns of users
     try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET admin = 1 WHERE id = 3"));
-    try testing.expectError(error.QueryFailed, db.execRaw("INSERT INTO users (name, email, apikey, password) VALUES ('n', 'n@example.com', 'KEYN', 'x')"));
+    try testing.expectError(error.QueryFailed, db.execRaw("INSERT INTO users (name, email, apikey, password, banned) VALUES ('n', 'n@example.com', 'KEYN', 'x', 1)"));
 }
 
 test "uploads: stats, the list's order, lookup by owner, deletion and batches" {
@@ -326,8 +326,8 @@ test "least privilege: zup cannot modify users or drop tables" {
     var db = try connectAs("zup", "zup-test-pw");
     defer db.deinit();
     try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET admin = 1"));
-    try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET enabled = 1"));
-    try testing.expectError(error.QueryFailed, db.execRaw("INSERT INTO users (name, email, apikey, password) VALUES ('n', 'n@example.com', 'KEYN', 'x')"));
+    try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET email = 'x@example.com'"));
+    try testing.expectError(error.QueryFailed, db.execRaw("INSERT INTO users (name, email, apikey, password, banned) VALUES ('n', 'n@example.com', 'KEYN', 'x', 1)"));
     try testing.expectError(error.QueryFailed, db.execRaw("DELETE FROM preferences"));
     try testing.expectError(error.QueryFailed, db.execRaw("DROP TABLE uploads"));
 }
@@ -586,4 +586,152 @@ test "users: a reset takes its token, writes the password and a new remember tok
     try root.execRaw("UPDATE users SET name = CONCAT(name, '-old') WHERE remember_token = 'old'");
     try testing.expectEqualStrings("owner-new", (try db.findUserById(a, 1)).?.name);
     try testing.expectEqualStrings("banned-old", (try db.findUserById(a, 2)).?.name);
+}
+
+fn newUser(name: []const u8, email: []const u8, apikey: []const u8, code: []const u8, confirmation: bool, approval: bool) model.NewUser {
+    return .{
+        .name = name,
+        .email = email,
+        .apikey = apikey,
+        .password = "$2y$10$.Os16OwYO6hly9lNKkns4.jrTGpjCc2LKjMezdvqxgUAMQpKXb1D6",
+        .confirmation_code = code,
+        .require_confirmation = confirmation,
+        .require_approval = approval,
+        .now = "2026-12-23 01:02:03",
+    };
+}
+
+test "register: the first account is an admin, confirmed and enabled; later ones wait as the flags say" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    try root.execRaw("DELETE FROM users");
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const code1 = repeated("1", 32);
+    const first = try db.register(newUser("first", "first@example.com", "KEYFIRST", code1, true, true));
+    try testing.expect(first.first and first.enabled and first.confirmed);
+    const row = (try db.findUserById(a, first.id)).?;
+    try testing.expect(row.admin and row.enabled and row.confirmed and !row.banned);
+    try testing.expect((try db.findUserByCode(a, code1)) == null); // confirmed: no code is kept
+
+    const code2 = repeated("2", 32);
+    const second = try db.register(newUser("second", "second@example.com", "KEYSECOND", code2, true, true));
+    try testing.expect(!second.first and !second.enabled and !second.confirmed);
+    const waiting = (try db.findUserByCode(a, code2)).?;
+    try testing.expectEqualStrings("second", waiting.name);
+    try testing.expect(!waiting.admin and !waiting.enabled and !waiting.confirmed);
+
+    // nothing wanted: confirmed and enabled at once, and no code kept
+    const code3 = repeated("3", 32);
+    const third = try db.register(newUser("third", "third@example.com", "KEYTHIRD", code3, false, false));
+    try testing.expect(!third.first and third.enabled and third.confirmed);
+    try testing.expect((try db.findUserByCode(a, code3)) == null);
+    // only the approval wanted
+    const fourth = try db.register(newUser("fourth", "fourth@example.com", "KEYFOURTH", repeated("4", 32), false, true));
+    try testing.expect(fourth.confirmed and !fourth.enabled);
+
+    // the preferences row comes with it, with the defaults
+    const prefs = (try db.findPreferences(a, second.id)).?;
+    try testing.expectEqualStrings("UTC", prefs.timezone);
+    try testing.expectEqual(@as(i64, 6), prefs.pagination_items);
+}
+
+test "register: a taken name, address or key is DuplicateName and leaves nothing behind" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+
+    try testing.expectError(error.DuplicateName, db.register(newUser("owner", "new@example.com", "KEYNEW1", repeated("5", 32), true, true)));
+    try testing.expectError(error.DuplicateName, db.register(newUser("new", "o@example.com", "KEYNEW2", repeated("5", 32), true, true)));
+    try testing.expectError(error.DuplicateName, db.register(newUser("new", "new@example.com", "KEY1", repeated("5", 32), true, true)));
+    try testing.expect(!try db.nameTaken("new"));
+    try testing.expect(!try db.emailTaken("new@example.com"));
+    // utf8_bin: names and addresses are matched exactly
+    try testing.expect(try db.nameTaken("owner"));
+    try testing.expect(!try db.nameTaken("Owner"));
+    try testing.expect(try db.emailTaken("o@example.com"));
+    try testing.expect(!try db.emailTaken("O@example.com"));
+    try testing.expect(!try db.codeTaken(repeated("5", 32)));
+    _ = try db.register(newUser("new", "new@example.com", "KEYNEW", repeated("5", 32), true, true));
+    try testing.expect(try db.codeTaken(repeated("5", 32)));
+    try testing.expect(!try db.codeTaken(repeated("6", 32)));
+}
+
+test "confirm: the code is used once, and only the matching row changes" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const code = repeated("A", 32);
+    const made = try db.register(newUser("later", "later@example.com", "KEYLATER", code, true, true));
+    const other = try db.register(newUser("other", "other@example.com", "KEYOTHER", repeated("B", 32), true, true));
+    try testing.expect(!try db.confirmUser(made.id, repeated("a", 32), "2026-12-23 02:00:00")); // utf8_bin: not the same code
+    try testing.expect(!try db.confirmUser(other.id, code, "2026-12-23 02:00:00")); // another account's id
+    try testing.expect(try db.confirmUser(made.id, code, "2026-12-23 02:00:00"));
+    try testing.expect(!try db.confirmUser(made.id, code, "2026-12-23 02:00:00")); // the second press
+    const row = (try db.findUserById(a, made.id)).?;
+    try testing.expect(row.confirmed and !row.enabled);
+    try testing.expect((try db.findUserByCode(a, code)) == null);
+    try testing.expect(!(try db.findUserById(a, other.id)).?.confirmed);
+}
+
+test "register: two posts into an empty table never make two admins" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const Racer = struct {
+        fn run(d: *mysql.Db, name: []const u8, email: []const u8, key: []const u8, code: []const u8, ready: *std.atomic.Value(u8)) void {
+            // Both are here before either goes on.
+            _ = ready.fetchAdd(1, .acq_rel);
+            while (ready.load(.acquire) < 2) std.atomic.spinLoopHint();
+            // One of the two may lose to a deadlock: the person registers again from the error page.
+            _ = d.register(newUser(name, email, key, code, true, true)) catch return;
+        }
+    };
+
+    var db = try connectAs("zup", "zup-test-pw"); // two pooled connections: one per racer
+    defer db.deinit();
+    for (0..20) |_| {
+        try root.execRaw("DELETE FROM users");
+        var ready: std.atomic.Value(u8) = .init(0);
+        var group: std.Io.Group = .init;
+        try group.concurrent(testing.io, Racer.run, .{ &db, "ra", "ra@example.com", "KEYRA", repeated("7", 32), &ready });
+        try group.concurrent(testing.io, Racer.run, .{ &db, "rb", "rb@example.com", "KEYRB", repeated("8", 32), &ready });
+        try group.await(testing.io);
+        const rows = try db.listAccounts(a, .{ .require_confirmed = false, .require_enabled = false }, 10, 0);
+        var admins: usize = 0;
+        for (rows) |r| {
+            if (r.admin) admins += 1;
+        }
+        try testing.expect(admins <= 1);
+        try testing.expect(rows.len >= 1); // someone got in
+    }
+}
+
+test "register: the columns granted are the only ones zup may write when it makes an account" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    try testing.expectError(error.QueryFailed, db.execRaw("INSERT INTO users (name, email, apikey, password, banned) VALUES ('n', 'n@example.com', 'KEYN', 'x', 1)"));
+    try testing.expectError(error.QueryFailed, db.execRaw("INSERT INTO users (name, email, apikey, password, remember_token) VALUES ('n', 'n@example.com', 'KEYN', 'x', 'r')"));
+    try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET admin = 1 WHERE id = 2"));
+    try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET banned = 0, email = 'x@example.com' WHERE id = 2"));
 }

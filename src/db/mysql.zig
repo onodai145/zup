@@ -193,6 +193,24 @@ pub const Db = struct {
     pub fn resetPassword(self: *Db, id: u64, email: []const u8, token_hash: []const u8, hash: []const u8, remember_token: []const u8, now: []const u8) !void {
         return self.run(resetPasswordOp, .{ id, email, token_hash, hash, remember_token, now });
     }
+    pub fn nameTaken(self: *Db, name: []const u8) !bool {
+        return self.run(existsOp, .{ "SELECT 1 FROM users WHERE name = ? LIMIT 1", name });
+    }
+    pub fn emailTaken(self: *Db, email: []const u8) !bool {
+        return self.run(existsOp, .{ "SELECT 1 FROM users WHERE email = ? LIMIT 1", email });
+    }
+    pub fn codeTaken(self: *Db, code: []const u8) !bool {
+        return self.run(existsOp, .{ "SELECT 1 FROM users WHERE confirmation_code = ? LIMIT 1", code });
+    }
+    pub fn register(self: *Db, n: model.NewUser) !model.Registered {
+        return self.run(registerOp, .{n});
+    }
+    pub fn findUserByCode(self: *Db, arena: std.mem.Allocator, code: []const u8) !?model.LoginUser {
+        return self.run(findLoginUserOp, .{ arena, LoginKey{ .code = code } });
+    }
+    pub fn confirmUser(self: *Db, id: u64, code: []const u8, now: []const u8) !bool {
+        return self.run(confirmUserOp, .{ id, code, now });
+    }
     pub fn sumUserUploadSize(self: *Db, user_id: u64) !u64 {
         return self.run(sumUserUploadSizeOp, .{user_id});
     }
@@ -310,6 +328,9 @@ const Stmt = struct {
     fn affected(self: Stmt) u64 {
         return c.mysql_stmt_affected_rows(self.s);
     }
+    fn insertId(self: Stmt) u64 {
+        return c.mysql_stmt_insert_id(self.s);
+    }
 };
 
 fn classify(errno: c_uint) Error {
@@ -391,7 +412,7 @@ fn findUserByApiKeyOp(conn: *c.MYSQL, key: []const u8) Error!?model.User {
     return .{ .id = id, .admin = admin != 0, .enabled = enabled != 0, .banned = banned != 0, .confirmed = confirmed != 0 };
 }
 
-const LoginKey = union(enum) { email: []const u8, id: u64 };
+const LoginKey = union(enum) { email: []const u8, id: u64, code: []const u8 };
 
 /// `users.name` / `email` / `password` are varchar(255): up to 1020 bytes, buffers of 1100 as for original_name.
 fn findLoginUserOp(conn: *c.MYSQL, arena: std.mem.Allocator, key: LoginKey) Error!?model.LoginUser {
@@ -399,6 +420,7 @@ fn findLoginUserOp(conn: *c.MYSQL, arena: std.mem.Allocator, key: LoginKey) Erro
     const st = try Stmt.open(conn, switch (key) {
         .email => base ++ "email = ? LIMIT 1",
         .id => base ++ "id = ? LIMIT 1",
+        .code => base ++ "confirmation_code = ? LIMIT 1",
     });
     defer st.close();
     var email_len: c_ulong = undefined;
@@ -406,6 +428,7 @@ fn findLoginUserOp(conn: *c.MYSQL, arena: std.mem.Allocator, key: LoginKey) Erro
     var params: [1]c.MYSQL_BIND = undefined;
     switch (key) {
         .email => |e| inStr(&params[0], e, &email_len),
+        .code => |code| inStr(&params[0], code, &email_len),
         .id => |i| {
             id_in = i;
             inU64(&params[0], &id_in);
@@ -546,6 +569,100 @@ fn resetPasswordOp(conn: *c.MYSQL, id_in: u64, email: []const u8, token_hash: []
         try st.execute(&params);
     }
     try execRawOp(conn, "COMMIT");
+}
+
+/// Does a row match? `sql` takes one text parameter.
+fn existsOp(conn: *c.MYSQL, sql: []const u8, value: []const u8) Error!bool {
+    const st = try Stmt.open(conn, sql);
+    defer st.close();
+    var l: c_ulong = undefined;
+    var params: [1]c.MYSQL_BIND = undefined;
+    inStr(&params[0], value, &l);
+    try st.execute(&params);
+    var one: i64 = 0;
+    var res: [1]c.MYSQL_BIND = undefined;
+    bindI64(&res[0], &one);
+    try st.bindResult(&res);
+    return try st.fetch();
+}
+
+/// The account and its preferences row, in one transaction (2d spec, section 6.2). Whether this is
+/// the first account is decided inside the INSERT, from the table itself: the first is an admin,
+/// confirmed and enabled, and keeps no confirmation code. `DuplicateName`: the name, the address
+/// or the key exists (the caller finds out which). Whatever fails leaves nothing.
+fn registerOp(conn: *c.MYSQL, n: model.NewUser) Error!model.Registered {
+    try execRawOp(conn, "START TRANSACTION");
+    errdefer _ = c.mysql_real_query(conn, "ROLLBACK", 8);
+    var id: u64 = 0;
+    {
+        const st = try Stmt.open(conn, "INSERT INTO users (name, email, apikey, password, admin, enabled, confirmed, confirmation_code, created_at, updated_at) " ++
+            "SELECT ?, ?, ?, ?, f.is_first, f.is_first OR ? = 0, f.is_first OR ? = 0, IF(f.is_first OR ? = 0, NULL, ?), ?, ? " ++
+            "FROM (SELECT NOT EXISTS (SELECT 1 FROM users) AS is_first) AS f");
+        defer st.close();
+        var approval: u64 = @intFromBool(n.require_approval);
+        var confirmation: u64 = @intFromBool(n.require_confirmation);
+        var confirmation_again: u64 = confirmation;
+        var lens: [7]c_ulong = undefined;
+        var params: [10]c.MYSQL_BIND = undefined;
+        inStr(&params[0], n.name, &lens[0]);
+        inStr(&params[1], n.email, &lens[1]);
+        inStr(&params[2], n.apikey, &lens[2]);
+        inStr(&params[3], n.password, &lens[3]);
+        inU64(&params[4], &approval);
+        inU64(&params[5], &confirmation);
+        inU64(&params[6], &confirmation_again);
+        inStr(&params[7], n.confirmation_code, &lens[4]);
+        inStr(&params[8], n.now, &lens[5]);
+        inStr(&params[9], n.now, &lens[6]);
+        try st.execute(&params);
+        id = st.insertId();
+    }
+    {
+        const st = try Stmt.open(conn, "INSERT INTO preferences (user_id, created_at, updated_at) VALUES (?, ?, ?)");
+        defer st.close();
+        var l1: c_ulong = undefined;
+        var l2: c_ulong = undefined;
+        var params: [3]c.MYSQL_BIND = undefined;
+        inU64(&params[0], &id);
+        inStr(&params[1], n.now, &l1);
+        inStr(&params[2], n.now, &l2);
+        try st.execute(&params);
+    }
+    var admin: i8 = 0;
+    var enabled: i8 = 0;
+    var confirmed: i8 = 0;
+    {
+        const st = try Stmt.open(conn, "SELECT admin, enabled, confirmed FROM users WHERE id = ?");
+        defer st.close();
+        var params: [1]c.MYSQL_BIND = undefined;
+        inU64(&params[0], &id);
+        try st.execute(&params);
+        var res: [3]c.MYSQL_BIND = undefined;
+        outBool(&res[0], &admin);
+        outBool(&res[1], &enabled);
+        outBool(&res[2], &confirmed);
+        try st.bindResult(&res);
+        if (!try st.fetch()) return error.QueryFailed;
+    }
+    try execRawOp(conn, "COMMIT");
+    return .{ .id = id, .first = admin != 0, .enabled = enabled != 0, .confirmed = confirmed != 0 };
+}
+
+/// The address is confirmed, and the code is spent: only the row that holds this code changes,
+/// so the second press finds nothing.
+fn confirmUserOp(conn: *c.MYSQL, id_in: u64, code: []const u8, now: []const u8) Error!bool {
+    const st = try Stmt.open(conn, "UPDATE users SET confirmed = 1, confirmation_code = NULL, updated_at = ? " ++
+        "WHERE id = ? AND confirmation_code = ?");
+    defer st.close();
+    var id = id_in;
+    var l1: c_ulong = undefined;
+    var l2: c_ulong = undefined;
+    var params: [3]c.MYSQL_BIND = undefined;
+    inStr(&params[0], now, &l1);
+    inU64(&params[1], &id);
+    inStr(&params[2], code, &l2);
+    try st.execute(&params);
+    return st.affected() > 0;
 }
 
 fn sumUserUploadSizeOp(conn: *c.MYSQL, user_id_in: u64) Error!u64 {

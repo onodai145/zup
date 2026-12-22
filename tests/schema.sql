@@ -78,3 +78,7 @@ GRANT DELETE ON upste.users TO 'zup'@'%';
 GRANT SELECT, INSERT, DELETE ON upste.password_resets TO 'zup'@'%';
 -- ...and the new password comes with a new remember token, so PHP's "Remember Me" cookies end too.
 GRANT UPDATE (remember_token) ON upste.users TO 'zup'@'%';
+
+-- Web UI (spec 2d): registration, the confirmation of an address, and the approval of an account.
+GRANT INSERT (name, email, apikey, password, admin, enabled, confirmed, confirmation_code, created_at, updated_at) ON upste.users TO 'zup'@'%';
+GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'%';
