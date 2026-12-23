@@ -146,10 +146,27 @@ fn stripJpeg(gpa: Allocator, r: *Io.Reader, w: *Io.Writer) Error!void {
             continue;
         }
 
+        if (m == 0xE0 and std.mem.startsWith(u8, head, "JFIF\x00")) {
+            // Only the 14-byte header stays (version, density, and a thumbnail size of 0 x 0): a
+            // thumbnail or any other bytes after it are picture data of a second kind, or not
+            // picture data at all. A segment too short to be a JFIF header is dropped.
+            if (payload >= 14) {
+                var header: [14]u8 = undefined;
+                r.readSliceAll(&header) catch |e| return readErr(e);
+                header[12] = 0;
+                header[13] = 0;
+                try w.writeAll(&.{ 0xFF, 0xE0, 0x00, 0x10 });
+                try w.writeAll(&header);
+                try skipN(r, payload - 14);
+            } else {
+                try skipN(r, payload);
+            }
+            continue;
+        }
+
         const keep = switch (m) {
             0xC0...0xC7, 0xC9...0xCF => true, // SOFn, DHT (C4), DAC (CC)
             0xDB, 0xDC, 0xDD, 0xDA => true, // DQT, DNL, DRI, SOS
-            0xE0 => std.mem.startsWith(u8, head, "JFIF\x00"),
             0xE2 => std.mem.startsWith(u8, head, "ICC_PROFILE\x00"),
             0xEE => std.mem.startsWith(u8, head, "Adobe"),
             else => false,
@@ -175,15 +192,14 @@ fn stripJpeg(gpa: Allocator, r: *Io.Reader, w: *Io.Writer) Error!void {
     }
 }
 
-/// The marker code after the next `FF`; extra `FF` fill bytes are skipped.
+/// The marker code after the next `FF`. Bytes before it are skipped and not copied (libjpeg does
+/// the same: "extraneous bytes before marker"), and so are extra `FF` fill bytes and `FF 00`.
 fn jpegMarker(r: *Io.Reader) Error!u8 {
-    var b = r.takeByte() catch |e| return readErr(e);
-    if (b != 0xFF) return error.Malformed;
     while (true) {
-        b = r.takeByte() catch |e| return readErr(e);
-        if (b == 0xFF) continue;
-        if (b == 0x00) return error.Malformed;
-        return b;
+        var b = r.takeByte() catch |e| return readErr(e);
+        if (b != 0xFF) continue;
+        while (b == 0xFF) b = r.takeByte() catch |e| return readErr(e);
+        if (b != 0x00) return b;
     }
 }
 
@@ -218,6 +234,7 @@ fn copyScan(r: *Io.Reader, w: *Io.Writer) Error!void {
 const png_kept = [_][]const u8{
     "IHDR", "PLTE", "IDAT", "IEND", "tRNS", "gAMA", "cHRM", "sRGB",
     "iCCP", "sBIT", "bKGD", "pHYs", "hIST", "acTL", "fcTL", "fdAT",
+    "cICP", "mDCV", "cLLI", // PNG 3rd edition: colour description and HDR levels
 };
 
 /// Chunks that carry the picture or its colours stay; text, time, EXIF and unknown ancillary
@@ -385,6 +402,16 @@ fn seg(list: *List, marker: u8, payload: []const u8) !void {
 }
 
 const jpeg_scan = [_]u8{ 0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD0, 0x56, 0x78 }; // FF00 stuffing and RST0
+
+/// The parts after the APPn segments: DQT, SOF0, DHT, one scan, EOI.
+fn jpegTail(list: *List) !void {
+    try seg(list, 0xDB, "\x00\x07\x07\x07\x07");
+    try seg(list, 0xC0, "\x08\x00\x10\x00\x10\x01\x01\x11\x00");
+    try seg(list, 0xC4, "\x00\x01\x02\x03");
+    try seg(list, 0xDA, "\x01\x01\x00\x00\x3F\x00");
+    try list.appendSlice(A, &jpeg_scan);
+    try list.appendSlice(A, &.{ 0xFF, 0xD9 });
+}
 
 /// A JPEG made of the parts that must survive, with `exif` (a whole APP1 payload) right after
 /// SOI when given, and with metadata segments and trailing bytes when `junk`.
@@ -606,6 +633,50 @@ test "jpeg: a failing output is WriteFailed, not a bad image" {
     try testing.expectError(error.WriteFailed, strip(A, .jpeg, &r, &w));
 }
 
+test "jpeg: only the 14-byte JFIF header stays: a thumbnail and anything after it go" {
+    // JFIF 1.02, 72 dpi, with a 2x1 thumbnail (6 bytes) and text after it.
+    const fat = "JFIF\x00\x01\x02\x01\x00\x48\x00\x48\x02\x01" ++ "\x01\x02\x03\x04\x05\x06" ++ "GPS 10.0N 20.0E secret";
+    const thin = "JFIF\x00\x01\x02\x01\x00\x48\x00\x48\x00\x00";
+    var input: List = .empty;
+    defer input.deinit(A);
+    var expected: List = .empty;
+    defer expected.deinit(A);
+    for ([_]*List{ &input, &expected }, [_][]const u8{ fat, thin }) |list, payload| {
+        try list.appendSlice(A, &.{ 0xFF, 0xD8 });
+        try seg(list, 0xE0, payload);
+        try jpegTail(list);
+    }
+    try expectStripped(.jpeg, input.items, expected.items);
+}
+
+test "jpeg: a JFIF segment too short to be one is dropped" {
+    var input: List = .empty;
+    defer input.deinit(A);
+    var expected: List = .empty;
+    defer expected.deinit(A);
+    try input.appendSlice(A, &.{ 0xFF, 0xD8 });
+    try seg(&input, 0xE0, "JFIF\x00\x01\x02");
+    try jpegTail(&input);
+    try expected.appendSlice(A, &.{ 0xFF, 0xD8 });
+    try jpegTail(&expected);
+    try expectStripped(.jpeg, input.items, expected.items);
+}
+
+test "jpeg: bytes between segments are skipped, as libjpeg does, and not copied" {
+    var input: List = .empty;
+    defer input.deinit(A);
+    var expected: List = .empty;
+    defer expected.deinit(A);
+    try input.appendSlice(A, &.{ 0xFF, 0xD8 });
+    try expected.appendSlice(A, &.{ 0xFF, 0xD8 });
+    try seg(&input, 0xE0, "JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+    try seg(&expected, 0xE0, "JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+    try input.appendSlice(A, "\x00\x00GPS-in-the-gap\xFF\x00\x42");
+    try jpegTail(&input);
+    try jpegTail(&expected);
+    try expectStripped(.jpeg, input.items, expected.items);
+}
+
 // ---- PNG tests ----------------------------------------------------------------------
 
 /// Appends one chunk with a correct CRC.
@@ -632,6 +703,10 @@ fn buildPng(list: *List, exif: ?[]const u8, junk: bool) !void {
     try chunk(list, "IHDR", png_ihdr);
     if (exif) |d| try chunk(list, "eXIf", d);
     try chunk(list, "gAMA", "\x00\x01\x86\xA0");
+    try chunk(list, "cICP", "\x09\x10\x00\x01"); // PNG 3rd edition colour description
+    try chunk(list, "mDCV", "0123456789abcdef01234567");
+    try chunk(list, "cLLI", "\x00\x00\x27\x10\x00\x00\x03\xE8");
+    try chunk(list, "acTL", "\x00\x00\x00\x02\x00\x00\x00\x00"); // APNG: two frames, loop forever
     if (junk) {
         try chunk(list, "tEXt", "Comment\x00taken at the secret place");
         try chunk(list, "zTXt", "Title\x00\x00xx");
@@ -642,8 +717,10 @@ fn buildPng(list: *List, exif: ?[]const u8, junk: bool) !void {
     }
     try chunk(list, "iCCP", "icc\x00\x00xx");
     try chunk(list, "pHYs", "\x00\x00\x0E\xC4\x00\x00\x0E\xC4\x01");
+    try chunk(list, "fcTL", "\x00\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x0A\x00\x00");
     try chunk(list, "IDAT", "\x78\x9C\x01\x02\x03");
     try chunk(list, "IDAT", "\x04\x05");
+    try chunk(list, "fdAT", "\x00\x00\x00\x01\x06\x07");
     try chunk(list, "IEND", "");
     if (junk) try list.appendSlice(A, "TRAILER-after-IEND");
 }
@@ -776,7 +853,7 @@ test "png: a failing output is WriteFailed, not a bad image" {
 
 // ---- real files ---------------------------------------------------------------------
 // `testdata/` holds a 32x32 picture written by Pillow with a fake camera name, GPS position,
-// comment and author, and Orientation 6.
+// comment, author, XMP packet and ICC profile, and Orientation 6.
 
 test "a real JPEG loses its camera data and keeps its picture data byte for byte" {
     const input = @embedFile("testdata/exif-gps.jpg");
@@ -787,6 +864,12 @@ test "a real JPEG loses its camera data and keeps its picture data byte for byte
     try testing.expect(o.len < input.len);
     try testing.expect(std.mem.indexOf(u8, o, "zup-test-camera") == null);
     try testing.expect(std.mem.indexOf(u8, o, "secret comment") == null);
+    // The file also carries an XMP packet, which goes, and an ICC profile, which stays.
+    try testing.expect(std.mem.indexOf(u8, input, "secret-xmp") != null);
+    try testing.expect(std.mem.indexOf(u8, o, "secret-xmp") == null);
+    try testing.expect(std.mem.indexOf(u8, o, "ns.adobe.com/xap") == null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, input, "ICC_PROFILE\x00"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, o, "ICC_PROFILE\x00"));
     // The scan is everything from the last SOS marker to EOI: `FF DA` cannot occur inside entropy-coded data.
     const sos_in = std.mem.lastIndexOf(u8, input, "\xFF\xDA").?;
     const sos_out = std.mem.lastIndexOf(u8, o, "\xFF\xDA").?;
@@ -804,9 +887,13 @@ test "a real PNG loses its text and EXIF chunks and keeps its picture data byte 
     try run(.png, input, &out);
     const o = out.written();
     try testing.expect(o.len < input.len);
-    for ([_][]const u8{ "tEXt", "zup-test-author", "secret comment", "zup-test-camera" }) |gone| {
+    for ([_][]const u8{ "tEXt", "zup-test-author", "secret comment", "zup-test-camera", "iTXt", "secret-xmp" }) |gone| {
         try testing.expect(std.mem.indexOf(u8, o, gone) == null);
     }
+    // An iTXt chunk with an XMP packet went; the ICC profile (iCCP) stays.
+    try testing.expect(std.mem.indexOf(u8, input, "iTXt") != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, input, "iCCP"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, o, "iCCP"));
     // From the first IDAT chunk (its length is the 4 bytes before the type) to the end nothing changes.
     const idat_in = std.mem.indexOf(u8, input, "IDAT").? - 4;
     const idat_out = std.mem.indexOf(u8, o, "IDAT").? - 4;
