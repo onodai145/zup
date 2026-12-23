@@ -7,6 +7,7 @@ comptime {
     _ = @import("format.zig");
     _ = @import("image/runner.zig");
     _ = @import("image/sandbox.zig");
+    _ = @import("image/selftest.zig");
     _ = @import("image/strip.zig");
     _ = @import("image/thumb.zig");
     _ = @import("json.zig");
