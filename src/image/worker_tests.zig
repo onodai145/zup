@@ -263,3 +263,46 @@ test "the same picture always gives the same thumbnail" {
 }
 
 // ---- the sandbox -----------------------------------------------------------------------------------
+
+fn probe(mode: []const u8, action: []const u8) !Run {
+    return spawn(&.{ options.probe_path, mode, action }, "");
+}
+
+test "the sandbox kills the process at once for what the worker never does" {
+    for ([_][]const u8{ "open", "socket", "fork", "clone", "execve", "kill", "ptrace" }) |action| {
+        // The same action, unconfined, goes through: the sandbox is what stops it.
+        const free = try probe("unconfined", action);
+        defer free.deinit();
+        try testing.expect(free.term == .exited and free.term.exited == 0);
+        const r = try probe("confined", action);
+        defer r.deinit();
+        // SECCOMP_RET_KILL_PROCESS ends the process with SIGSYS, not SIGKILL.
+        try testing.expect(r.term == .signal);
+        try testing.expectEqual(std.posix.SIG.SYS, r.term.signal);
+    }
+}
+
+test "a process that asks for nothing is let alone by the sandbox" {
+    const r = try probe("confined", "nothing");
+    defer r.deinit();
+    try testing.expect(r.term == .exited and r.term.exited == 0);
+}
+
+test "a process without a sandbox can write to a descriptor it inherited, a sandboxed one cannot" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(dir);
+    const file = try std.fmt.allocPrint(gpa, "{s}/fd3", .{dir});
+    defer gpa.free(file);
+    const script = try std.fmt.allocPrint(gpa, "exec \"$0\" \"$@\" 3>'{s}'", .{file});
+    defer gpa.free(script);
+    for ([_]struct { mode: []const u8, bytes: u64 }{ .{ .mode = "unconfined", .bytes = 1 }, .{ .mode = "confined", .bytes = 0 } }) |c| {
+        tmp.dir.deleteFile(testing.io, "fd3") catch {};
+        const r = try spawn(&.{ "/bin/sh", "-c", script, options.probe_path, c.mode, "write3" }, "");
+        defer r.deinit();
+        try testing.expect(r.term == .exited and r.term.exited == 0);
+        const st = try tmp.dir.statFile(testing.io, "fd3", .{});
+        try testing.expectEqual(c.bytes, st.size);
+    }
+}
