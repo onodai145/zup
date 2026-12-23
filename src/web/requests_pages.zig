@@ -32,7 +32,7 @@ pub fn list(arena: std.mem.Allocator, ctx: pages.Ctx, v: ListView) pages.Error![
     if (v.rows.len == 0) {
         try h.raw("<p>No pending requests.</p>\n");
     } else {
-        try h.raw("<div class=\"overflow-auto\"><table class=\"users\">\n");
+        try h.raw("<div class=\"overflow-auto\"><table class=\"users requests\">\n");
         try h.raw("<thead><tr><th>Name</th><th>Email</th><th>Registered</th><th></th></tr></thead>\n<tbody>\n");
         for (v.rows) |r| {
             try h.raw("<tr><td class=\"name\">");
@@ -91,6 +91,7 @@ test "the pages escape what they show, and the forms post below the prefix" {
     try std.testing.expect(std.mem.indexOf(u8, html, "<b>n") == null);
     try std.testing.expect(std.mem.indexOf(u8, html, "&lt;b&gt;n") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "u&amp;v@example.com") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<table class=\"users requests\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "action=\"/z/a/users/8/accept\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "name=\"csrf\" value=\"TOKEN\"") != null);
     const ask = try confirmReject(a, ctx, .{ .signed = me, .id = 8, .name = "<i>n", .email = "u@example.com" });

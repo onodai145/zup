@@ -36,6 +36,8 @@ pub const FakeDb = struct {
     lose_race_once: bool = false,
     /// When set, another press of the same link confirms the account just before the next confirmUser does.
     lose_confirm_once: bool = false,
+    /// When set, an admin bans the account just after the next confirmUser changes it.
+    ban_after_confirm_once: bool = false,
     /// This many `updateApiKey` calls fail with DuplicateName first.
     duplicate_api_keys: u32 = 0,
     /// When set, `deleteUpload` fails with ConnectionLost after this many more deletions.
@@ -349,6 +351,10 @@ pub const FakeDb = struct {
             r.confirmed = true;
             if (r.owns_text) self.gpa.free(r.confirmation_code);
             r.confirmation_code = "";
+            if (self.ban_after_confirm_once) {
+                self.ban_after_confirm_once = false;
+                r.banned = true;
+            }
             return true;
         }
         return false;

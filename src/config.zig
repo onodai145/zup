@@ -116,6 +116,8 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
     const owner_name = try parseText(arena, lookup.get("OWNER_NAME"), "Me", 1, 255);
     const owner_email = try parseText(arena, lookup.get("OWNER_EMAIL"), "me@example.com", 1, 255);
     const mail = try parseMail(arena, lookup);
+    // With mail on, the owner is told of every registration: an address nobody can send to would drop them all.
+    if (mail.settings != null and !mail_message.validAddress(owner_email)) return error.InvalidSetting;
     const owner_gpg = blk: {
         const v = lookup.get("OWNER_GPG") orelse break :blk "";
         if (v.len == 0 or isNull(v)) break :blk "";
@@ -485,6 +487,20 @@ test "mail settings: off by default, on with APP_URL and MAIL_HOST together" {
     try std.testing.expectEqualStrings("zup", full.mail.?.username);
     try std.testing.expectEqualStrings("p#ss word", full.mail.?.password);
     try std.testing.expectEqualStrings("/etc/zup/ca.pem", full.mail.?.ca_file);
+}
+
+test "mail settings: an OWNER_EMAIL that is not an address stops the start when mail is on, and is left alone when it is off" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const on = "APP_URL=https://files.example.com\nMAIL_HOST=smtp.example.com\nMAIL_FROM=noreply@example.com\n";
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, on ++ "OWNER_EMAIL=not an address\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, on ++ "OWNER_EMAIL=owner@\n"));
+    const ok = try loadWith(arena, on ++ "OWNER_EMAIL=owner@example.com\n");
+    try std.testing.expectEqualStrings("owner@example.com", ok.owner_email);
+    // no mail, no notices: nothing to check (the value is only shown on the pages)
+    const off = try loadWith(arena, "OWNER_EMAIL=not an address\n");
+    try std.testing.expectEqualStrings("not an address", off.owner_email);
 }
 
 test "mail settings: one of APP_URL and MAIL_HOST without the other stops the start" {

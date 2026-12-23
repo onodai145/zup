@@ -49,7 +49,7 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
   メールは待ち行列(64 通)に入れ、別のスレッドが送る。画面の応答は SMTP を待たない。
   **満杯のとき、SMTP が落ちているとき、プロセスが止まるときは、メールが失われる**(保存も再送もしない。zup は SIGTERM を処理しないので、止めるときに待ち行列にあるメールは送られない)。
   失敗は `warn` で、`mail: <種類> to user <番号> failed (curl <コード>)`(コードは libcurl の `CURLcode`。例: 6 = 名前が引けない、7 = 接続できない、60 = 証明書の検証に失敗、64 = STARTTLS が使えない、67 = ログインに失敗)。
-  いま送るのは、API キーの再発行の通知、パスワードのリセット、登録の確認、新規登録の通知(`OWNER_EMAIL` 宛て)、承認と却下の通知。`APP_URL` は、zup の画面が見える側を指す(本文のリンクは `{APP_URL}{UI_BASE_PATH}/password/...`、`/register/verify/...`、`/login`、`/a/users/requests`)。
+  いま送るのは、API キーの再発行の通知、パスワードのリセット、登録の確認、新規登録の通知(`OWNER_EMAIL` 宛て)、承認と却下の通知。メールが有効なとき、`OWNER_EMAIL` がアドレスの形でなければ、起動を止める(でなければ、登録の通知がすべて捨てられる)。`APP_URL` は、zup の画面が見える側を指す(本文のリンクは `{APP_URL}{UI_BASE_PATH}/password/...`、`/register/verify/...`、`/login`、`/a/users/requests`)。
 - zup は**作業ディレクトリの `.env`** も読む(実環境の変数が優先)。`deploy/zup.service` は `WorkingDirectory=/` を指定するので、
   systemd で動かすときに効くのは `EnvironmentFile`(`/etc/zup/zup.env`)だけ。手元で動かすときは、起動するディレクトリに `.env` を置ける。
 - 次の 2 組は手で揃える(自動では検査されない)。
@@ -82,7 +82,7 @@ GRANT SELECT, INSERT, DELETE ON upste.password_resets TO 'zup'@'127.0.0.1';
 -- リセットの新しいパスワードは、remember_token を作り直して一緒に書く。
 GRANT UPDATE (remember_token) ON upste.users TO 'zup'@'127.0.0.1';
 -- Web UI(2d-3): 登録(列は、ここに挙げたものだけ。banned や remember_token は書けない)と、メールの確認と承認。
-GRANT INSERT (name, email, apikey, password, admin, enabled, confirmed, confirmation_code, created_at, updated_at) ON upste.users TO 'zup'@'127.0.0.1';
+GRANT INSERT (id, name, email, apikey, password, admin, enabled, confirmed, confirmation_code, created_at, updated_at) ON upste.users TO 'zup'@'127.0.0.1';
 GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'127.0.0.1';
 ```
 
@@ -158,7 +158,7 @@ GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'12
 
 - `APP_URL` と `MAIL_HOST` を設定したときだけ、`/register` がある(なければ 404 で、ログイン画面の「Register」は、旧 PHP の `/register` のまま)。`/register/verify/{code}` は、さらに `REQUIRE_EMAIL_VERIFICATION=true` のときだけ、`/a/users/requests` と承認、却下は、`REQUIRE_USER_APPROVAL=true` のときだけある(それ以外は 404)。
 - **`INSERT` と `UPDATE` の権限が要る**(上の「DB ユーザー」の `-- Web UI(2d-3)`)。
-- 最初のユーザー: `users` が空のとき、最初の登録は、管理者になり、確認も承認も要らず、すぐにログインする(メールは送らない)。ほかの登録は、設定に従って、確認と承認を待つ。
+- 最初のユーザー: `users` が空のとき、最初の登録は、管理者になり、確認も承認も要らず、すぐにログインする(メールは送らない)。ほかの登録は、設定に従って、確認と承認を待つ。最初のユーザーの番号は、(失敗した登録が番号を使い切っていても)必ず 1 にする。そのため、`users` への INSERT の権限に `id` が入っている。
   空の `users` に 2 件の登録が同時に来ると、片方がデッドロックで戻されて失敗することがある(その人は、エラーの画面から、もう一度登録できる)。管理者が 2 人になることはない。この規則は、登録の文の読み取り側が取るロックに頼るので、zup は登録のトランザクションだけ `REPEATABLE READ` に固定する(サーバーの既定が `READ COMMITTED` でも守られる)。実 DB で、同時の登録を繰り返して確かめた(MariaDB 10.6 と 10.11。既定が `READ COMMITTED` の場合も)。**MySQL 8 と MariaDB 11.4 では未検証。** 本番がそれらなら、`scripts/test-db.sh` の `ZUP_TEST_MYSQL_IMAGE` で、`zig build test-db` を流してから使う。
 - 確認のメールのリンクは、GET で開いた時点で確認になる(旧 PHP と同じ)。メールの検査やプレビューが先にリンクを開くと、本人より先に確認される。本人が開くと 404 になるが、アカウントは確認済みなので、そのままログインできる(承認が要るなら、承認を待つ)。HEAD と POST では確認されない。
   確認後は、承認待ちのアカウントにも、BAN されたアカウントにも、セッションを作らない(承認待ちは、ログイン画面に「承認はまだ」と出る)。

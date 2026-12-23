@@ -748,6 +748,22 @@ test "register: the first-user rule also holds on a server that defaults to READ
     try raceForAdmins(&root, 40);
 }
 
+test "register: the first account is number 1 even when failed attempts used up numbers" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    try root.execRaw("DELETE FROM users");
+    // InnoDB does not give a number back when a transaction rolls back: the next one is 50 here.
+    try root.execRaw("ALTER TABLE users AUTO_INCREMENT = 50");
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    const first = try db.register(newUser("first", "first@example.com", "KEYFIRST", repeated("1", 32), true, true));
+    try testing.expect(first.first);
+    try testing.expectEqual(@as(u64, 1), first.id); // the rules of 2c and 2d are keyed on "number 1"
+    const second = try db.register(newUser("second", "second@example.com", "KEYSECOND", repeated("2", 32), true, true));
+    try testing.expect(!second.first and second.id > 1);
+}
+
 test "register: the columns granted are the only ones zup may write when it makes an account" {
     var root = try connectAs("root", "zup-test-root");
     defer root.deinit();

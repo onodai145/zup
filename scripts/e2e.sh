@@ -525,23 +525,23 @@ if "$HERE/test-mail.sh" running; then
   check "approval: with the fixed subject" "Account Request Accepted" "$(printf '%s' "$MAILJ" | jq -r '.Subject')"
   check "approval: a second press finds no request" "404" "$(curl -s -m 20 -b "$AJ" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "csrf=$ATK" "$G/a/users/$GNEW/accept")"
   check "approval: the person signs in" "303 /r/" "$(ui_login "$WORK/reg-jar" newbie@example.com 'battery staple' 18089 /r)"
-  # a second applicant is rejected
-  sql "INSERT INTO users (id,name,email,apikey,password,admin,enabled,banned,confirmed) VALUES (91,'nope','nope@example.com','NOPEKEY','$PWHASH',0,0,0,1);" >/dev/null
-  sql "INSERT INTO preferences (user_id) VALUES (91);" >/dev/null
+  # a second applicant is rejected (a number far above the ones registration hands out, which follow the 90 above)
+  sql "INSERT INTO users (id,name,email,apikey,password,admin,enabled,banned,confirmed) VALUES (9091,'nope','nope@example.com','NOPEKEY','$PWHASH',0,0,0,1);" >/dev/null
+  sql "INSERT INTO preferences (user_id) VALUES (9091);" >/dev/null
   "$HERE/test-mail.sh" reset
-  check_contains "reject: the confirmation page" "nope@example.com" "$(curl -s -m 5 -b "$AJ" -H "$H" "$G/a/users/91/reject")"
-  check "reject: GET changed nothing" "1" "$(sql "SELECT COUNT(*) FROM users WHERE id = 91" | tail -1)"
-  check "reject: POST" "303 /r/a/users/requests?done=rejected" "$(curl -s -m 20 -b "$AJ" -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" --data-urlencode "csrf=$ATK" "$G/a/users/91/reject" | sed 's|http://[^/]*||')"
-  check "reject: the account and its preferences are gone" "0 0" "$(sql "SELECT CONCAT((SELECT COUNT(*) FROM users WHERE id = 91), ' ', (SELECT COUNT(*) FROM preferences WHERE user_id = 91))" | tail -1)"
+  check_contains "reject: the confirmation page" "nope@example.com" "$(curl -s -m 5 -b "$AJ" -H "$H" "$G/a/users/9091/reject")"
+  check "reject: GET changed nothing" "1" "$(sql "SELECT COUNT(*) FROM users WHERE id = 9091" | tail -1)"
+  check "reject: POST" "303 /r/a/users/requests?done=rejected" "$(curl -s -m 20 -b "$AJ" -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" --data-urlencode "csrf=$ATK" "$G/a/users/9091/reject" | sed 's|http://[^/]*||')"
+  check "reject: the account and its preferences are gone" "0 0" "$(sql "SELECT CONCAT((SELECT COUNT(*) FROM users WHERE id = 9091), ' ', (SELECT COUNT(*) FROM preferences WHERE user_id = 9091))" | tail -1)"
   MAILJ=""; i=0
   while [ -z "$MAILJ" ] && [ "$i" -lt 50 ]; do MAILJ=$("$HERE/test-mail.sh" latest); i=$((i + 1)); [ -z "$MAILJ" ] && sleep 0.1; done
   check "reject: the applicant is told" "Account Request Rejected" "$(printf '%s' "$MAILJ" | jq -r '.Subject')"
   check_contains "reject: with the IRC line" "come by #zup on irc.example.com" "$(printf '%s' "$MAILJ" | jq -r '.Text')"
-  check "reject: a second press is 404" "404" "$(curl -s -m 20 -b "$AJ" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "csrf=$ATK" "$G/a/users/91/reject")"
+  check "reject: a second press is 404" "404" "$(curl -s -m 20 -b "$AJ" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "csrf=$ATK" "$G/a/users/9091/reject")"
   # the logs: ids, never an address, a code or a password
   check "log: the account is logged" "1" "$(grep -c "register: user $GNEW created" "$WORK/server-18089.log")"
   check "log: the confirmation is logged" "1" "$(grep -c "register: user $GNEW confirmed" "$WORK/server-18089.log")"
-  check "log: the approval and the rejection are logged" "2" "$(grep -c -e "admin 5: accepted user $GNEW" -e 'admin 5: rejected user 91' "$WORK/server-18089.log")"
+  check "log: the approval and the rejection are logged" "2" "$(grep -c -e "admin 5: accepted user $GNEW" -e 'admin 5: rejected user 9091' "$WORK/server-18089.log")"
   check "log: the refused posts are logged, with the source only" "yes" "$([ "$(grep -c -e 'register: the honeypot was filled in by' -e 'register: a form that was' "$WORK/server-18089.log")" -ge 2 ] && echo yes || echo no)"
   check "log: no address, code or password" "0" "$(grep -c -e 'newbie@example.com' -e 'nope@example.com' -e "$GCODE" -e 'battery staple' "$WORK/server-18089.log")"
   # more than five posts from one source in a minute: one of them is limited

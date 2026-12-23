@@ -242,10 +242,12 @@ fn verify(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail: *
     if (!try self.db.confirmUser(user.id, code, now)) return noPending(self, arena);
     log.info("register: user {d} confirmed", .{user.id});
     try notifyOwner(self, arena, mail, user.id, user.name, user.email);
-    // No session for an account that may not sign in (2d spec, section 7).
-    if (user.banned) return self.redirect(arena, .see_other, "/login");
-    if (self.cfg.require_user_approval and !user.enabled) return self.redirect(arena, .see_other, "/login?msg=confirmed_pending");
-    return self.signIn(arena, req, now_ms, ui.sessionId(req), user.id, user.password);
+    // No session for an account that may not sign in (2d spec, section 7). The row is read again: an admin
+    // may have banned or approved the account since the code was looked up.
+    const now_user = (try self.db.findUserById(arena, user.id)) orelse return self.redirect(arena, .see_other, "/login");
+    if (now_user.banned) return self.redirect(arena, .see_other, "/login");
+    if (self.cfg.require_user_approval and !now_user.enabled) return self.redirect(arena, .see_other, "/login?msg=confirmed_pending");
+    return self.signIn(arena, req, now_ms, ui.sessionId(req), now_user.id, now_user.password);
 }
 
 // ---- tests ------------------------------------------------------------------------------------
@@ -735,6 +737,22 @@ test "verify: a banned account is confirmed but gets no session" {
     try testing.expectEqualStrings("/z/login", r.location.?);
     try testing.expect(r.set_cookie == null);
     try testing.expect(fx.db.logins.items[1].confirmed);
+}
+
+test "verify: an account banned while its link is being followed gets no session" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    fx.cfg.require_user_approval = false;
+    try addWaiting(&fx, 20, "waiting", code_a, true, false);
+    fx.db.ban_after_confirm_once = true; // between reading the account and signing it in
+    const r = try fx.get(try verifyPath(&fx, code_a), null, t0);
+    try testing.expectEqual(http.Status.see_other, r.status);
+    try testing.expectEqualStrings("/z/login", r.location.?);
+    try testing.expect(r.set_cookie == null);
 }
 
 test "verify: someone signed in who follows another person's link becomes that person; the old session ends" {

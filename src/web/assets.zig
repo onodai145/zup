@@ -74,3 +74,16 @@ test "the stylesheet and script are served as such, and the script never uses in
     try std.testing.expect(std.mem.indexOf(u8, t.find("upload.js").?.asset.body, "innerHTML") == null);
     try std.testing.expect(std.mem.indexOf(u8, t.find("upload.js").?.asset.body, "eval(") == null);
 }
+
+test "the honeypot is display:none, not moved off the screen (browsers fill what is only moved away)" {
+    const css = Table.init().find("app.css").?.asset.body;
+    try std.testing.expect(std.mem.indexOf(u8, css, ".hp { display: none; }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, css, "-10000px") == null);
+}
+
+test "the table of account requests turns into stacked rows on a narrow screen" {
+    const css = Table.init().find("app.css").?.asset.body;
+    try std.testing.expect(std.mem.indexOf(u8, css, "@media (max-width: 640px)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, css, ".requests tr { display: block;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, css, ".requests thead { display: none; }") != null);
+}

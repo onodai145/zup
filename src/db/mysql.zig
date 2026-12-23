@@ -607,13 +607,15 @@ fn registerOp(conn: *c.MYSQL, n: model.NewUser) Error!model.Registered {
     // table, so that two posts at once deadlock and one is rolled back). That is REPEATABLE READ's doing:
     // under READ COMMITTED the SELECT takes none, and both posts would become admins. So the level is set
     // here, for this transaction only, whatever the server's default is.
+    // The first account takes the number 1 by name: InnoDB does not give a number back when a transaction
+    // rolls back, and the rules of 2c and 2d ("number 1" is the owner) must not point at nobody.
     try execRawOp(conn, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
     try execRawOp(conn, "START TRANSACTION");
     errdefer _ = c.mysql_real_query(conn, "ROLLBACK", 8);
     var id: u64 = 0;
     {
-        const st = try Stmt.open(conn, "INSERT INTO users (name, email, apikey, password, admin, enabled, confirmed, confirmation_code, created_at, updated_at) " ++
-            "SELECT ?, ?, ?, ?, f.is_first, f.is_first OR ? = 0, f.is_first OR ? = 0, IF(f.is_first OR ? = 0, NULL, ?), ?, ? " ++
+        const st = try Stmt.open(conn, "INSERT INTO users (id, name, email, apikey, password, admin, enabled, confirmed, confirmation_code, created_at, updated_at) " ++
+            "SELECT IF(f.is_first, 1, NULL), ?, ?, ?, ?, f.is_first, f.is_first OR ? = 0, f.is_first OR ? = 0, IF(f.is_first OR ? = 0, NULL, ?), ?, ? " ++
             "FROM (SELECT NOT EXISTS (SELECT 1 FROM users) AS is_first) AS f");
         defer st.close();
         var approval: u64 = @intFromBool(n.require_approval);
