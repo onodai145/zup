@@ -129,7 +129,7 @@ start_extra() { # port, then VAR=value pairs for the extra instance
   p="$1"; shift
   env DB_CONNECTION=mysql DB_HOST=127.0.0.1 DB_PORT=13306 DB_DATABASE=upste DB_USERNAME=zup DB_PASSWORD=zup-test-pw \
       UPLOAD_URL="http://files.localhost:$p" STORAGE_PATH="$ST" LISTEN="127.0.0.1:$p" PER_UPLOAD_LIMIT=1 "$@" \
-      "$BIN" > "$WORK/server-$p.log" 2>&1 &
+      ${EXTRA_PREFIX:-} "$BIN" > "$WORK/server-$p.log" 2>&1 &
   EXTRA_PID=$!
   wait_for_port "$p" || { cat "$WORK/server-$p.log"; exit 1; }
 }
@@ -142,6 +142,22 @@ view_delta() {
   a=$(views)
   echo $((a - b))
 }
+# The image worker (3a spec, section 5): zup checks it on start, as the very process that serves.
+check "thumbnails: the image worker passes its start-up check" "1" "$(grep -c 'thumbnails are on (2 image workers)' "$WORK/server.log")"
+check "thumbnails: no image worker is left running" "0" "$(pgrep -c -f 'image-worker' || true)"
+start_extra 18090 THUMBNAILS=false THUMBNAIL_WORKERS=3
+check "THUMBNAILS=false: no worker is started, and the log says why" "1" "$(grep -c 'thumbnail: disabled: THUMBNAILS is false' "$WORK/server-18090.log")"
+stop_extra
+start_extra 18091 THUMBNAIL_WORKERS=3
+check "THUMBNAIL_WORKERS=3 is used" "1" "$(grep -c 'thumbnails are on (3 image workers)' "$WORK/server-18091.log")"
+stop_extra
+# A worker that cannot confine itself (the hard address-space limit is below the 768 MiB it asks for, but high enough for zup itself): the
+# check fails, thumbnails are off, and the server still serves.
+EXTRA_PREFIX="prlimit --as=700000000" start_extra 18092
+check "a worker that cannot be confined: thumbnails are off, and the log says on which picture" "1" "$(grep -c 'thumbnail: disabled: the image worker failed its check on a jpeg picture: exit' "$WORK/server-18092.log")"
+check "a worker that cannot be confined: the server still serves" "200" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "http://127.0.0.1:18092/old.txt")"
+stop_extra
+
 check "default (loopback trusted): three clients behind the proxy count three times" "3" "$(view_delta "$PORT" X-Forwarded-For 9.8.0.1 9.8.0.2 9.8.0.3)"
 # Two X-Forwarded-For lines are one list: the client is the right-most untrusted element (loopback is trusted here).
 b=$(views)

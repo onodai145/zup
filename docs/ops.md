@@ -10,6 +10,11 @@
 - libcurl(SMTP の送信。メールを使わなくても、ビルドと実行に要る)
   - Debian / Ubuntu: `libcurl4-openssl-dev`(ビルド用)と `libcurl4`(実行用)。メールの TLS の検証は、システムの CA(`ca-certificates`)を使う。CI と Docker のイメージで確かめている。
   - ヘッダ `curl/curl.h` は、コンパイラの標準の場所から探す。Debian と Ubuntu は、`/usr/include/<アーキテクチャ>-linux-gnu/curl/` に置くので、`-Dcurl-include=/usr/include/x86_64-linux-gnu`(arm64 は `aarch64-linux-gnu`)を付ける(Dockerfile と CI は付けている)。別の場所なら `-Dcurl-include=<ディレクトリ>` と `-Dcurl-libdir=<ディレクトリ>`。
+- libjpeg(libjpeg-turbo)、libpng、giflib(サムネイルの画像ワーカー。サムネイルを使わなくても、ビルドと実行に要る)
+  - Debian / Ubuntu: `libjpeg-dev`、`libpng-dev`、`libgif-dev`(ビルド用)と、`libjpeg62-turbo`(Debian bookworm)、`libpng16-16`、`libgif7`(実行用)。
+  - `jpeglib.h` が読む `jconfig.h` は、Debian と Ubuntu では `/usr/include/<アーキテクチャ>-linux-gnu/` にあるので、`-Dimage-include=/usr/include/x86_64-linux-gnu`(arm64 は `aarch64-linux-gnu`)を付ける(Dockerfile と CI は付けている)。別の場所なら `-Dimage-include=<ディレクトリ>` と `-Dimage-libdir=<ディレクトリ>`。
+  - ビルドした環境と、動かす環境の、libjpeg の ABI(Debian は 62、Arch などは 8)は、そろえる。違うと、zup は起動しない(zup 本体が 3 つのライブラリを動的にリンクしているので、ローダーが `libjpeg.so.62` などを見つけられない)。ビルドした環境で動かすか、動かす環境でビルドする。ヘッダと、動かすライブラリの版が食い違う場合(同じ ABI の別の版)だけ、起動時の自己検査が `jpeg` の画像で失敗し、サムネイルが無効になる(zup は、起動を続ける)。
+- 画像ワーカーのテスト(C のライブラリと、実カーネルの seccomp を使う): `zig build test-image`(Debian と Ubuntu では `-Dimage-include=…` を付ける)。`zig build test` は、これを含まず、C の画像ライブラリを要らない。
 - `zig build --release=safe -Dmariadb-include=<mysql.h のあるディレクトリ> -Dmariadb-libdir=<libmariadb.so のあるディレクトリ>`
   既定は `/usr/include/mariadb` とシステムの検索パス。
   **本番用バイナリは必ず `--release=safe`(ReleaseSafe)でビルドする。** 引数なしの `zig build` は Debug になる
@@ -39,6 +44,8 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
 - `TRUSTED_PROXIES`(CIDR のカンマ区切り。既定 `127.0.0.0/8,::1`)は、`X-Forwarded-Proto` と `CLIENT_IP_HEADER` を信じる接続元。ここにない接続元のヘッダは無視する。
   `CLIENT_IP_HEADER` の既定は `X-Forwarded-For`(右から見て、信頼リストにない最初の要素を使う)。Docker と Cloudflare の構成は `docs/docker.md`。
 - `STRIP_EXIF`(旧と同じ名前。既定 `true`)は、アップロードされた JPEG と PNG から EXIF、XMP、コメントなどの付加情報を取り除く(判定は拡張子ではなく、中身の先頭のバイト列)。画像は作り直さず、付加情報の領域だけを落とすので、画素と画質は変わらない。向き(Orientation)だけは、最小の EXIF として残す。`false` なら、受け取ったまま保存する。構造を読めない JPEG と PNG は、400(`The file you're trying to upload isn't a valid image.`)で断り、何も保存しない。過去にアップロードしたファイルは書き換えない。詳細は `docs/superpowers/specs/2026-12-23-zup-image-3a-design.md` の第 3 節。
+- `THUMBNAILS`(既定 `true`)と `THUMBNAIL_WORKERS`(同時に動かす画像ワーカーの数。既定 2、1〜8)。画像ワーカーは、zup 自身を `image-worker` の引数で起動した別のプロセスで、画像のデコードだけをする(環境変数は空、ファイルを開かず、ネットワークも、`fork` も使えない。seccomp、`RLIMIT_AS` 768 MiB、CPU 10 秒で閉じ込める)。zup は、起動のたびに、JPEG、PNG、GIF の小さな画像で、ワーカーを試す。どれかで失敗したら、警告 `thumbnail: disabled: the image worker failed its check on a <形式> picture: <理由>` を出して、サムネイルを無効にする(zup の起動は続く)。理由は、`exit`、`signal`(閉じ込めに引っかかると `SIGSYS`)、`timeout`、`too_large`、`bad_output`、`wrong_type`、`busy`、`spawn`。ほかの起動時の行: `thumbnails are on (N image workers)`、`thumbnail: disabled: THUMBNAILS is false`、`thumbnail: disabled: no sandbox for the image worker on this platform`(Linux の x86_64 と aarch64 以外)。サムネイルの経路は、3a-2b で入る(3a-2a では、起動時の検査だけ)。
+- systemd の単位(`deploy/zup.service`)の制限(`NoNewPrivileges`、`MemoryDenyWriteExecute`、`SystemCallArchitectures=native`、`RestrictAddressFamilies` など)の下でも、ワーカーは動く(`systemd-run` で、同じ性質を付けて確かめた)。
 - Web UI(第2段階。`docs/ops.md` の「Web UI」の節)の設定: `UI_BASE_PATH`(既定は空。共存の間は `/z`)、`PASSWORD_HASH_ROUNDS`(bcrypt のコスト。既定 10、4〜31)、
   `SESSION_LIFETIME`(セッションのアイドル期限、分。既定 120、1〜1440)、`LOGIN_RATE_LIMIT`(1つの接続元が 60 秒に送れる `POST /login` の回数。既定 20、1〜10000)、`SITE_NAME`(既定 `uPste`)、`OWNER_NAME` / `OWNER_EMAIL`(アカウントのトップと FAQ の連絡先)、`OWNER_GPG`(脆弱性報告用の公開鍵の URL。`https://` のみ。未設定なら出さない)、`IRC_CHANNEL` / `IRC_SERVER`(却下のメールに書く連絡先。両方あるときだけ書く。未設定、空、`null` は「なし」。各 100 / 255 文字まで)。
 - メール(第2段階の 2d)の設定。**`APP_URL` と `MAIL_HOST` の両方**を設定したときだけ、メールを送る(片方だけなら、`MailSettingIncomplete` で起動しない)。

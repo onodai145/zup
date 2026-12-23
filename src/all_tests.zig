@@ -5,7 +5,11 @@ comptime {
     _ = @import("disposition.zig");
     _ = @import("download.zig");
     _ = @import("format.zig");
+    _ = @import("image/runner.zig");
+    _ = @import("image/sandbox.zig");
+    _ = @import("image/selftest.zig");
     _ = @import("image/strip.zig");
+    _ = @import("image/thumb.zig");
     _ = @import("json.zig");
     _ = @import("listen.zig");
     _ = @import("mail/message.zig");

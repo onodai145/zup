@@ -91,6 +91,8 @@ check "mail: libcurl is linked into the binary" "1" "$(docker run --rm --entrypo
 check "mail: the CA bundle is in the image" "yes" "$(docker run --rm --entrypoint sh "$IMAGE" -c 'test -s /etc/ssl/certs/ca-certificates.crt && echo yes || echo no')"
 run_app -e APP_URL=https://app.example.com -e MAIL_HOST=smtp.invalid -e MAIL_FROM=noreply@example.com || exit 1
 check_contains "mail: the image starts with mail settings, and says so" "mail is on: smtp.invalid:587 (starttls)" "$(docker logs "$APP" 2>&1)"
+check "thumbnails: libjpeg, libpng and giflib are linked" "3" "$(docker run --rm --entrypoint sh "$IMAGE" -c 'ldd /usr/local/bin/zup' | grep -c -E 'libjpeg\.so|libpng16\.so|libgif\.so')"
+check_contains "thumbnails: the image worker passes its start-up check in the container (read-only, no capabilities, its own seccomp)" "thumbnails are on (2 image workers)" "$(docker logs "$APP" 2>&1)"
 
 t0=$(date +%s)
 docker stop "$APP" >/dev/null
