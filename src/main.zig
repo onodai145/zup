@@ -10,6 +10,9 @@ const server = @import("server.zig");
 const smtp_curl = @import("mail/smtp_curl.zig");
 const storage = @import("storage.zig");
 const web = @import("web/ui.zig");
+const image_worker = @import("image/worker.zig");
+const image_runner = @import("image/runner.zig");
+const image_selftest = @import("image/selftest.zig");
 
 const log = std.log.scoped(.zup);
 
@@ -23,6 +26,13 @@ const Settings = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
+    // The image worker is this binary started with `image-worker` (3a spec, section 5.1). It must come
+    // before anything that reads the environment, a file or the settings: it is the confined process.
+    {
+        var args = init.minimal.args.iterate();
+        _ = args.next();
+        if (args.next()) |a| if (std.mem.eql(u8, a, "image-worker")) image_worker.run();
+    }
     const io = init.io;
     const arena = init.arena.allocator();
 
@@ -94,6 +104,26 @@ pub fn main(init: std.process.Init) !void {
         queue_ready = true;
         try mail_queue.start();
         ui_state.mail = &mail_queue;
+    }
+
+    // The image worker (3a spec, sections 5.1 and 5.4): on only if it does its work under its own sandbox.
+    var thumbnails: image_runner.Runner = undefined;
+    var thumbnails_on = false;
+    if (!cfg.thumbnails) {
+        log.info("thumbnail: disabled: THUMBNAILS is false", .{});
+    } else if (!image_selftest.supported) {
+        log.warn("thumbnail: disabled: no sandbox for the image worker on this platform", .{});
+    } else {
+        thumbnails = image_runner.Runner.init(io, .{
+            .argv = &.{ "/proc/self/exe", "image-worker" },
+            .workers = cfg.thumbnail_workers,
+        });
+        if (image_selftest.check(&thumbnails, init.gpa)) |p| {
+            log.warn("thumbnail: disabled: the image worker failed its check on a {s} picture: {s}", .{ p.picture, p.why });
+        } else {
+            thumbnails_on = true;
+            log.info("thumbnails are on ({d} image workers)", .{cfg.thumbnail_workers});
+        }
     }
 
     var app: server.App(mysql.Db) = .{ .gpa = init.gpa, .io = io, .cfg = &cfg, .db = &db, .root = root, .debounce = &debounce, .ui = &ui_state };

@@ -26,6 +26,10 @@ pub const Config = struct {
     require_email_verification: bool,
     /// `STRIP_EXIF` (uPste's name): remove the metadata of uploaded JPEG and PNG files (spec 3a, section 3).
     strip_exif: bool = true,
+    /// `THUMBNAILS`: make the thumbnails of the upload list (3a spec, section 6).
+    thumbnails: bool = true,
+    /// `THUMBNAIL_WORKERS`: how many image workers may run at the same time.
+    thumbnail_workers: u8 = 2,
     sendfile: Sendfile,
     storage_path: []const u8,
     listen_host: []const u8,
@@ -143,6 +147,8 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
         .require_user_approval = try parseFlag(lookup.get("REQUIRE_USER_APPROVAL"), true),
         .require_email_verification = try parseFlag(lookup.get("REQUIRE_EMAIL_VERIFICATION"), false),
         .strip_exif = try parseFlag(lookup.get("STRIP_EXIF"), true),
+        .thumbnails = try parseFlag(lookup.get("THUMBNAILS"), true),
+        .thumbnail_workers = try parseBounded(u8, lookup.get("THUMBNAIL_WORKERS"), 2, 1, 8),
         .sendfile = sendfile,
         .storage_path = try arena.dupe(u8, lookup.get("STORAGE_PATH") orelse return error.MissingSetting),
         .listen_host = try arena.dupe(u8, listen_host),
@@ -387,6 +393,8 @@ test "defaults and conversions follow .env.example" {
     try std.testing.expect(cfg.require_user_approval);
     try std.testing.expect(!cfg.require_email_verification);
     try std.testing.expect(cfg.strip_exif);
+    try std.testing.expect(cfg.thumbnails);
+    try std.testing.expectEqual(@as(u8, 2), cfg.thumbnail_workers);
     try std.testing.expectEqual(Sendfile.x_accel, cfg.sendfile);
     try std.testing.expectEqualStrings("127.0.0.1", cfg.listen_host);
     try std.testing.expectEqual(@as(u16, 8080), cfg.listen_port);
@@ -732,6 +740,35 @@ test "STRIP_EXIF: on by default, off with false, anything else is refused" {
         if (c.want) |want| {
             const cfg = try load(arena, MapLookup{ .map = &map });
             try std.testing.expectEqual(want, cfg.strip_exif);
+        } else {
+            try std.testing.expectError(error.InvalidSetting, load(arena, MapLookup{ .map = &map }));
+        }
+    }
+}
+
+test "THUMBNAILS and THUMBNAIL_WORKERS: on and 2 by default, a flag and 1 to 8, anything else is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = "DB_CONNECTION=mysql\nDB_DATABASE=d\nDB_USERNAME=u\nSTORAGE_PATH=/s\n";
+    const cases = [_]struct { extra: []const u8, on: ?bool, workers: u8 }{
+        .{ .extra = "", .on = true, .workers = 2 },
+        .{ .extra = "THUMBNAILS=false\n", .on = false, .workers = 2 },
+        .{ .extra = "THUMBNAILS=true\nTHUMBNAIL_WORKERS=1\n", .on = true, .workers = 1 },
+        .{ .extra = "THUMBNAIL_WORKERS=8\n", .on = true, .workers = 8 },
+        .{ .extra = "THUMBNAILS=0\n", .on = null, .workers = 0 },
+        .{ .extra = "THUMBNAIL_WORKERS=0\n", .on = null, .workers = 0 },
+        .{ .extra = "THUMBNAIL_WORKERS=9\n", .on = null, .workers = 0 },
+        .{ .extra = "THUMBNAIL_WORKERS=two\n", .on = null, .workers = 0 },
+        .{ .extra = "THUMBNAIL_WORKERS=\n", .on = null, .workers = 0 },
+    };
+    for (cases) |c| {
+        var map: std.StringHashMapUnmanaged([]const u8) = .empty;
+        try parseDotenv(arena, try std.mem.concat(arena, u8, &.{ base, c.extra }), &map);
+        if (c.on) |on| {
+            const cfg = try load(arena, MapLookup{ .map = &map });
+            try std.testing.expectEqual(on, cfg.thumbnails);
+            try std.testing.expectEqual(c.workers, cfg.thumbnail_workers);
         } else {
             try std.testing.expectError(error.InvalidSetting, load(arena, MapLookup{ .map = &map }));
         }
