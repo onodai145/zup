@@ -94,6 +94,36 @@ NAME2=$(json_name "${R% *}")
 check "orphan row is not reused" "different" "$([ "$NAME2" != "$NAME" ] && echo different || echo same)"
 check "the new url serves the content" "same" "$(curl -s -m 10 -H "$H" "$U/$NAME2" | cmp -s - "$WORK/rand.bin" && echo same || echo different)"
 
+# Metadata removal (spec 3a): the fixtures carry fake camera, GPS, comment and author data.
+FIX="$HERE/../src/image/testdata"
+hex_of() { od -An -tx1 | tr -d ' \n'; }
+R=$(curl -s -m 10 -w ' %{http_code}' -F key=E2EKEY -F "file=@$FIX/exif-gps.jpg;filename=photo.jpg" "$U/api/upload")
+check "JPEG with EXIF: upload" "201" "${R##* }"
+PHOTO=$(json_name "${R% *}")
+curl -s -m 10 -H "$H" "$U/$PHOTO" -o "$WORK/photo.out"
+check "JPEG: camera name and comment are gone" "0" "$(grep -c -a -e 'zup-test-camera' -e 'secret comment' "$WORK/photo.out")"
+check "JPEG: only the Orientation is kept (one EXIF block)" "1" "$(grep -a -o 'Exif' "$WORK/photo.out" | wc -l | tr -d ' ')"
+check "JPEG: still starts with SOI and ends with EOI" "ffd8ffd9" "$(head -c 2 "$WORK/photo.out" | hex_of)$(tail -c 2 "$WORK/photo.out" | hex_of)"
+check "JPEG: smaller than what was sent" "smaller" "$([ "$(wc -c < "$WORK/photo.out")" -lt "$(wc -c < "$FIX/exif-gps.jpg")" ] && echo smaller || echo not)"
+check "JPEG: size column is the stored size" "$(wc -c < "$WORK/photo.out" | tr -d ' ')" "$(sql "SELECT size FROM uploads WHERE name = '$PHOTO'" | tail -1)"
+check "JPEG: hash column is the stored file's SHA-1" "$(sha1sum < "$WORK/photo.out" | cut -d' ' -f1)" "$(sql "SELECT hash FROM uploads WHERE name = '$PHOTO'" | tail -1)"
+check "JPEG: original_hash is the received file's SHA-1" "$(sha1sum < "$FIX/exif-gps.jpg" | cut -d' ' -f1)" "$(sql "SELECT original_hash FROM uploads WHERE name = '$PHOTO'" | tail -1)"
+R=$(curl -s -m 10 -w ' %{http_code}' -F key=E2EKEY -F "file=@$FIX/exif-gps.jpg;filename=photo.jpg" "$U/api/upload")
+check "the same photo again gives the same name" "$PHOTO" "$(json_name "${R% *}")"
+
+R=$(curl -s -m 10 -w ' %{http_code}' -F key=E2EKEY -F "file=@$FIX/text-exif.png;filename=pic.png" "$U/api/upload")
+check "PNG with text chunks: upload" "201" "${R##* }"
+PIC=$(json_name "${R% *}")
+curl -s -m 10 -H "$H" "$U/$PIC" -o "$WORK/pic.out"
+check "PNG: text chunks are gone" "0" "$(grep -c -a -e 'tEXt' -e 'secret comment' -e 'zup-test-author' -e 'zup-test-camera' "$WORK/pic.out")"
+check "PNG: only the Orientation is kept (one eXIf chunk)" "1" "$(grep -a -o 'eXIf' "$WORK/pic.out" | wc -l | tr -d ' ')"
+check "PNG: signature and IEND are intact" "89504e470d0a1a0a49454e44ae426082" "$(head -c 8 "$WORK/pic.out" | hex_of)$(tail -c 8 "$WORK/pic.out" | hex_of)"
+
+printf '\377\330\377\341\000\040cut short' > "$WORK/broken.jpg"
+check "a JPEG that cannot be read is a 400" '["The file you'"'"'re trying to upload isn'"'"'t a valid image."] 400' \
+  "$(curl -s -m 5 -w ' %{http_code}' -F key=E2EKEY -F "file=@$WORK/broken.jpg;filename=broken.jpg" "$U/api/upload")"
+check "nothing of it is left in tmp/" "0" "$(find "$ST/tmp" -type f 2>/dev/null | wc -l | tr -d ' ')"
+
 # Client address (spec docker-design 4.2): who counts as a distinct viewer depends on TRUSTED_PROXIES.
 start_extra() { # port, then VAR=value pairs for the extra instance
   p="$1"; shift
