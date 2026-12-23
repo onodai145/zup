@@ -69,14 +69,24 @@ fn limit(res: linux.rlimit_resource, n: u64) void {
     if (linux.errno(linux.setrlimit(res, &l)) != .SUCCESS) protocol.die(.sandbox);
 }
 
+/// The most descriptors `closeByLoop` will walk. A hard limit above it is a refusal to start, not a leak.
+const max_walk: u64 = 1 << 20;
+
+/// What `close_range` does, for kernels (or container profiles) that refuse it: every descriptor from
+/// `first` up to the hard limit on descriptors (a descriptor cannot be above it, however it was opened).
+pub fn closeByLoop(first: i32) void {
+    var lim: linux.rlimit = undefined;
+    if (linux.errno(linux.getrlimit(.NOFILE, &lim)) != .SUCCESS) protocol.die(.sandbox);
+    if (lim.max > max_walk) protocol.die(.sandbox);
+    var fd: i32 = first;
+    while (fd < lim.max) : (fd += 1) _ = linux.close(fd);
+}
+
 /// Everything that confines the worker. Any step that fails ends the process with the `sandbox` status.
 pub fn enter() void {
     if (!supported) protocol.die(.sandbox);
     // No descriptor above standard error is inherited, however the parent opened it.
-    if (linux.errno(linux.close_range(3, -1, .{ .UNSHARE = false, .CLOEXEC = false })) != .SUCCESS) {
-        var fd: i32 = 3;
-        while (fd < 1024) : (fd += 1) _ = linux.close(fd);
-    }
+    if (linux.errno(linux.close_range(3, -1, .{ .UNSHARE = false, .CLOEXEC = false })) != .SUCCESS) closeByLoop(3);
     if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)) != .SUCCESS) protocol.die(.sandbox);
     limit(.AS, 768 * 1024 * 1024);
     limit(.CPU, 10);
@@ -140,4 +150,31 @@ test "another architecture's numbers, and the 32 bit and x32 numbers, are killed
 
 test "the allowed numbers are all different" {
     for (allowed, 0..) |a, i| for (allowed[i + 1 ..]) |b| try testing.expect(a != b);
+}
+
+test "without close_range, every descriptor up to the hard limit is closed, not only the first 1023" {
+    var lim: linux.rlimit = undefined;
+    if (linux.errno(linux.getrlimit(.NOFILE, &lim)) != .SUCCESS) return error.SkipZigTest;
+    if (lim.max < 2100) return error.SkipZigTest;
+    const saved = lim;
+    lim.cur = 2100;
+    if (linux.errno(linux.setrlimit(.NOFILE, &lim)) != .SUCCESS) return error.SkipZigTest;
+    defer _ = linux.setrlimit(.NOFILE, &saved);
+    var fds: [2]i32 = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&fds, .{})));
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup3(fds[1], 2000, 0)));
+    defer _ = linux.close(2000);
+    // A child, because the loop closes every descriptor the test process itself may still use.
+    const pid = linux.fork();
+    if (pid == 0) {
+        closeByLoop(3);
+        const r = linux.fcntl(2000, linux.F.GETFD, 0);
+        linux.exit_group(if (linux.errno(r) == .BADF) 0 else 1);
+    }
+    try testing.expect(@as(isize, @bitCast(pid)) > 0);
+    var status: i32 = 0;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.waitpid(@intCast(pid), &status, 0)));
+    try testing.expectEqual(@as(i32, 0), status);
 }
