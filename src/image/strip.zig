@@ -1,0 +1,540 @@
+//! Removes metadata (EXIF, XMP, comments, ...) from JPEG and PNG files without decoding them
+//! (spec 3a, section 3). The output keeps every byte of the picture data: only the segments
+//! and chunks that carry no picture are left out. Streaming; the only buffer that grows is one
+//! EXIF block (at most 64 KiB), read to find the Orientation.
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+pub const Kind = enum { jpeg, png };
+
+const jpeg_magic = [_]u8{ 0xFF, 0xD8, 0xFF };
+const png_magic = [_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+
+/// What the first bytes of a file say it is; null for anything else (including GIF and WebP).
+pub fn detect(head: []const u8) ?Kind {
+    if (std.mem.startsWith(u8, head, &png_magic)) return .png;
+    if (std.mem.startsWith(u8, head, &jpeg_magic)) return .jpeg;
+    return null;
+}
+
+/// `Malformed`: the structure cannot be walked (truncated, a length that overruns the file,
+/// a missing IHDR/IEND/EOI, an unknown critical chunk). Nothing about the picture is checked.
+pub const Error = error{ Malformed, ReadFailed, WriteFailed, OutOfMemory };
+
+/// Copies `r` to `w` without the metadata, then flushes `w`. `kind` comes from `detect`.
+pub fn strip(gpa: Allocator, kind: Kind, r: *Io.Reader, w: *Io.Writer) Error!void {
+    switch (kind) {
+        .jpeg => try stripJpeg(gpa, r, w),
+        .png => try stripPng(gpa, r, w),
+    }
+    try w.flush();
+}
+
+fn readErr(e: Io.Reader.Error) Error {
+    return switch (e) {
+        error.EndOfStream => error.Malformed,
+        error.ReadFailed => error.ReadFailed,
+    };
+}
+
+fn streamErr(e: Io.Reader.StreamError) Error {
+    return switch (e) {
+        error.EndOfStream => error.Malformed,
+        error.ReadFailed => error.ReadFailed,
+        error.WriteFailed => error.WriteFailed,
+    };
+}
+
+fn peekN(r: *Io.Reader, n: usize) Error![]u8 {
+    return r.peek(n) catch |e| return readErr(e);
+}
+
+/// Copies exactly `n` bytes.
+fn copyN(r: *Io.Reader, w: *Io.Writer, n: u64) Error!void {
+    r.streamExact64(w, n) catch |e| return streamErr(e);
+}
+
+fn skipN(r: *Io.Reader, n: u64) Error!void {
+    r.discardAll64(n) catch |e| return readErr(e);
+}
+
+// ---- Orientation ----------------------------------------------------------------
+
+/// The Orientation (1 to 8) in IFD0 of a TIFF block (the part of an EXIF block after
+/// `Exif\0\0`), or null. Every offset and count is checked against the block; any mismatch is null.
+fn orientationOf(t: []const u8) ?u8 {
+    if (t.len < 8) return null;
+    const endian: std.builtin.Endian = if (std.mem.eql(u8, t[0..2], "MM"))
+        .big
+    else if (std.mem.eql(u8, t[0..2], "II"))
+        .little
+    else
+        return null;
+    if (std.mem.readInt(u16, t[2..4], endian) != 42) return null;
+    const off: usize = std.mem.readInt(u32, t[4..8], endian);
+    if (off > t.len or t.len - off < 2) return null;
+    const count: usize = std.mem.readInt(u16, t[off..][0..2], endian);
+    const entries = off + 2;
+    if (count * 12 > t.len - entries) return null;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const e = t[entries + i * 12 ..][0..12];
+        if (std.mem.readInt(u16, e[0..2], endian) != 0x0112) continue;
+        if (std.mem.readInt(u16, e[2..4], endian) != 3) return null; // SHORT
+        if (std.mem.readInt(u32, e[4..8], endian) != 1) return null; // one value
+        const v = std.mem.readInt(u16, e[8..10], endian);
+        return if (v >= 1 and v <= 8) @intCast(v) else null;
+    }
+    return null;
+}
+
+/// A TIFF block holding the Orientation and nothing else (26 bytes).
+fn minimalTiff(orientation: u8) [26]u8 {
+    return .{
+        'M', 'M', 0, 42, 0, 0, 0, 8, // byte order, magic, IFD0 at 8
+        0, 1, // one entry
+        0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, orientation, 0, 0, // Orientation, SHORT, 1, value
+        0, 0, 0, 0, // no next IFD
+    };
+}
+
+// ---- JPEG -------------------------------------------------------------------------
+
+/// Segments that carry the picture or its colours stay; everything else goes (spec 3.2).
+fn stripJpeg(gpa: Allocator, r: *Io.Reader, w: *Io.Writer) Error!void {
+    const soi = try peekN(r, 2);
+    if (soi[0] != 0xFF or soi[1] != 0xD8) return error.Malformed;
+    r.toss(2);
+    try w.writeAll(&.{ 0xFF, 0xD8 });
+
+    var seen_sof = false;
+    var seen_sos = false;
+    var exif_done = false;
+    while (true) {
+        const m = try jpegMarker(r);
+        switch (m) {
+            0xD9 => { // EOI: whatever follows is dropped
+                if (!seen_sos) return error.Malformed;
+                try w.writeAll(&.{ 0xFF, 0xD9 });
+                return;
+            },
+            0xD8, 0xD0...0xD7 => return error.Malformed, // a second SOI, or RSTn outside a scan
+            0x01 => continue, // TEM has no length
+            else => {},
+        }
+
+        const len_bytes = try peekN(r, 2);
+        const seg_len: usize = std.mem.readInt(u16, len_bytes[0..2], .big);
+        if (seg_len < 2) return error.Malformed;
+        const payload: u64 = seg_len - 2;
+        r.toss(2);
+        const head = try peekN(r, @intCast(@min(payload, 12)));
+
+        if (m == 0xE1 and !exif_done and std.mem.startsWith(u8, head, "Exif\x00\x00")) {
+            exif_done = true;
+            const block = try gpa.alloc(u8, @intCast(payload));
+            defer gpa.free(block);
+            r.readSliceAll(block) catch |e| return readErr(e);
+            if (orientationOf(block[6..])) |o| {
+                if (o >= 2) {
+                    const tiff = minimalTiff(o);
+                    try w.writeAll(&.{ 0xFF, 0xE1, 0x00, 0x22, 'E', 'x', 'i', 'f', 0, 0 });
+                    try w.writeAll(&tiff);
+                }
+            }
+            continue;
+        }
+
+        const keep = switch (m) {
+            0xC0...0xC7, 0xC9...0xCF => true, // SOFn, DHT (C4), DAC (CC)
+            0xDB, 0xDC, 0xDD, 0xDA => true, // DQT, DNL, DRI, SOS
+            0xE0 => std.mem.startsWith(u8, head, "JFIF\x00"),
+            0xE2 => std.mem.startsWith(u8, head, "ICC_PROFILE\x00"),
+            0xEE => std.mem.startsWith(u8, head, "Adobe"),
+            else => false,
+        };
+        if (!keep) {
+            try skipN(r, payload);
+            continue;
+        }
+
+        switch (m) {
+            0xC0...0xC3, 0xC5...0xC7, 0xC9...0xCB, 0xCD...0xCF => seen_sof = true,
+            0xDA => {
+                if (!seen_sof) return error.Malformed;
+                seen_sos = true;
+            },
+            else => {},
+        }
+        var seg_head: [4]u8 = .{ 0xFF, m, 0, 0 };
+        std.mem.writeInt(u16, seg_head[2..4], @intCast(seg_len), .big);
+        try w.writeAll(&seg_head);
+        try copyN(r, w, payload);
+        if (m == 0xDA) try copyScan(r, w);
+    }
+}
+
+/// The marker code after the next `FF`; extra `FF` fill bytes are skipped.
+fn jpegMarker(r: *Io.Reader) Error!u8 {
+    var b = r.takeByte() catch |e| return readErr(e);
+    if (b != 0xFF) return error.Malformed;
+    while (true) {
+        b = r.takeByte() catch |e| return readErr(e);
+        if (b == 0xFF) continue;
+        if (b == 0x00) return error.Malformed;
+        return b;
+    }
+}
+
+/// Copies entropy-coded data up to, not including, the next real marker (`FF 00` and RSTn belong
+/// to the data).
+fn copyScan(r: *Io.Reader, w: *Io.Writer) Error!void {
+    while (true) {
+        const buf = r.peekGreedy(1) catch |e| return readErr(e);
+        if (std.mem.indexOfScalar(u8, buf, 0xFF)) |i| {
+            try w.writeAll(buf[0..i]);
+            r.toss(i);
+            const two = try peekN(r, 2);
+            const next = two[1];
+            if (next == 0x00 or (next >= 0xD0 and next <= 0xD7)) {
+                try w.writeAll(two);
+                r.toss(2);
+            } else if (next == 0xFF) {
+                try w.writeByte(0xFF);
+                r.toss(1);
+            } else {
+                return;
+            }
+        } else {
+            try w.writeAll(buf);
+            r.toss(buf.len);
+        }
+    }
+}
+
+// ---- PNG --------------------------------------------------------------------------
+
+fn stripPng(gpa: Allocator, r: *Io.Reader, w: *Io.Writer) Error!void {
+    _ = gpa;
+    _ = r;
+    _ = w;
+    return error.Malformed;
+}
+
+// ---- tests ------------------------------------------------------------------------
+
+const testing = std.testing;
+const A = testing.allocator;
+const List = std.ArrayList(u8);
+
+fn run(kind: Kind, input: []const u8, out: *Io.Writer.Allocating) Error!void {
+    var r: Io.Reader = .fixed(input);
+    return strip(A, kind, &r, &out.writer);
+}
+
+fn expectStripped(kind: Kind, input: []const u8, expected: []const u8) !void {
+    var out: Io.Writer.Allocating = .init(A);
+    defer out.deinit();
+    try run(kind, input, &out);
+    try testing.expectEqualSlices(u8, expected, out.written());
+}
+
+fn expectMalformed(kind: Kind, input: []const u8) !void {
+    var out: Io.Writer.Allocating = .init(A);
+    defer out.deinit();
+    try testing.expectError(error.Malformed, run(kind, input, &out));
+}
+
+/// A TIFF block with Make, Orientation and a GPS pointer (50 bytes), as a camera writes it.
+fn testTiff(endian: std.builtin.Endian, orientation: u16) [50]u8 {
+    var t: [50]u8 = @splat(0);
+    t[0] = if (endian == .big) 'M' else 'I';
+    t[1] = t[0];
+    std.mem.writeInt(u16, t[2..4], 42, endian);
+    std.mem.writeInt(u32, t[4..8], 8, endian);
+    std.mem.writeInt(u16, t[8..10], 3, endian);
+    const entries = [_]struct { tag: u16, ty: u16, count: u32, value: u32 }{
+        .{ .tag = 0x010F, .ty = 2, .count = 4, .value = 0x41424300 }, // Make: "ABC"
+        .{ .tag = 0x0112, .ty = 3, .count = 1, .value = @as(u32, orientation) << 16 },
+        .{ .tag = 0x8825, .ty = 4, .count = 1, .value = 1234 }, // GPS IFD pointer
+    };
+    for (entries, 0..) |e, i| {
+        const at = 10 + i * 12;
+        std.mem.writeInt(u16, t[at..][0..2], e.tag, endian);
+        std.mem.writeInt(u16, t[at + 2 ..][0..2], e.ty, endian);
+        std.mem.writeInt(u32, t[at + 4 ..][0..4], e.count, endian);
+        if (e.ty == 3) {
+            std.mem.writeInt(u16, t[at + 8 ..][0..2], @intCast(e.value >> 16), endian);
+        } else {
+            std.mem.writeInt(u32, t[at + 8 ..][0..4], e.value, endian);
+        }
+    }
+    return t;
+}
+
+test "detect: JPEG and PNG by their first bytes, nothing else" {
+    try testing.expectEqual(Kind.jpeg, detect("\xFF\xD8\xFF\xE0").?);
+    try testing.expectEqual(Kind.png, detect("\x89PNG\r\n\x1a\n\x00").?);
+    try testing.expect(detect("GIF89a") == null);
+    try testing.expect(detect("RIFF....WEBP") == null);
+    try testing.expect(detect("\xFF\xD8") == null);
+    try testing.expect(detect("") == null);
+}
+
+test "orientationOf reads big and little endian, and refuses anything that does not fit" {
+    try testing.expectEqual(@as(?u8, 6), orientationOf(&testTiff(.big, 6)));
+    try testing.expectEqual(@as(?u8, 8), orientationOf(&testTiff(.little, 8)));
+    try testing.expectEqual(@as(?u8, 1), orientationOf(&testTiff(.big, 1)));
+    try testing.expectEqual(@as(?u8, null), orientationOf(&testTiff(.big, 0)));
+    try testing.expectEqual(@as(?u8, null), orientationOf(&testTiff(.big, 9)));
+    const t = testTiff(.big, 6);
+    // Cut anywhere: never read past the block.
+    for (0..t.len) |n| _ = orientationOf(t[0..n]);
+    try testing.expectEqual(@as(?u8, null), orientationOf(t[0..30])); // the entry table is cut
+    var bad = t;
+    bad[3] = 43; // not the TIFF magic
+    try testing.expectEqual(@as(?u8, null), orientationOf(&bad));
+    bad = t;
+    std.mem.writeInt(u32, bad[4..8], 0xFFFF_FFF0, .big); // IFD0 far outside the block
+    try testing.expectEqual(@as(?u8, null), orientationOf(&bad));
+    bad = t;
+    std.mem.writeInt(u16, bad[8..10], 0xFFFF, .big); // more entries than bytes
+    try testing.expectEqual(@as(?u8, null), orientationOf(&bad));
+    bad = t;
+    std.mem.writeInt(u16, bad[24..26], 4, .big); // Orientation stored as LONG
+    try testing.expectEqual(@as(?u8, null), orientationOf(&bad));
+}
+
+// ---- JPEG tests ---------------------------------------------------------------------
+
+/// Appends `FF marker length payload`.
+fn seg(list: *List, marker: u8, payload: []const u8) !void {
+    try list.appendSlice(A, &.{ 0xFF, marker });
+    var len: [2]u8 = undefined;
+    std.mem.writeInt(u16, &len, @intCast(payload.len + 2), .big);
+    try list.appendSlice(A, &len);
+    try list.appendSlice(A, payload);
+}
+
+const jpeg_scan = [_]u8{ 0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD0, 0x56, 0x78 }; // FF00 stuffing and RST0
+
+/// A JPEG made of the parts that must survive, with `exif` (a whole APP1 payload) right after
+/// SOI when given, and with metadata segments and trailing bytes when `junk`.
+fn buildJpeg(list: *List, exif: ?[]const u8, junk: bool) !void {
+    try list.appendSlice(A, &.{ 0xFF, 0xD8 });
+    if (exif) |p| try seg(list, 0xE1, p);
+    try seg(list, 0xE0, "JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+    if (junk) {
+        try seg(list, 0xE1, "http://ns.adobe.com/xap/1.0/\x00<x:xmpmeta/>");
+        try seg(list, 0xFE, "taken at the secret place");
+        try seg(list, 0xED, "Photoshop 3.0\x008BIM");
+        try seg(list, 0xEC, "Ducky");
+        try seg(list, 0xE0, "JFXX\x00thumbnail");
+    }
+    try seg(list, 0xE2, "ICC_PROFILE\x00\x01\x01profile-bytes");
+    try seg(list, 0xEE, "Adobe\x00\x64\x00\x00\x00\x00\x01");
+    try seg(list, 0xDB, "\x00\x07\x07\x07\x07");
+    try seg(list, 0xC0, "\x08\x00\x10\x00\x10\x01\x01\x11\x00");
+    try seg(list, 0xC4, "\x00\x01\x02\x03");
+    try seg(list, 0xDA, "\x01\x01\x00\x00\x3F\x00");
+    try list.appendSlice(A, &jpeg_scan);
+    try list.appendSlice(A, &.{ 0xFF, 0xD9 });
+    if (junk) try list.appendSlice(A, "TRAILER-after-EOI");
+}
+
+fn exifPayload(list: *List, tiff: []const u8) ![]const u8 {
+    list.clearRetainingCapacity();
+    try list.appendSlice(A, "Exif\x00\x00");
+    try list.appendSlice(A, tiff);
+    return list.items;
+}
+
+test "jpeg: metadata segments and trailing bytes go, every other byte is copied" {
+    var clean: List = .empty;
+    defer clean.deinit(A);
+    try buildJpeg(&clean, null, false);
+
+    var tmp: List = .empty;
+    defer tmp.deinit(A);
+    const exif = try exifPayload(&tmp, &testTiff(.big, 1)); // Orientation 1: nothing to keep
+    var dirty: List = .empty;
+    defer dirty.deinit(A);
+    try buildJpeg(&dirty, exif, true);
+
+    try testing.expect(dirty.items.len > clean.items.len);
+    try expectStripped(.jpeg, dirty.items, clean.items);
+    // Already clean: unchanged.
+    try expectStripped(.jpeg, clean.items, clean.items);
+}
+
+test "jpeg: the Orientation survives as a minimal EXIF block where the original stood" {
+    for ([_]std.builtin.Endian{ .big, .little }) |endian| {
+        for ([_]u8{ 2, 3, 4, 5, 6, 7, 8 }) |o| {
+            var tmp: List = .empty;
+            defer tmp.deinit(A);
+            var dirty: List = .empty;
+            defer dirty.deinit(A);
+            try buildJpeg(&dirty, try exifPayload(&tmp, &testTiff(endian, o)), true);
+
+            var tmp2: List = .empty;
+            defer tmp2.deinit(A);
+            var expected: List = .empty;
+            defer expected.deinit(A);
+            try buildJpeg(&expected, try exifPayload(&tmp2, &minimalTiff(o)), false);
+            try expectStripped(.jpeg, dirty.items, expected.items);
+        }
+    }
+}
+
+test "jpeg: an EXIF block without a usable Orientation leaves no EXIF block" {
+    var clean: List = .empty;
+    defer clean.deinit(A);
+    try buildJpeg(&clean, null, false);
+
+    const t = testTiff(.big, 6);
+    var cut = t;
+    std.mem.writeInt(u16, cut[8..10], 9, .big); // claims 9 entries, holds 3
+    var wrong_type = t;
+    std.mem.writeInt(u16, wrong_type[24..26], 4, .big);
+    const cases = [_][]const u8{ t[0..20], &cut, &wrong_type, "garbage", "" };
+    for (cases) |tiff| {
+        var tmp: List = .empty;
+        defer tmp.deinit(A);
+        var input: List = .empty;
+        defer input.deinit(A);
+        try buildJpeg(&input, try exifPayload(&tmp, tiff), false);
+        try expectStripped(.jpeg, input.items, clean.items);
+    }
+}
+
+test "jpeg: only the first EXIF block counts, a second one is dropped" {
+    var tmp: List = .empty;
+    defer tmp.deinit(A);
+    var input: List = .empty;
+    defer input.deinit(A);
+    try input.appendSlice(A, &.{ 0xFF, 0xD8 });
+    try seg(&input, 0xE1, try exifPayload(&tmp, &testTiff(.big, 3)));
+    var tmp2: List = .empty;
+    defer tmp2.deinit(A);
+    try seg(&input, 0xE1, try exifPayload(&tmp2, &testTiff(.big, 8)));
+    const tail = [_]u8{ 0xFF, 0xDB, 0x00, 0x03, 0x00, 0xFF, 0xC0, 0x00, 0x02, 0xFF, 0xDA, 0x00, 0x02, 0x55, 0xFF, 0xD9 };
+    try input.appendSlice(A, &tail);
+
+    var out: Io.Writer.Allocating = .init(A);
+    defer out.deinit();
+    try run(.jpeg, input.items, &out);
+    const o = out.written();
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, o, "Exif\x00\x00"));
+    const at = std.mem.indexOf(u8, o, "Exif\x00\x00").?;
+    try testing.expectEqual(@as(u8, 3), o[at + 6 + 19]); // Orientation of the first block
+}
+
+test "jpeg: every truncation is Malformed, never a crash" {
+    var tmp: List = .empty;
+    defer tmp.deinit(A);
+    var full: List = .empty;
+    defer full.deinit(A);
+    try buildJpeg(&full, try exifPayload(&tmp, &testTiff(.big, 6)), false);
+    for (0..full.items.len) |n| try expectMalformed(.jpeg, full.items[0..n]);
+    var out: Io.Writer.Allocating = .init(A);
+    defer out.deinit();
+    try run(.jpeg, full.items, &out); // the whole file is fine
+}
+
+test "jpeg: a broken structure is Malformed" {
+    const cases = [_][]const u8{
+        "\xFF\xD9", // no SOI
+        "\xFF\xD8", // nothing after SOI
+        "\xFF\xD8\xFF\xD9", // EOI before any scan
+        "\xFF\xD8\xFF\xDB\x00\x01", // a segment shorter than its own length field
+        "\xFF\xD8\xFF\xDB\x00\x00",
+        "\xFF\xD8\xFF\xE0\xFF\xFF", // length reaches far past the end
+        "\xFF\xD8\xFF\xDA\x00\x02\x55\xFF\xD9", // a scan before any frame header
+        "\xFF\xD8x\xFF\xD9", // a stray byte between segments
+        "\xFF\xD8\xFF\x00", // FF 00 outside a scan
+        "\xFF\xD8\xFF\xD8", // second SOI
+        "\xFF\xD8\xFF\xD3\xFF\xD9", // RSTn outside a scan
+    };
+    for (cases) |c| try expectMalformed(.jpeg, c);
+}
+
+test "jpeg: random damage never crashes and a success is still a JPEG" {
+    var tmp: List = .empty;
+    defer tmp.deinit(A);
+    var base: List = .empty;
+    defer base.deinit(A);
+    try buildJpeg(&base, try exifPayload(&tmp, &testTiff(.little, 6)), true);
+
+    var prng = std.Random.DefaultPrng.init(0x3A01);
+    const rnd = prng.random();
+    const work = try A.alloc(u8, base.items.len);
+    defer A.free(work);
+    for (0..30_000) |_| {
+        @memcpy(work, base.items);
+        for (0..rnd.intRangeAtMost(usize, 1, 4)) |_| work[rnd.uintLessThan(usize, work.len)] = rnd.int(u8);
+        const used = if (rnd.boolean()) work else work[0..rnd.uintLessThan(usize, work.len)];
+        var out: Io.Writer.Allocating = .init(A);
+        defer out.deinit();
+        run(.jpeg, used, &out) catch |e| {
+            try testing.expect(e == error.Malformed);
+            continue;
+        };
+        const o = out.written();
+        try testing.expect(std.mem.startsWith(u8, o, "\xFF\xD8") and std.mem.endsWith(u8, o, "\xFF\xD9"));
+    }
+}
+
+test "jpeg: a progressive file keeps every scan, the tables between them and the DNL" {
+    var input: List = .empty;
+    defer input.deinit(A);
+    var expected: List = .empty;
+    defer expected.deinit(A);
+    for ([_]*List{ &input, &expected }, 0..) |list, i| {
+        try list.appendSlice(A, &.{ 0xFF, 0xD8 });
+        try seg(list, 0xC2, "\x08\x00\x10\x00\x10\x01\x01\x11\x00"); // SOF2, progressive
+        try seg(list, 0xC4, "\x00\x01");
+        try seg(list, 0xDA, "\x01\x01\x00\x00\x3F\x00");
+        try list.appendSlice(A, &jpeg_scan);
+        if (i == 0) try seg(list, 0xED, "dropped between two scans");
+        try seg(list, 0xC4, "\x10\x02");
+        try seg(list, 0xDA, "\x01\x01\x00\x01\x3F\x00");
+        try list.appendSlice(A, "\x9A\xFF\x00\xFF\xD7\xBC");
+        try seg(list, 0xDC, "\x00\x10");
+        try list.appendSlice(A, &.{ 0xFF, 0xD9 });
+    }
+    try expectStripped(.jpeg, input.items, expected.items);
+}
+
+test "jpeg: dropped segments are skipped, not held in memory" {
+    var clean: List = .empty;
+    defer clean.deinit(A);
+    try buildJpeg(&clean, null, false);
+
+    const filler = try A.alloc(u8, 65_533);
+    defer A.free(filler);
+    @memset(filler, 'x');
+    var input: List = .empty;
+    defer input.deinit(A);
+    try input.appendSlice(A, &.{ 0xFF, 0xD8 });
+    for (0..100) |_| try seg(&input, 0xFE, filler); // 6.5 MB of comments
+    try input.appendSlice(A, clean.items[2..]);
+
+    var small: [1024]u8 = undefined; // all the memory strip may use when there is no EXIF block
+    var fba = std.heap.FixedBufferAllocator.init(&small);
+    var r: Io.Reader = .fixed(input.items);
+    var out: Io.Writer.Allocating = .init(A);
+    defer out.deinit();
+    try strip(fba.allocator(), .jpeg, &r, &out.writer);
+    try testing.expectEqualSlices(u8, clean.items, out.written());
+}
+
+test "jpeg: a failing output is WriteFailed, not a bad image" {
+    var clean: List = .empty;
+    defer clean.deinit(A);
+    try buildJpeg(&clean, null, false);
+    var buf: [10]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    var r: Io.Reader = .fixed(clean.items);
+    try testing.expectError(error.WriteFailed, strip(A, .jpeg, &r, &w));
+}
