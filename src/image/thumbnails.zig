@@ -189,7 +189,11 @@ pub const Service = struct {
         try self.root.createDirPath(self.io, storage.tmp_dir);
         var tmp_buf: [storage.tmp_dir.len + 1 + 16]u8 = undefined;
         const tmp = storage.tempName(self.io, &tmp_buf);
-        try self.root.writeFile(self.io, .{ .sub_path = tmp, .data = bytes });
+        // A write that fails halfway (a full disk) leaves what fitted: it would stay until the next start.
+        self.root.writeFile(self.io, .{ .sub_path = tmp, .data = bytes }) catch |err| {
+            storage.discard(self.io, self.root, tmp);
+            return err;
+        };
         storage.place(self.io, self.root, tmp, rel) catch |err| {
             storage.discard(self.io, self.root, tmp);
             return err;
@@ -440,4 +444,29 @@ test "a thumbnail that cannot be stored is still answered, and nothing is rememb
     try testing.expectEqual(Kind.jpeg, got.thumbnail.kind);
     try testing.expectEqual(@as(usize, 0), fx.svc.failed.count());
     try testing.expectEqual(@as(usize, 1), fx.runs());
+}
+
+test "a thumbnail whose write fails halfway leaves nothing in tmp/" {
+    // The worker says a 4000 byte JPEG; the file size limit of the process lets 1000 bytes of it be written, so the
+    // write fails after it has begun (what a full disk does).
+    var fx: Fx = undefined;
+    try fx.init("printf '\\000\\000\\000\\017\\240\\377\\330\\377\\340'; head -c 3996 /dev/zero", &.{.{ "a.png", "GIF89a....." }}, 1, 8);
+    defer fx.deinit();
+    const ignore: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var old_action: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.XFSZ, &ignore, &old_action);
+    defer std.posix.sigaction(.XFSZ, &old_action, null);
+    const old_limit = try std.posix.getrlimit(.FSIZE);
+    try std.posix.setrlimit(.FSIZE, .{ .cur = 1000, .max = old_limit.max });
+    const got = fx.svc.get(testing.allocator, 1, 5, "a.png");
+    std.posix.setrlimit(.FSIZE, old_limit) catch {};
+    defer testing.allocator.free(got.thumbnail.bytes);
+    // Still answered, with what the worker made...
+    try testing.expectEqual(@as(usize, 4000), got.thumbnail.bytes.len);
+    try testing.expect(!fx.thumbnailExists("a.png"));
+    // ...and nothing is left behind in tmp/.
+    var dir = try fx.tmp.dir.openDir(testing.io, storage.tmp_dir, .{ .iterate = true });
+    defer dir.close(testing.io);
+    var it = dir.iterate();
+    try testing.expect((try it.next(testing.io)) == null);
 }
