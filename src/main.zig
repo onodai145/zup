@@ -13,6 +13,7 @@ const web = @import("web/ui.zig");
 const image_worker = @import("image/worker.zig");
 const image_runner = @import("image/runner.zig");
 const image_selftest = @import("image/selftest.zig");
+const image_thumbnails = @import("image/thumbnails.zig");
 
 const log = std.log.scoped(.zup);
 
@@ -108,7 +109,9 @@ pub fn main(init: std.process.Init) !void {
 
     // The image worker (3a spec, sections 5.1 and 5.4): on only if it does its work under its own sandbox.
     var thumbnails: image_runner.Runner = undefined;
-    var thumbnails_on = false;
+    var thumbnail_service: image_thumbnails.Service = undefined;
+    var thumbnail_service_ready = false;
+    defer if (thumbnail_service_ready) thumbnail_service.deinit();
     if (!cfg.thumbnails) {
         log.info("thumbnail: disabled: THUMBNAILS is false", .{});
     } else if (!image_selftest.supported) {
@@ -121,7 +124,9 @@ pub fn main(init: std.process.Init) !void {
         if (image_selftest.check(&thumbnails, init.gpa)) |p| {
             log.warn("thumbnail: disabled: the image worker failed its check on a {s} picture: {s}", .{ p.picture, p.why });
         } else {
-            thumbnails_on = true;
+            thumbnail_service = try image_thumbnails.Service.init(init.gpa, io, root, &thumbnails, image_thumbnails.default_memory);
+            thumbnail_service_ready = true;
+            ui_state.thumbs = &thumbnail_service;
             log.info("thumbnails are on ({d} image workers)", .{cfg.thumbnail_workers});
         }
     }

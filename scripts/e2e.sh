@@ -300,11 +300,44 @@ views_of() { sql "SELECT views FROM uploads WHERE name='$1'" | tail -1; }
 
 LIST=$(page /u/uploads)
 check_contains "list: shows the original name" "one.png" "$LIST"
-check_contains "list: an image is shown from the same origin" "src=\"/$P1\"" "$LIST"
+check_contains "list: a picture is the thumbnail of the upload, from the same origin" "src=\"/u/uploads/$(sql "SELECT id FROM uploads WHERE name='$P1'" | tail -1)/thumbnail\"" "$LIST"
 check_contains "list: usage in the header" "Uploads: 3 (11 B)" "$LIST"
 b=$(views_of "$P1")
 curl -s -m 5 -o /dev/null -b "$B" -H "$H" -H 'X-Forwarded-For: 198.51.100.1' "$U/$P1"
 check "list: the owner's image load is not a view" "$b" "$(views_of "$P1")"
+
+# ---- thumbnails (3a spec, section 4) ----------------------------------------------------------------
+FIX="$HERE/../src/image/testdata"
+id_of() { sql "SELECT id FROM uploads WHERE name='$1'" | tail -1; }
+# thumb ID -> "<status> <content-type> <cache-control>"; the body is left in $WORK/th.body
+thumb() {
+  s=$(curl -s -m 20 -b "$B" -H "$H" -D "$WORK/th.head" -o "$WORK/th.body" -w '%{http_code}' "$U/u/uploads/$1/thumbnail")
+  echo "$s $(sed -n 's/^content-type: *//Ip' "$WORK/th.head" | tr -d '\r') $(sed -n 's/^cache-control: *//Ip' "$WORK/th.head" | tr -d '\r')"
+}
+# where ID goes when there is no thumbnail: "<status> <path>"
+thumb_to() { curl -s -m 20 -b "$B" -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" "$U/u/uploads/$1/thumbnail" | sed 's|http://[^/]*||'; }
+upf() { json_name "$(curl -s -m 5 -F key=WEBKEY -F "file=@$1" "$U/api/upload")"; }
+TJ=$(upf "$FIX/selftest.jpg"); TP=$(upf "$FIX/selftest.png"); TG=$(upf "$FIX/selftest.gif"); TC=$(upf "$FIX/cmyk.jpg")
+check "thumbnail: a JPEG is answered with a JPEG, cached privately" "200 image/jpeg private, max-age=3600" "$(thumb "$(id_of "$TJ")")"
+check "thumbnail: ... which is JPEG data" "ffd8ff" "$(head -c 3 "$WORK/th.body" | hex_of)"
+check "thumbnail: ... and stored under thumbnails/" "yes" "$([ -s "$ST/thumbnails/$(dir_of "$TJ")/$TJ" ] && echo yes || echo no)"
+printf '\377\330\377MARK' > "$ST/thumbnails/$(dir_of "$TJ")/$TJ"
+thumb "$(id_of "$TJ")" >/dev/null
+check "thumbnail: the second request is the stored file, not a new one" "ffd8ff4d41524b" "$(head -c 7 "$WORK/th.body" | hex_of)"
+check "thumbnail: a PNG is answered with a PNG" "200 image/png private, max-age=3600" "$(thumb "$(id_of "$TP")")"
+check "thumbnail: ... which is PNG data" "89504e47" "$(head -c 4 "$WORK/th.body" | hex_of)"
+check "thumbnail: a GIF is answered with a PNG (its first frame)" "200 image/png private, max-age=3600" "$(thumb "$(id_of "$TG")")"
+check "thumbnail: a picture the worker refuses is the file itself" "302 /$TC" "$(thumb_to "$(id_of "$TC")")"
+check "thumbnail: ... and asking again does not start the worker again" "302 /$TC" "$(thumb_to "$(id_of "$TC")")"
+check "thumbnail: ... one warning for the two requests" "1" "$(grep -c "thumbnail: worker failed for user 4 image $(id_of "$TC"):" "$WORK/server.log")"
+check "thumbnail: a file that is not a picture is the file itself, no worker" "302 /$P1" "$(thumb_to "$(id_of "$P1")")"
+check "thumbnail: ... and no warning" "0" "$(grep -c "thumbnail: worker failed for user 4 image $(id_of "$P1"):" "$WORK/server.log")"
+check "thumbnail: someone else's upload is a 404" "404" "$(code "/u/uploads/$(id_of old.txt)/thumbnail")"
+check "thumbnail: a number nobody has is a 404" "404" "$(code /u/uploads/99999999/thumbnail)"
+check "thumbnail: not a number is a 404" "404" "$(code /u/uploads/x/thumbnail)"
+check "thumbnail: a post is a 405" "405" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -b "$B" -H "$H" -d x=1 "$U/u/uploads/$(id_of "$TJ")/thumbnail")"
+check "thumbnail: no session, no thumbnail" "303" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/u/uploads/$(id_of "$TJ")/thumbnail")"
+check "thumbnail: no image worker is left running" "0" "$(pgrep -c -f 'image-worker' || true)"
 
 check "preferences: saved" "303 /u/preferences?done=saved" "$(upost /u/preferences --data-urlencode timezone=Asia/Tokyo --data-urlencode pagination-items=4)"
 check "preferences: saved again" "303 /u/preferences?done=saved" "$(upost /u/preferences --data-urlencode timezone=Asia/Tokyo --data-urlencode pagination-items=4)"
