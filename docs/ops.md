@@ -38,6 +38,7 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
   **nginx の `upstream zup` のポートは `LISTEN` のポートと同じにする**(`deploy/nginx.conf.example` は 8080)。
 - `TRUSTED_PROXIES`(CIDR のカンマ区切り。既定 `127.0.0.0/8,::1`)は、`X-Forwarded-Proto` と `CLIENT_IP_HEADER` を信じる接続元。ここにない接続元のヘッダは無視する。
   `CLIENT_IP_HEADER` の既定は `X-Forwarded-For`(右から見て、信頼リストにない最初の要素を使う)。Docker と Cloudflare の構成は `docs/docker.md`。
+- `STRIP_EXIF`(旧と同じ名前。既定 `true`)は、アップロードされた JPEG と PNG から EXIF、XMP、コメントなどの付加情報を取り除く(判定は拡張子ではなく、中身の先頭のバイト列)。画像は作り直さず、付加情報の領域だけを落とすので、画素と画質は変わらない。向き(Orientation)だけは、最小の EXIF として残す。`false` なら、受け取ったまま保存する。構造を読めない JPEG と PNG は、400(`The file you're trying to upload isn't a valid image.`)で断り、何も保存しない。過去にアップロードしたファイルは書き換えない。詳細は `docs/superpowers/specs/2026-12-23-zup-image-3a-design.md` の第 3 節。
 - Web UI(第2段階。`docs/ops.md` の「Web UI」の節)の設定: `UI_BASE_PATH`(既定は空。共存の間は `/z`)、`PASSWORD_HASH_ROUNDS`(bcrypt のコスト。既定 10、4〜31)、
   `SESSION_LIFETIME`(セッションのアイドル期限、分。既定 120、1〜1440)、`LOGIN_RATE_LIMIT`(1つの接続元が 60 秒に送れる `POST /login` の回数。既定 20、1〜10000)、`SITE_NAME`(既定 `uPste`)、`OWNER_NAME` / `OWNER_EMAIL`(アカウントのトップと FAQ の連絡先)、`OWNER_GPG`(脆弱性報告用の公開鍵の URL。`https://` のみ。未設定なら出さない)、`IRC_CHANNEL` / `IRC_SERVER`(却下のメールに書く連絡先。両方あるときだけ書く。未設定、空、`null` は「なし」。各 100 / 255 文字まで)。
 - メール(第2段階の 2d)の設定。**`APP_URL` と `MAIL_HOST` の両方**を設定したときだけ、メールを送る(片方だけなら、`MailSettingIncomplete` で起動しない)。
@@ -183,7 +184,7 @@ GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'12
 ## 一時ファイル
 
 アップロードは `STORAGE_PATH/tmp/` に書いてから所定の場所へ `rename` する。クラッシュで残った一時ファイルは、
-zup が起動時に、1時間より古いものを削除する。
+zup が起動時に、1時間より古いものを削除する。JPEG と PNG は、付加情報を除いたコピーを、受け取った一時ファイルの名前に `.clean` を付けて作り、できたら受け取ったほうを消してから移す(同じ `tmp/` の中なので、掃除の対象も同じ)。
 
 ## テスト
 

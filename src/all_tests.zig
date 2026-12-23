@@ -5,6 +5,7 @@ comptime {
     _ = @import("disposition.zig");
     _ = @import("download.zig");
     _ = @import("format.zig");
+    _ = @import("image/strip.zig");
     _ = @import("json.zig");
     _ = @import("listen.zig");
     _ = @import("mail/message.zig");

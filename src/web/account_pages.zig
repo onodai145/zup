@@ -78,13 +78,19 @@ pub const FaqView = struct {
     owner_gpg: []const u8,
     /// 0: unlimited.
     quota: u64,
+    /// `STRIP_EXIF`: whether the metadata of JPEG and PNG files is removed on upload.
+    strip_exif: bool,
 };
 
 pub fn faq(arena: std.mem.Allocator, ctx: pages.Ctx, v: FaqView) pages.Error![]const u8 {
     var h = Html.init(arena);
     try pages.begin(&h, ctx, "FAQ", v.signed);
     try h.raw("<h1>FAQ</h1>\n<article>\n<h3>Is the EXIF data of my images removed?</h3>\n");
-    try h.raw("<p>No. Files are stored exactly as you upload them: EXIF data, such as where a photo was taken, stays in the file. Remove it before uploading if you do not want to share it.</p>\n</article>\n");
+    if (v.strip_exif) {
+        try h.raw("<p>Yes, for JPEG and PNG files: EXIF data, such as where a photo was taken, and other metadata, such as comments, are removed when the file is uploaded. The picture itself is not changed, and the orientation of a photo is kept. Other kinds of files are stored exactly as you upload them.</p>\n</article>\n");
+    } else {
+        try h.raw("<p>No. Files are stored exactly as you upload them: EXIF data, such as where a photo was taken, stays in the file. Remove it before uploading if you do not want to share it.</p>\n</article>\n");
+    }
     try h.raw("<article>\n<h3>How much storage do I have?</h3>\n<p>");
     if (v.quota == 0) {
         try h.raw("There is no per-user storage limit.");

@@ -3,6 +3,7 @@
 const std = @import("std");
 const Io = std.Io;
 const slug = @import("slug.zig");
+const strip = @import("image/strip.zig");
 
 pub const tmp_dir = "tmp";
 pub const Sha1Hex = [40]u8;
@@ -45,6 +46,44 @@ pub fn storeStream(io: Io, root: Io.Dir, temp_sub: []const u8, src: anytype, lim
     var digest: [20]u8 = undefined;
     hasher.final(&digest);
     return .{ .sha1 = std.fmt.bytesToHex(digest, .lower), .size = total };
+}
+
+/// Copies `src_sub` to `dst_sub` without the metadata of a JPEG or PNG (spec 3a, section 3.1) and
+/// returns the SHA-1 and size of the copy. Null, with nothing written, for any other file.
+/// error.MalformedImage: it starts like a JPEG or PNG but its structure cannot be walked.
+/// `dst_sub` is removed on every failure.
+pub fn stripCopy(io: Io, gpa: std.mem.Allocator, root: Io.Dir, src_sub: []const u8, dst_sub: []const u8) !?Stored {
+    var src = try root.openFile(io, src_sub, .{});
+    defer src.close(io);
+    var rbuf: [8192]u8 = undefined;
+    var fr = src.reader(io, &rbuf);
+    const head = fr.interface.peek(8) catch |e| switch (e) {
+        error.EndOfStream => return null, // shorter than any image header
+        error.ReadFailed => return error.ReadFailed,
+    };
+    const kind = strip.detect(head) orelse return null;
+
+    var dst = try root.createFile(io, dst_sub, .{ .exclusive = true });
+    var closed = false;
+    errdefer {
+        if (!closed) dst.close(io);
+        root.deleteFile(io, dst_sub) catch {};
+    }
+    var wbuf: [8192]u8 = undefined;
+    var fw = dst.writer(io, &wbuf);
+    var hbuf: [256]u8 = undefined;
+    var hashed = Io.Writer.Hashed(std.crypto.hash.Sha1).initHasher(&fw.interface, .init(.{}), &hbuf);
+    strip.strip(gpa, kind, &fr.interface, &hashed.writer) catch |e| {
+        return if (e == error.Malformed) error.MalformedImage else e;
+    };
+    try fw.interface.flush();
+    dst.close(io);
+    closed = true;
+
+    var digest: [20]u8 = undefined;
+    hashed.hasher.final(&digest);
+    const st = try root.statFile(io, dst_sub, .{});
+    return .{ .sha1 = std.fmt.bytesToHex(digest, .lower), .size = st.size };
 }
 
 /// Moves the temp file to its final relative path (creating directories).
@@ -179,4 +218,55 @@ test "sweepTemp without a tmp directory is a no-op" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try std.testing.expectEqual(@as(usize, 0), try sweepTemp(std.testing.io, tmp.dir, 0));
+}
+
+test "stripCopy: metadata goes, the hash and size describe the copy, other files are left alone" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, tmp_dir);
+
+    const dirty = "\xFF\xD8\xFF\xE1\x00\x08Exif\x00\x00\xFF\xDB\x00\x03\x00\xFF\xC0\x00\x02\xFF\xDA\x00\x02\x55\xFF\xD9TRAILER";
+    const clean = "\xFF\xD8\xFF\xDB\x00\x03\x00\xFF\xC0\x00\x02\xFF\xDA\x00\x02\x55\xFF\xD9";
+    try tmp.dir.writeFile(io, .{ .sub_path = "tmp/in", .data = dirty });
+    const got = (try stripCopy(io, std.testing.allocator, tmp.dir, "tmp/in", "tmp/out")).?;
+    var expected: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(clean, &expected, .{});
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(expected, .lower), &got.sha1);
+    try std.testing.expectEqual(@as(u64, clean.len), got.size);
+    var buf: [64]u8 = undefined;
+    const text = try tmp.dir.readFile(io, "tmp/out", &buf);
+    try std.testing.expectEqualStrings(clean, text);
+
+    // Not an image: null, and no copy.
+    try tmp.dir.writeFile(io, .{ .sub_path = "tmp/txt", .data = "hello" });
+    try std.testing.expect((try stripCopy(io, std.testing.allocator, tmp.dir, "tmp/txt", "tmp/txt2")) == null);
+    try std.testing.expect(!exists(io, tmp.dir, "tmp/txt2"));
+    // A GIF is not touched either.
+    try tmp.dir.writeFile(io, .{ .sub_path = "tmp/gif", .data = "GIF89a\x01\x00" });
+    try std.testing.expect((try stripCopy(io, std.testing.allocator, tmp.dir, "tmp/gif", "tmp/gif2")) == null);
+}
+
+test "stripCopy: a broken JPEG is refused and leaves no copy" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, tmp_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tmp/bad", .data = "\xFF\xD8\xFF\xE1\x00\x20only a few bytes" });
+    try std.testing.expectError(error.MalformedImage, stripCopy(io, std.testing.allocator, tmp.dir, "tmp/bad", "tmp/bad2"));
+    try std.testing.expect(!exists(io, tmp.dir, "tmp/bad2"));
+}
+
+test "stripCopy: a file shorter than a signature is not an image, a bare signature is a broken one" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, tmp_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tmp/empty", .data = "" });
+    try std.testing.expect((try stripCopy(io, std.testing.allocator, tmp.dir, "tmp/empty", "tmp/empty2")) == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tmp/short", .data = "\xFF\xD8\xFF" });
+    try std.testing.expect((try stripCopy(io, std.testing.allocator, tmp.dir, "tmp/short", "tmp/short2")) == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tmp/sig", .data = "\x89PNG\r\n\x1a\n" });
+    try std.testing.expectError(error.MalformedImage, stripCopy(io, std.testing.allocator, tmp.dir, "tmp/sig", "tmp/sig2"));
+    try std.testing.expect(!exists(io, tmp.dir, "tmp/sig2"));
 }

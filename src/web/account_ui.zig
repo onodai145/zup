@@ -173,6 +173,7 @@ pub fn faq(self: anytype, arena: Allocator, v: ui.Viewer) !ui.Response {
         .owner_email = self.cfg.owner_email,
         .owner_gpg = self.cfg.owner_gpg,
         .quota = self.cfg.user_storage_quota,
+        .strip_exif = self.cfg.strip_exif,
     }) };
 }
 
@@ -430,7 +431,8 @@ test "resources, script and FAQ" {
     try testing.expect(!has(script_reply.body, "APIKEY7")); // the key lives in the config file only
 
     const unlimited = try fx.get("/z/u/faq", me, t0);
-    try testing.expect(has(unlimited.body, "No. Files are stored exactly as you upload them"));
+    try testing.expect(has(unlimited.body, "Yes, for JPEG and PNG files: EXIF data"));
+    try testing.expect(!has(unlimited.body, "No. Files are stored exactly"));
     try testing.expect(has(unlimited.body, "There is no per-user storage limit."));
     try testing.expect(has(unlimited.body, "mailto:me@example.com"));
     try testing.expect(has(unlimited.body, "https://github.com/onodai145/zup/issues"));
@@ -440,6 +442,10 @@ test "resources, script and FAQ" {
     const limited = try fx.get("/z/u/faq", me, t0);
     try testing.expect(has(limited.body, "Each user may store up to 100 MB."));
     try testing.expect(has(limited.body, "href=\"https://example.com/key.asc\""));
+    fx.cfg.strip_exif = false;
+    const kept = try fx.get("/z/u/faq", me, t0);
+    try testing.expect(has(kept.body, "No. Files are stored exactly as you upload them"));
+    try testing.expect(!has(kept.body, "Yes, for JPEG and PNG files"));
 
     for ([_][]const u8{ "/z/u/resources", "/z/u/resources/scripts/bash", "/z/u/faq", "/z/u/preferences" }) |path| {
         try testing.expectEqualStrings("/z/login", (try fx.get(path, null, t0)).location.?);
