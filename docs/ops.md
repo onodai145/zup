@@ -39,7 +39,7 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
 - `TRUSTED_PROXIES`(CIDR のカンマ区切り。既定 `127.0.0.0/8,::1`)は、`X-Forwarded-Proto` と `CLIENT_IP_HEADER` を信じる接続元。ここにない接続元のヘッダは無視する。
   `CLIENT_IP_HEADER` の既定は `X-Forwarded-For`(右から見て、信頼リストにない最初の要素を使う)。Docker と Cloudflare の構成は `docs/docker.md`。
 - Web UI(第2段階。`docs/ops.md` の「Web UI」の節)の設定: `UI_BASE_PATH`(既定は空。共存の間は `/z`)、`PASSWORD_HASH_ROUNDS`(bcrypt のコスト。既定 10、4〜31)、
-  `SESSION_LIFETIME`(セッションのアイドル期限、分。既定 120、1〜1440)、`LOGIN_RATE_LIMIT`(1つの接続元が 60 秒に送れる `POST /login` の回数。既定 20、1〜10000)、`SITE_NAME`(既定 `uPste`)、`OWNER_NAME` / `OWNER_EMAIL`(アカウントのトップと FAQ の連絡先)、`OWNER_GPG`(脆弱性報告用の公開鍵の URL。`https://` のみ。未設定なら出さない)。
+  `SESSION_LIFETIME`(セッションのアイドル期限、分。既定 120、1〜1440)、`LOGIN_RATE_LIMIT`(1つの接続元が 60 秒に送れる `POST /login` の回数。既定 20、1〜10000)、`SITE_NAME`(既定 `uPste`)、`OWNER_NAME` / `OWNER_EMAIL`(アカウントのトップと FAQ の連絡先)、`OWNER_GPG`(脆弱性報告用の公開鍵の URL。`https://` のみ。未設定なら出さない)、`IRC_CHANNEL` / `IRC_SERVER`(却下のメールに書く連絡先。両方あるときだけ書く。未設定、空、`null` は「なし」。各 100 / 255 文字まで)。
 - メール(第2段階の 2d)の設定。**`APP_URL` と `MAIL_HOST` の両方**を設定したときだけ、メールを送る(片方だけなら、`MailSettingIncomplete` で起動しない)。
   `APP_URL`(`https://host[:port]`。メールのリンクの根拠。リクエストの `Host` は使わない。`http://` でループバック以外だと、起動時に警告する)、
   `MAIL_HOST`(IPv6 のリテラルは `[::1]` と書く。送信は確かめた)、`MAIL_PORT`(既定 587)、
@@ -49,7 +49,7 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
   メールは待ち行列(64 通)に入れ、別のスレッドが送る。画面の応答は SMTP を待たない。
   **満杯のとき、SMTP が落ちているとき、プロセスが止まるときは、メールが失われる**(保存も再送もしない。zup は SIGTERM を処理しないので、止めるときに待ち行列にあるメールは送られない)。
   失敗は `warn` で、`mail: <種類> to user <番号> failed (curl <コード>)`(コードは libcurl の `CURLcode`。例: 6 = 名前が引けない、7 = 接続できない、60 = 証明書の検証に失敗、64 = STARTTLS が使えない、67 = ログインに失敗)。
-  いま送るのは、API キーの再発行の通知と、パスワードのリセット。`APP_URL` は、zup の画面が見える側を指す(本文のリンクは `{APP_URL}{UI_BASE_PATH}/password/...`)。登録と承認のメールは、2d-3 以降。
+  いま送るのは、API キーの再発行の通知、パスワードのリセット、登録の確認、新規登録の通知(`OWNER_EMAIL` 宛て)、承認と却下の通知。メールが有効なとき、`OWNER_EMAIL` がアドレスの形でなければ、起動を止める(でなければ、登録の通知がすべて捨てられる)。`APP_URL` は、zup の画面が見える側を指す(本文のリンクは `{APP_URL}{UI_BASE_PATH}/password/...`、`/register/verify/...`、`/login`、`/a/users/requests`)。
 - zup は**作業ディレクトリの `.env`** も読む(実環境の変数が優先)。`deploy/zup.service` は `WorkingDirectory=/` を指定するので、
   systemd で動かすときに効くのは `EnvironmentFile`(`/etc/zup/zup.env`)だけ。手元で動かすときは、起動するディレクトリに `.env` を置ける。
 - 次の 2 組は手で揃える(自動では検査されない)。
@@ -81,10 +81,15 @@ GRANT DELETE ON upste.users TO 'zup'@'127.0.0.1';
 GRANT SELECT, INSERT, DELETE ON upste.password_resets TO 'zup'@'127.0.0.1';
 -- リセットの新しいパスワードは、remember_token を作り直して一緒に書く。
 GRANT UPDATE (remember_token) ON upste.users TO 'zup'@'127.0.0.1';
+-- Web UI(2d-3): 登録(列は、ここに挙げたものだけ。banned や remember_token は書けない)と、メールの確認と承認。
+GRANT INSERT (id, name, email, apikey, password, admin, enabled, confirmed, confirmation_code, created_at, updated_at) ON upste.users TO 'zup'@'127.0.0.1';
+GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'127.0.0.1';
 ```
 
+承認待ちの却下(行の削除)と、登録のときの `preferences` への行の追加は、2c と 2b の `DELETE ON users`、`INSERT ON preferences` でできる。
+
 既存の環境で、Web UI を使い始めるときは、`-- Web UI` の `GRANT` をすべて足す。2b の分を忘れると、アップロードの一覧、設定、API キーの再発行が、2c の分を忘れると、管理画面の BAN と削除がエラーになる(アップロードと配信には影響しない)。
-2d の `password_resets` の分を忘れると、リセットの依頼は、どのアドレスにも同じ応答を返すのにメールが届かない(ログに `password reset: the token for user <番号> was not stored`)。`remember_token` の分だけを忘れると、新しいパスワードの保存が 500 になる(パスワードは変わらない)。
+2d-3 の分を忘れると、登録が 500 になる(`INSERT` の分)、確認のリンクと承認が 500 になる(`UPDATE` の分)。2d の `password_resets` の分を忘れると、リセットの依頼は、どのアドレスにも同じ応答を返すのにメールが届かない(ログに `password reset: the token for user <番号> was not stored`)。`remember_token` の分だけを忘れると、新しいパスワードの保存が 500 になる(パスワードは変わらない)。
 
 ## Web UI(第2段階の 2a〜2d)
 
@@ -92,8 +97,7 @@ GRANT UPDATE (remember_token) ON upste.users TO 'zup'@'127.0.0.1';
 
 - できること: ログイン、ログアウト、アカウントのトップ(API キーの表示と再発行、API の説明、ブラウザからのアップロード)、アップロードの一覧と削除、設定(タイムゾーン、1ページの件数)、bash スクリプトの配布、FAQ、所有者の閲覧を数えない処理。
   管理画面は、ユーザーの一覧、BAN と解除、削除、ユーザーごとのアップロードの一覧と削除(下の「管理画面」)。
-  メールの設定(上の `APP_URL` と `MAIL_HOST`)があれば、パスワードのリセット(下の「パスワードのリセット」)と、API キーの再発行の通知。
-  **登録、メール確認、承認と却下は、旧 PHP のまま**(2d で zup に移す)。
+  メールの設定(上の `APP_URL` と `MAIL_HOST`)があれば、パスワードのリセット(下の「パスワードのリセット」)、登録、メール確認、承認と却下(下の「登録、メール確認、承認と却下」)、API キーの再発行の通知。
 - **共存の間は `UI_BASE_PATH=/z`** にする。画面は `/z/`、`/z/login`、`/z/assets/...` に出る。ルートの `/`、`/login`、`/u/...`、`/a/...` は PHP のまま。
   ログインの入口を zup に切り替えると、PHP のままの画面(承認の画面など)に、PHP のセッションなしで入れなくなるため。
   Traefik は `PathPrefix(`/z/`)` と `Path(`/z`)` を zup に振る(`docs/docker.md`)。最終の切り替え(2d の後)で `UI_BASE_PATH` を空にする。
@@ -126,7 +130,7 @@ GRANT UPDATE (remember_token) ON upste.users TO 'zup'@'127.0.0.1';
 - 使えるのは、`admin = 1` のユーザーと番号 1 のユーザー。ほかの人には、どのメソッドでも 404(ログインしていなければログインへ)。
 - ほかの管理者への BAN・解除・削除と、管理者のアップロードの削除は、番号 1 だけができる。番号 1 の BAN と削除、自分自身の BAN と削除は、誰もできない(403)。自分のアップロードの削除はできる。
   この規則は、画面の処理と、更新する SQL の条件の両方にある。後者は zup の処理の誤りへの備えで、乗っ取られたプロセスへの備えではない(同じ DB ユーザーが `banned` と `DELETE` の権限を持つ)。
-- メール確認と承認を待つ申請中のアカウントは、一覧に出ず、操作もできない(承認と却下は 2d)。
+- メール確認と承認を待つ申請中のアカウントは、ユーザーの一覧に出ず、そこでは操作できない。承認と却下は、「Requests」の画面(下の「登録、メール確認、承認と却下」)でする。
 - ユーザーの削除は、アカウント、設定、全アップロードとファイルを消し、元に戻せない。途中で DB が失敗したら、相手は BAN されたまま残る。もう一度削除すると、続きから終わる。
   行を消したあとで、ディレクトリ(`uploads/<md5(id)>`、`thumbnails/<md5(id)>`)を丸ごと消すので、行のないファイルも消える。ディレクトリを消せなくても応答は成功で、`could not delete` の警告が出る。
   消せなかったときは、警告に出たディレクトリを手で消す。
@@ -139,7 +143,7 @@ GRANT UPDATE (remember_token) ON upste.users TO 'zup'@'127.0.0.1';
 
 ### パスワードのリセット(`/password/email`)
 
-- `APP_URL` と `MAIL_HOST` を設定したときだけ、zup の画面がある(なければ `/password/…` は 404 で、ログイン画面の「Forgot Password」は、接頭辞なしの `/password/email`、つまり旧 PHP を指したまま)。「Register」は、2d-3 まで旧 PHP を指す。
+- `APP_URL` と `MAIL_HOST` を設定したときだけ、zup の画面がある(なければ `/password/…` は 404 で、ログイン画面の「Forgot Password」は、接頭辞なしの `/password/email`、つまり旧 PHP を指したまま)。「Register」も同じ条件で、zup の `/register` を指す(なければ旧 PHP)。
 - **`SELECT, INSERT, DELETE ON password_resets` の権限が要る。** テーブルは、旧 Laravel のマイグレーションのもの(`email`、`token`、`created_at`)を使う。
 - リンクは 60 分、1 回だけ使える。DB には、トークンの SHA-256 だけを入れる。旧 PHP が出したリンクは zup では使えず、zup のリンクは旧 PHP で使えない。同じリンクで同時に 2 回送ると、パスワードを変えるのは片方だけで、もう片方は 404。トークンの削除とパスワードの更新は 1 つのトランザクションなので、どちらかだけが済むことはない(`users` と `password_resets` が InnoDB であることが前提。MyISAM のテーブルでは巻き戻らない。移行前に `SHOW TABLE STATUS` の `Engine` で確かめる)。
 - `password_resets.created_at` は `TIMESTAMP` で、DB のセッションのタイムゾーンを通して読み書きする(アップロード日時と同じ。`docs/cutover.md`)。夏時間のあるタイムゾーンでは、時刻が戻る 1 時間の間に出したリンクが、年に一度、最大 1 時間長く使える。DB を UTC で動かせば起きない。
@@ -149,6 +153,24 @@ GRANT UPDATE (remember_token) ON upste.users TO 'zup'@'127.0.0.1';
 - アカウントのあるアドレスの依頼は、DB への書き込みが 2 回多いので、応答が少し遅い。応答の時間から、アカウントの有無を推測される余地が残る(上の回数制限で、数える回数は絞られる)。直すなら、書き込みとメールを待ち行列に渡して、応答を先に返す形になる。
 - **リンクの URL にトークンが入る。前段のプロキシ(Traefik、nginx)のアクセスログに、`/password/reset/<トークン>` が残る。** ログを読める人は、有効な 60 分の間にそのリンクを使えるので、ログの閲覧者を絞るか、このパスを記録しない設定にする。zup のログには、トークンもアドレスも出さない。
 - 設定に成功すると、そのユーザーの zup のセッションはすべて消え、`remember_token` を作り直して、旧 PHP の「ログインを記憶」の Cookie も効かなくする。旧 PHP のログイン中のセッションは、消えない。
+
+### 登録、メール確認、承認と却下(`/register`、`/a/users/requests`)
+
+- `APP_URL` と `MAIL_HOST` を設定したときだけ、`/register` がある(なければ 404 で、ログイン画面の「Register」は、旧 PHP の `/register` のまま)。`/register/verify/{code}` は、さらに `REQUIRE_EMAIL_VERIFICATION=true` のときだけ、`/a/users/requests` と承認、却下は、`REQUIRE_USER_APPROVAL=true` のときだけある(それ以外は 404)。
+- **`INSERT` と `UPDATE` の権限が要る**(上の「DB ユーザー」の `-- Web UI(2d-3)`)。
+- 最初のユーザー: `users` が空のとき、最初の登録は、管理者になり、確認も承認も要らず、すぐにログインする(メールは送らない)。ほかの登録は、設定に従って、確認と承認を待つ。最初のユーザーの番号は、(失敗した登録が番号を使い切っていても)必ず 1 にする。そのため、`users` への INSERT の権限に `id` が入っている。
+  空の `users` に 2 件の登録が同時に来ると、片方がデッドロックで戻されて失敗することがある(その人は、エラーの画面から、もう一度登録できる)。管理者が 2 人になることはない。この規則は、登録の文の読み取り側が取るロックに頼るので、zup は登録のトランザクションだけ `REPEATABLE READ` に固定する(サーバーの既定が `READ COMMITTED` でも守られる)。実 DB で、同時の登録を繰り返して確かめた(MariaDB 10.6 と 10.11。既定が `READ COMMITTED` の場合も)。**MySQL 8 と MariaDB 11.4 では未検証。** 本番がそれらなら、`scripts/test-db.sh` の `ZUP_TEST_MYSQL_IMAGE` で、`zig build test-db` を流してから使う。
+- 確認のメールのリンクは、GET で開いた時点で確認になる(旧 PHP と同じ)。メールの検査やプレビューが先にリンクを開くと、本人より先に確認される。本人が開くと 404 になるが、アカウントは確認済みなので、そのままログインできる(承認が要るなら、承認を待つ)。HEAD と POST では確認されない。
+  確認後は、承認待ちのアカウントにも、BAN されたアカウントにも、セッションを作らない(承認待ちは、ログイン画面に「承認はまだ」と出る)。
+- honeypot と最短時間: 隠し欄が埋まっている、フォームを出してから 5 秒未満、署名が不正、24 時間を超える、のいずれかの登録は、理由を伝えずに 422 で断る(ログに `warn` で、接続元と、どれかだけを書く)。
+  署名の鍵はプロセスごとに作る。**再起動すると、その前に開いたフォームは断られる**(開き直せばよい)。
+- 回数制限: 登録の投稿は、接続元ごとに 1 分に 5 回まで(超えると 429 と `Retry-After`)。パスワードの検証(bcrypt)の前に数え、断った投稿も数える。数はメモリにあり、再起動で消える。
+- 名前と、メールのアドレスの重複は、登録の画面で具体的に伝える(`The name has already been taken.` など)。リセットと違い、登録の仕組み上、避けられない。回数制限が、一覧にされるのを抑える。
+- 通知のメール: 新規登録は `OWNER_EMAIL` へ(承認が要るときは、`/a/users/requests` へのリンクつき。確認が要るときは、確認が済んだときに送る)。承認と却下は、申請者へ。却下のメールの IRC の行は、`IRC_CHANNEL` と `IRC_SERVER` の両方があるときだけ。
+- 承認と却下: 却下は、アカウントと設定の行を消す(元に戻せない)。メールは、DB の操作が成功したあとに出す。2 人の管理者が同時に承認しても、メールは 1 通。承認の最中に別の管理者が先に承認を済ませたときは、成功として扱い、メールは出さない(あとから押すと、もう申請ではないので 404)。却下の最中に承認か削除が済んでいたときは、404 で、削除もメールもしない。
+  ほかの管理者の申請は、番号 1 だけが承認と却下ができる(2c の規則と同じ)。
+- ログ: `register: user {id} created / confirmed`、`admin {id}: accepted user {id}`、`admin {id}: rejected user {id}`。アドレス、確認コード、パスワードは出ない。
+- **確認リンクの URL にコードが入る。** 前段のプロキシのアクセスログに、`/register/verify/<コード>` が残る。コードは 1 回で使い切るので、パスワードのリセットほどの危険はないが、ログの閲覧者は絞る。
 
 ## ファイルの権限(旧 PHP と共存するために必須)
 

@@ -45,6 +45,10 @@ pub const Config = struct {
     owner_email: []const u8 = "me@example.com",
     /// URL of the key to encrypt security reports with (`OWNER_GPG`); empty: none.
     owner_gpg: []const u8 = "",
+    /// A channel and a server where users can reach the owner (`IRC_CHANNEL`, `IRC_SERVER`); empty: none.
+    /// They appear in the body of the rejection mail only.
+    irc_channel: []const u8 = "",
+    irc_server: []const u8 = "",
     /// `APP_URL`: where the links in mails point (`https://host[:port]`, no path, no trailing slash).
     /// Empty exactly when `mail` is null. The `Host` header of a request is never used for them.
     app_url: []const u8 = "",
@@ -112,12 +116,16 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
     const owner_name = try parseText(arena, lookup.get("OWNER_NAME"), "Me", 1, 255);
     const owner_email = try parseText(arena, lookup.get("OWNER_EMAIL"), "me@example.com", 1, 255);
     const mail = try parseMail(arena, lookup);
+    // With mail on, the owner is told of every registration: an address nobody can send to would drop them all.
+    if (mail.settings != null and !mail_message.validAddress(owner_email)) return error.InvalidSetting;
     const owner_gpg = blk: {
         const v = lookup.get("OWNER_GPG") orelse break :blk "";
         if (v.len == 0 or isNull(v)) break :blk "";
         if (!std.mem.startsWith(u8, v, "https://") or v.len > 500) return error.InvalidSetting;
         break :blk try arena.dupe(u8, v);
     };
+    const irc_channel = try parseOptionalText(arena, lookup.get("IRC_CHANNEL"), 100);
+    const irc_server = try parseOptionalText(arena, lookup.get("IRC_SERVER"), 255);
 
     return .{
         .db_host = try arena.dupe(u8, lookup.get("DB_HOST") orelse "localhost"),
@@ -146,6 +154,8 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
         .owner_name = owner_name,
         .owner_email = owner_email,
         .owner_gpg = owner_gpg,
+        .irc_channel = irc_channel,
+        .irc_server = irc_server,
         .app_url = mail.app_url,
         .mail = mail.settings,
     };
@@ -261,6 +271,16 @@ fn parseBounded(comptime T: type, v: ?[]const u8, default: T, min: T, max: T) Er
     const n = try parseInt(T, v, default);
     if (n < min or n > max) return error.InvalidSetting;
     return n;
+}
+
+/// A value that may be missing: unset, empty, `null` and `(null)` all mean "none". No control characters
+/// (the value goes into the body of a mail).
+fn parseOptionalText(arena: std.mem.Allocator, v: ?[]const u8, max: usize) Error![]const u8 {
+    const s = v orelse return "";
+    if (s.len == 0 or isNull(s)) return "";
+    if (s.len > max) return error.InvalidSetting;
+    for (s) |ch| if (ch < 0x20 or ch == 0x7f) return error.InvalidSetting;
+    return arena.dupe(u8, s);
 }
 
 /// Free text shown on the pages (escaped there); only its length is checked.
@@ -469,6 +489,20 @@ test "mail settings: off by default, on with APP_URL and MAIL_HOST together" {
     try std.testing.expectEqualStrings("/etc/zup/ca.pem", full.mail.?.ca_file);
 }
 
+test "mail settings: an OWNER_EMAIL that is not an address stops the start when mail is on, and is left alone when it is off" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const on = "APP_URL=https://files.example.com\nMAIL_HOST=smtp.example.com\nMAIL_FROM=noreply@example.com\n";
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, on ++ "OWNER_EMAIL=not an address\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, on ++ "OWNER_EMAIL=owner@\n"));
+    const ok = try loadWith(arena, on ++ "OWNER_EMAIL=owner@example.com\n");
+    try std.testing.expectEqualStrings("owner@example.com", ok.owner_email);
+    // no mail, no notices: nothing to check (the value is only shown on the pages)
+    const off = try loadWith(arena, "OWNER_EMAIL=not an address\n");
+    try std.testing.expectEqualStrings("not an address", off.owner_email);
+}
+
 test "mail settings: one of APP_URL and MAIL_HOST without the other stops the start" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -617,6 +651,28 @@ test "UPLOAD_SLUG_LENGTH must be 1..21" {
     try std.testing.expectError(error.InvalidSetting, loadWith(arena, "UPLOAD_SLUG_LENGTH=-1\n"));
     try std.testing.expectEqual(@as(usize, 1), (try loadWith(arena, "UPLOAD_SLUG_LENGTH=1\n")).slug_length);
     try std.testing.expectEqual(@as(usize, 21), (try loadWith(arena, "UPLOAD_SLUG_LENGTH=21\n")).slug_length);
+}
+
+test "IRC_CHANNEL and IRC_SERVER: unset, empty and null mean none; control characters are refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const none = try loadWith(arena, "");
+    try std.testing.expectEqualStrings("", none.irc_channel);
+    try std.testing.expectEqualStrings("", none.irc_server);
+    const nulls = try loadWith(arena, "IRC_CHANNEL=null\nIRC_SERVER=(null)\n");
+    try std.testing.expectEqualStrings("", nulls.irc_channel);
+    try std.testing.expectEqualStrings("", nulls.irc_server);
+    const empty = try loadWith(arena, "IRC_CHANNEL=\nIRC_SERVER=\n");
+    try std.testing.expectEqualStrings("", empty.irc_channel);
+    const set = try loadWith(arena, "IRC_CHANNEL=#zup\nIRC_SERVER=irc.example.com\n");
+    try std.testing.expectEqualStrings("#zup", set.irc_channel);
+    try std.testing.expectEqualStrings("irc.example.com", set.irc_server);
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "IRC_CHANNEL=#a\tb\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "IRC_SERVER=a\x7fb\n"));
+    const long: [101]u8 = @splat('a');
+    const text = try std.fmt.allocPrint(arena, "IRC_CHANNEL={s}\n", .{long});
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, text));
 }
 
 test "PER_UPLOAD_LIMIT and USER_STORAGE_QUOTA overflow is a configuration error" {

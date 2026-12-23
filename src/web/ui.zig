@@ -17,6 +17,8 @@ const outbox = @import("../mail/outbox.zig");
 const pages = @import("pages.zig");
 const password = @import("password.zig");
 const password_ui = @import("password_ui.zig");
+const register_ui = @import("register_ui.zig");
+const requests_ui = @import("requests_ui.zig");
 const session = @import("session.zig");
 const throttle = @import("throttle.zig");
 const tz = @import("tz.zig");
@@ -31,6 +33,11 @@ pub const secure_cookie_name = "__Host-" ++ cookie_name;
 
 fn cookieName(secure: bool) []const u8 {
     return if (secure) secure_cookie_name else cookie_name;
+}
+
+/// The id of the session cookie the request carries, if any (not checked).
+pub fn sessionId(req: Request) ?[]const u8 {
+    return forms.cookie(req.cookie, cookieName(req.secure));
 }
 
 /// The login form's own cookie (spec section 8): a random value the form's token is derived from.
@@ -62,6 +69,9 @@ const msg_banned = "You have been banned. Contact an admin if you believe that t
 const msg_logged_out = "You have been logged out.";
 const msg_reset_sent = "If that address belongs to an account, we have sent a link to reset the password.";
 const msg_reset_done = "Your password has been reset. Please sign in.";
+const msg_registered_confirm = "Please check your email for a confirmation code.";
+const msg_registered_pending = "Your account request has been successfully registered. You will receive a notification email at the address you gave when an admin accepts or rejects your request.";
+const msg_confirmed_pending = "Your email has been confirmed. Your account has not been approved yet. You will be notified via email when your account status changes.";
 /// Password checks that may wait for a slot; past them a sign-in is turned away (spec section 6).
 const max_verify_queue: u32 = 32;
 const msg_busy = "The server is busy. Please try again in a few seconds.";
@@ -153,6 +163,9 @@ const Route = union(enum) {
     delete_one: []const u8,
     admin_home,
     admin_users,
+    admin_requests,
+    admin_accept: u64,
+    admin_reject: u64,
     admin_ban: u64,
     admin_unban: u64,
     admin_uploads: u64,
@@ -163,16 +176,24 @@ const Route = union(enum) {
 
     fn methods(self: Route) Methods {
         return switch (self) {
-            .home_alias, .uploads, .resources, .script, .faq, .admin_home, .admin_users, .admin_uploads => .get,
-            .delete_all, .delete_one, .preferences, .admin_user_delete, .admin_upload_delete => .both,
-            .reset_key, .admin_ban, .admin_unban => .post,
+            .home_alias, .uploads, .resources, .script, .faq, .admin_home, .admin_users, .admin_uploads, .admin_requests => .get,
+            .delete_all, .delete_one, .preferences, .admin_user_delete, .admin_upload_delete, .admin_reject => .both,
+            .reset_key, .admin_ban, .admin_unban, .admin_accept => .post,
         };
     }
 
     fn adminOnly(self: Route) bool {
         return switch (self) {
-            .admin_home, .admin_users, .admin_ban, .admin_unban, .admin_uploads, .admin_user_delete, .admin_upload_delete => true,
+            .admin_home, .admin_users, .admin_ban, .admin_unban, .admin_uploads, .admin_user_delete, .admin_upload_delete, .admin_requests, .admin_accept, .admin_reject => true,
             .home_alias, .resources, .script, .faq, .preferences, .reset_key, .uploads, .delete_all, .delete_one => false,
+        };
+    }
+
+    /// These exist only while mail is on and approval is required (2d spec, section 3).
+    fn needsRequests(self: Route) bool {
+        return switch (self) {
+            .admin_requests, .admin_accept, .admin_reject => true,
+            else => false,
         };
     }
 };
@@ -193,6 +214,8 @@ fn adminUserRoute(rest: []const u8) ?Route {
     if (std.mem.eql(u8, action, "unban")) return .{ .admin_unban = id };
     if (std.mem.eql(u8, action, "delete")) return .{ .admin_user_delete = id };
     if (std.mem.eql(u8, action, "uploads")) return .{ .admin_uploads = id };
+    if (std.mem.eql(u8, action, "accept")) return .{ .admin_accept = id };
+    if (std.mem.eql(u8, action, "reject")) return .{ .admin_reject = id };
     const uploads = "uploads/";
     if (std.mem.startsWith(u8, action, uploads)) {
         // `uploads/delete` is not a name: the tail is matched on its own.
@@ -227,6 +250,7 @@ fn route(rel: []const u8) ?Route {
     if (std.mem.eql(u8, rel, "/a")) return .admin_home;
     const users = "/a/users";
     if (std.mem.eql(u8, rel, users)) return .admin_users;
+    if (std.mem.eql(u8, rel, users ++ "/requests")) return .admin_requests;
     if (std.mem.startsWith(u8, rel, users ++ "/")) return adminUserRoute(rel[users.len + 1 ..]);
     return null;
 }
@@ -243,6 +267,8 @@ pub const State = struct {
     /// The same number again for the posts of a new password.
     reset_posts: throttle.Limiter,
     reset_mails: throttle.Limiter,
+    /// Registration posts per source (2d spec, section 11).
+    register_posts: throttle.Limiter,
     assets: assets.Table,
     /// Verified against when the email is unknown, so that the time does not tell whether it exists.
     dummy_hash: password.Hash,
@@ -284,6 +310,7 @@ pub const State = struct {
             .reset_requests = .{ .gpa = gpa, .evict_oldest = true },
             .reset_posts = .{ .gpa = gpa, .evict_oldest = true },
             .reset_mails = .{ .gpa = gpa, .max = 3, .window_ms = 60 * 60 * 1000, .evict_oldest = true },
+            .register_posts = .{ .gpa = gpa, .evict_oldest = true },
             .assets = assets.Table.init(),
             .dummy_hash = dummy_hash,
             .verify_slots = .{ .permits = slots },
@@ -301,6 +328,7 @@ pub const State = struct {
         self.reset_requests.deinit();
         self.reset_posts.deinit();
         self.reset_mails.deinit();
+        self.register_posts.deinit();
         self.zones.deinit();
         if (self.zone_dir) |d| d.close(self.io);
     }
@@ -345,7 +373,8 @@ pub fn matches(cfg: *const Config, path: []const u8) bool {
     if (cfg.ui_base_path.len > 0) return true;
     return std.mem.eql(u8, rel, "/") or std.mem.eql(u8, rel, "/login") or std.mem.eql(u8, rel, "/logout") or
         std.mem.startsWith(u8, rel, "/assets/") or std.mem.eql(u8, rel, "/u") or std.mem.startsWith(u8, rel, "/u/") or
-        std.mem.eql(u8, rel, "/a") or std.mem.startsWith(u8, rel, "/a/") or std.mem.startsWith(u8, rel, "/password/");
+        std.mem.eql(u8, rel, "/a") or std.mem.startsWith(u8, rel, "/a/") or std.mem.startsWith(u8, rel, "/password/") or
+        std.mem.eql(u8, rel, "/register") or std.mem.startsWith(u8, rel, "/register/");
 }
 
 fn newCookie(arena: Allocator, name: []const u8, value: []const u8, secure: bool) Allocator.Error![]const u8 {
@@ -417,12 +446,20 @@ pub fn Ui(comptime Db: type) type {
                 if (req.method != .GET and req.method != .HEAD) return methodNotAllowed("GET, HEAD");
                 return self.asset(arena, req, rel["/assets/".len..]);
             }
+            if (register_ui.route(rel)) |page| {
+                // Off until `APP_URL` and `MAIL_HOST` are both set (2d spec, section 3).
+                const mail = self.state.mail orelse return self.notFound(arena);
+                return register_ui.handle(self, arena, req, now_ms, page, mail);
+            }
             if (password_ui.route(rel)) |page| {
                 // Off until `APP_URL` and `MAIL_HOST` are both set (2d spec, section 3).
                 const mail = self.state.mail orelse return self.notFound(arena);
                 return password_ui.handle(self, arena, req, now_ms, page, mail);
             }
-            if (route(rel)) |r| return self.signedRoute(arena, req, r, now_ms);
+            if (route(rel)) |r| {
+                if (r.needsRequests() and !self.requestsOn()) return self.notFound(arena);
+                return self.signedRoute(arena, req, r, now_ms);
+            }
             return self.notFound(arena);
         }
 
@@ -466,7 +503,10 @@ pub fn Ui(comptime Db: type) type {
                 .uploads => uploads_ui.list(self, arena, req, viewer),
                 .delete_all => uploads_ui.deleteAll(self, arena, req, viewer),
                 .delete_one => |name| uploads_ui.deleteOne(self, arena, req, viewer, name),
-                .admin_home => self.redirect(arena, .see_other, "/a/users"),
+                .admin_home => self.redirect(arena, .see_other, if (self.requestsOn()) "/a/users/requests" else "/a/users"),
+                .admin_requests => requests_ui.list(self, arena, req, viewer),
+                .admin_accept => |id| requests_ui.accept(self, arena, viewer, id, now_ms),
+                .admin_reject => |id| requests_ui.reject(self, arena, req, viewer, id),
                 .admin_users => admin_ui.users(self, arena, req, viewer),
                 .admin_ban => |id| admin_ui.setBanned(self, arena, viewer, id, true, now_ms),
                 .admin_unban => |id| admin_ui.setBanned(self, arena, viewer, id, false, now_ms),
@@ -474,6 +514,11 @@ pub fn Ui(comptime Db: type) type {
                 .admin_upload_delete => |p| admin_ui.deleteUpload(self, arena, req, viewer, p.id, p.name),
                 .admin_user_delete => |id| admin_ui.deleteUser(self, arena, req, viewer, id, now_ms),
             };
+        }
+
+        /// The screens of the account requests exist while mail is on and approval is required.
+        pub fn requestsOn(self: Self) bool {
+            return self.state.mail != null and self.cfg.require_user_approval;
         }
 
         pub fn notFound(self: Self, arena: Allocator) !Response {
@@ -495,6 +540,7 @@ pub fn Ui(comptime Db: type) type {
                 .upload_bytes = stats.bytes,
                 .quota = if (self.cfg.user_storage_quota > 0 and !privileged) self.cfg.user_storage_quota else null,
                 .admin = privileged,
+                .pending = if (privileged and self.requestsOn()) try self.db.countRequests(self.cfg.require_email_verification) else null,
             };
         }
 
@@ -622,13 +668,16 @@ pub fn Ui(comptime Db: type) type {
                     .{ "loggedout", msg_logged_out },
                     .{ "reset_sent", msg_reset_sent },
                     .{ "reset_done", msg_reset_done },
+                    .{ "registered_confirm", msg_registered_confirm },
+                    .{ "registered_pending", msg_registered_pending },
+                    .{ "confirmed_pending", msg_confirmed_pending },
                 };
                 for (texts) |t| if (std.mem.eql(u8, m, t[0])) {
                     message = .{ .is_error = false, .text = t[1] };
                 };
             }
             return .{
-                .body = try pages.login(arena, self.ctx(), .{ .csrf = &v.token, .message = message, .local_reset = self.state.mail != null }),
+                .body = try pages.login(arena, self.ctx(), .{ .csrf = &v.token, .message = message, .local_reset = self.state.mail != null, .local_register = self.state.mail != null }),
                 .set_cookie = v.set_cookie,
                 .set_login_cookie = v.set_login_cookie,
             };
@@ -737,6 +786,7 @@ pub fn Ui(comptime Db: type) type {
                 .email = email,
                 .message = .{ .is_error = true, .text = text },
                 .local_reset = self.state.mail != null,
+                .local_register = self.state.mail != null,
             }) };
         }
 

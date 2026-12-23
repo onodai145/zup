@@ -21,3 +21,15 @@ header.site .usage { font-size: 0.875rem; }
 .users td:last-child { white-space: nowrap; }
 .users form { margin: 0; display: inline; }
 .users button, .users a[role="button"] { display: inline-block; margin: 0; width: auto; padding: 0.25rem 0.75rem; }
+
+/* The registration form's honeypot: not shown, not focusable, still in the page for programs. It is hidden
+   with display:none, because browsers fill in fields that are only moved off the screen. */
+.hp { display: none; }
+
+/* Account requests: on a narrow screen each row is a block, so Accept and Reject are not out of sight. */
+@media (max-width: 640px) {
+  .requests thead { display: none; }
+  .requests tr { display: block; padding: 0.5rem 0; border-bottom: 1px solid var(--pico-muted-border-color, #ccd); }
+  .requests td { display: block; border: 0; padding: 0.15rem 0.5rem; }
+  .requests td.name { max-width: none; font-weight: 600; }
+}

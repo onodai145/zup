@@ -14,7 +14,7 @@ const view = @import("account_pages.zig");
 
 /// uPste's `str_random(64)`: letters and digits.
 const key_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-const key_len = 64;
+pub const key_len = 64;
 
 /// `scheme://host[:port]/api/upload` of `UPLOAD_URL`. The API is not under the UI's prefix, and
 /// the request's Host is not used: this ends up in commands people run.
@@ -24,20 +24,26 @@ pub fn apiUrl(arena: Allocator, upload_url: []const u8) Allocator.Error![]const 
     return std.fmt.allocPrint(arena, "{s}/api/upload", .{upload_url[0..end]});
 }
 
-fn randomKey(io: Io) ![key_len]u8 {
-    var out: [key_len]u8 = undefined;
-    var n: usize = 0;
-    while (n < out.len) {
-        var raw: [key_len]u8 = undefined;
+/// `n` letters and digits, each as likely as the others (the bytes that would favour some are skipped).
+/// API keys are 64 of them (uPste's `str_random(64)`), confirmation codes 32.
+pub fn randomText(io: Io, comptime n: usize) ![n]u8 {
+    var out: [n]u8 = undefined;
+    var made: usize = 0;
+    while (made < out.len) {
+        var raw: [n]u8 = undefined;
         try io.randomSecure(&raw);
         for (raw) |b| {
             // 248 = 4 * 62: the bytes above it would favour the first eight characters.
-            if (b >= 248 or n == out.len) continue;
-            out[n] = key_alphabet[b % key_alphabet.len];
-            n += 1;
+            if (b >= 248 or made == out.len) continue;
+            out[made] = key_alphabet[b % key_alphabet.len];
+            made += 1;
         }
     }
     return out;
+}
+
+fn randomKey(io: Io) ![key_len]u8 {
+    return randomText(io, key_len);
 }
 
 /// The old key stops working at once. Sessions stay: they hang on the password, not the key.

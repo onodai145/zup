@@ -99,7 +99,7 @@ test "users: updatePassword writes the hash and the time, and zup may change not
 
     // least privilege (spec 2a, section 4): the grant is for two columns of users
     try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET admin = 1 WHERE id = 3"));
-    try testing.expectError(error.QueryFailed, db.execRaw("INSERT INTO users (name, email, apikey, password) VALUES ('n', 'n@example.com', 'KEYN', 'x')"));
+    try testing.expectError(error.QueryFailed, db.execRaw("INSERT INTO users (name, email, apikey, password, banned) VALUES ('n', 'n@example.com', 'KEYN', 'x', 1)"));
 }
 
 test "uploads: stats, the list's order, lookup by owner, deletion and batches" {
@@ -326,8 +326,8 @@ test "least privilege: zup cannot modify users or drop tables" {
     var db = try connectAs("zup", "zup-test-pw");
     defer db.deinit();
     try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET admin = 1"));
-    try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET enabled = 1"));
-    try testing.expectError(error.QueryFailed, db.execRaw("INSERT INTO users (name, email, apikey, password) VALUES ('n', 'n@example.com', 'KEYN', 'x')"));
+    try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET email = 'x@example.com'"));
+    try testing.expectError(error.QueryFailed, db.execRaw("INSERT INTO users (name, email, apikey, password, banned) VALUES ('n', 'n@example.com', 'KEYN', 'x', 1)"));
     try testing.expectError(error.QueryFailed, db.execRaw("DELETE FROM preferences"));
     try testing.expectError(error.QueryFailed, db.execRaw("DROP TABLE uploads"));
 }
@@ -586,4 +586,286 @@ test "users: a reset takes its token, writes the password and a new remember tok
     try root.execRaw("UPDATE users SET name = CONCAT(name, '-old') WHERE remember_token = 'old'");
     try testing.expectEqualStrings("owner-new", (try db.findUserById(a, 1)).?.name);
     try testing.expectEqualStrings("banned-old", (try db.findUserById(a, 2)).?.name);
+}
+
+fn newUser(name: []const u8, email: []const u8, apikey: []const u8, code: []const u8, confirmation: bool, approval: bool) model.NewUser {
+    return .{
+        .name = name,
+        .email = email,
+        .apikey = apikey,
+        .password = "$2y$10$.Os16OwYO6hly9lNKkns4.jrTGpjCc2LKjMezdvqxgUAMQpKXb1D6",
+        .confirmation_code = code,
+        .require_confirmation = confirmation,
+        .require_approval = approval,
+        .now = "2026-12-23 01:02:03",
+    };
+}
+
+test "register: the first account is an admin, confirmed and enabled; later ones wait as the flags say" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    try root.execRaw("DELETE FROM users");
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const code1 = repeated("1", 32);
+    const first = try db.register(newUser("first", "first@example.com", "KEYFIRST", code1, true, true));
+    try testing.expect(first.first and first.enabled and first.confirmed);
+    const row = (try db.findUserById(a, first.id)).?;
+    try testing.expect(row.admin and row.enabled and row.confirmed and !row.banned);
+    try testing.expect((try db.findUserByCode(a, code1)) == null); // confirmed: no code is kept
+
+    const code2 = repeated("2", 32);
+    const second = try db.register(newUser("second", "second@example.com", "KEYSECOND", code2, true, true));
+    try testing.expect(!second.first and !second.enabled and !second.confirmed);
+    const waiting = (try db.findUserByCode(a, code2)).?;
+    try testing.expectEqualStrings("second", waiting.name);
+    try testing.expect(!waiting.admin and !waiting.enabled and !waiting.confirmed);
+
+    // nothing wanted: confirmed and enabled at once, and no code kept
+    const code3 = repeated("3", 32);
+    const third = try db.register(newUser("third", "third@example.com", "KEYTHIRD", code3, false, false));
+    try testing.expect(!third.first and third.enabled and third.confirmed);
+    try testing.expect((try db.findUserByCode(a, code3)) == null);
+    // only the approval wanted
+    const fourth = try db.register(newUser("fourth", "fourth@example.com", "KEYFOURTH", repeated("4", 32), false, true));
+    try testing.expect(fourth.confirmed and !fourth.enabled);
+
+    // the preferences row comes with it, with the defaults
+    const prefs = (try db.findPreferences(a, second.id)).?;
+    try testing.expectEqualStrings("UTC", prefs.timezone);
+    try testing.expectEqual(@as(i64, 6), prefs.pagination_items);
+}
+
+test "register: a taken name, address or key is DuplicateName and leaves nothing behind" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+
+    try testing.expectError(error.DuplicateName, db.register(newUser("owner", "new@example.com", "KEYNEW1", repeated("5", 32), true, true)));
+    try testing.expectError(error.DuplicateName, db.register(newUser("new", "o@example.com", "KEYNEW2", repeated("5", 32), true, true)));
+    try testing.expectError(error.DuplicateName, db.register(newUser("new", "new@example.com", "KEY1", repeated("5", 32), true, true)));
+    try testing.expect(!try db.nameTaken("new"));
+    try testing.expect(!try db.emailTaken("new@example.com"));
+    // utf8_bin: names and addresses are matched exactly
+    try testing.expect(try db.nameTaken("owner"));
+    try testing.expect(!try db.nameTaken("Owner"));
+    try testing.expect(try db.emailTaken("o@example.com"));
+    try testing.expect(!try db.emailTaken("O@example.com"));
+    try testing.expect(!try db.codeTaken(repeated("5", 32)));
+    _ = try db.register(newUser("new", "new@example.com", "KEYNEW", repeated("5", 32), true, true));
+    try testing.expect(try db.codeTaken(repeated("5", 32)));
+    try testing.expect(!try db.codeTaken(repeated("6", 32)));
+}
+
+test "confirm: the code is used once, and only the matching row changes" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const code = repeated("A", 32);
+    const made = try db.register(newUser("later", "later@example.com", "KEYLATER", code, true, true));
+    const other = try db.register(newUser("other", "other@example.com", "KEYOTHER", repeated("B", 32), true, true));
+    try testing.expect(!try db.confirmUser(made.id, repeated("a", 32), "2026-12-23 02:00:00")); // utf8_bin: not the same code
+    try testing.expect(!try db.confirmUser(other.id, code, "2026-12-23 02:00:00")); // another account's id
+    try testing.expect(try db.confirmUser(made.id, code, "2026-12-23 02:00:00"));
+    try testing.expect(!try db.confirmUser(made.id, code, "2026-12-23 02:00:00")); // the second press
+    const row = (try db.findUserById(a, made.id)).?;
+    try testing.expect(row.confirmed and !row.enabled);
+    try testing.expect((try db.findUserByCode(a, code)) == null);
+    try testing.expect(!(try db.findUserById(a, other.id)).?.confirmed);
+}
+
+/// Two registrations into an empty `users` at once, `rounds` times: whoever gets in, exactly one of them is
+/// an admin. (One of the two may lose to a deadlock: the person registers again from the error page.)
+fn raceForAdmins(root: *mysql.Db, rounds: usize) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const Racer = struct {
+        fn run(d: *mysql.Db, name: []const u8, email: []const u8, key: []const u8, code: []const u8, ready: *std.atomic.Value(u8)) void {
+            // Both are here before either goes on.
+            _ = ready.fetchAdd(1, .acq_rel);
+            while (ready.load(.acquire) < 2) std.atomic.spinLoopHint();
+            _ = d.register(newUser(name, email, key, code, true, true)) catch return;
+        }
+    };
+
+    // The connections are made after the server's default was set: two pooled connections, one per racer.
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    for (0..rounds) |_| {
+        try root.execRaw("DELETE FROM users");
+        var ready: std.atomic.Value(u8) = .init(0);
+        var group: std.Io.Group = .init;
+        try group.concurrent(testing.io, Racer.run, .{ &db, "ra", "ra@example.com", "KEYRA", repeated("7", 32), &ready });
+        try group.concurrent(testing.io, Racer.run, .{ &db, "rb", "rb@example.com", "KEYRB", repeated("8", 32), &ready });
+        try group.await(testing.io);
+        const rows = try db.listAccounts(a, .{ .require_confirmed = false, .require_enabled = false }, 10, 0);
+        var admins: usize = 0;
+        for (rows) |r| {
+            if (r.admin) admins += 1;
+        }
+        try testing.expect(rows.len >= 1); // someone got in
+        try testing.expectEqual(@as(usize, 1), admins); // and the first one is the admin
+    }
+}
+
+/// The default isolation level of new connections. The variable is `transaction_isolation` (MySQL, MariaDB 11.1
+/// and later) or `tx_isolation` (older MariaDB).
+fn setServerIsolation(root: *mysql.Db, level: []const u8) !void {
+    var buf: [96]u8 = undefined;
+    root.execRaw(try std.fmt.bufPrint(&buf, "SET GLOBAL transaction_isolation = '{s}'", .{level})) catch {
+        try root.execRaw(try std.fmt.bufPrint(&buf, "SET GLOBAL tx_isolation = '{s}'", .{level}));
+    };
+}
+
+test "register: two posts into an empty table never make two admins" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    try raceForAdmins(&root, 20);
+}
+
+test "register: the first-user rule also holds on a server that defaults to READ COMMITTED" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    try setServerIsolation(&root, "READ-COMMITTED");
+    defer setServerIsolation(&root, "REPEATABLE-READ") catch {};
+    try raceForAdmins(&root, 40);
+}
+
+test "register: the first account is number 1 even when failed attempts used up numbers" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    try root.execRaw("DELETE FROM users");
+    // InnoDB does not give a number back when a transaction rolls back: the next one is 50 here.
+    try root.execRaw("ALTER TABLE users AUTO_INCREMENT = 50");
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    const first = try db.register(newUser("first", "first@example.com", "KEYFIRST", repeated("1", 32), true, true));
+    try testing.expect(first.first);
+    try testing.expectEqual(@as(u64, 1), first.id); // the rules of 2c and 2d are keyed on "number 1"
+    const second = try db.register(newUser("second", "second@example.com", "KEYSECOND", repeated("2", 32), true, true));
+    try testing.expect(!second.first and second.id > 1);
+}
+
+test "register: the columns granted are the only ones zup may write when it makes an account" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    try testing.expectError(error.QueryFailed, db.execRaw("INSERT INTO users (name, email, apikey, password, banned) VALUES ('n', 'n@example.com', 'KEYN', 'x', 1)"));
+    try testing.expectError(error.QueryFailed, db.execRaw("INSERT INTO users (name, email, apikey, password, remember_token) VALUES ('n', 'n@example.com', 'KEYN', 'x', 'r')"));
+    try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET admin = 1 WHERE id = 2"));
+    try testing.expectError(error.QueryFailed, db.execRaw("UPDATE users SET banned = 0, email = 'x@example.com' WHERE id = 2"));
+}
+
+/// #20 waits for approval, #21 has not confirmed its address, #22 waits but is banned, #23 is approved,
+/// #24 is an admin who waits, #25 is an admin (not the owner) who may answer requests.
+fn seedRequests(root: *mysql.Db) !void {
+    try reset(root);
+    try root.execRaw("INSERT INTO users (id, name, email, apikey, password, admin, enabled, banned, confirmed) VALUES " ++
+        "(20, 'wait', 'w@example.com', 'KEY20', 'x', 0, 0, 0, 1), " ++
+        "(21, 'unconfirmed', 'u@example.com', 'KEY21', 'x', 0, 0, 0, 0), " ++
+        "(22, 'bannedwait', 'bw@example.com', 'KEY22', 'x', 0, 0, 1, 1), " ++
+        "(23, 'approved', 'a@example.com', 'KEY23', 'x', 0, 1, 0, 1), " ++
+        "(24, 'adminwait', 'aw@example.com', 'KEY24', 'x', 1, 0, 0, 1), " ++
+        "(25, 'admin2', 'a2@example.com', 'KEY25', 'x', 1, 1, 0, 1)");
+    try root.execRaw("INSERT INTO preferences (user_id, timezone, pagination_items) VALUES (20, 'UTC', 6), (24, 'UTC', 6)");
+}
+
+fn idsOf(rows: []const model.Account, buf: []u64) []const u64 {
+    for (rows, 0..) |r, i| buf[i] = r.id;
+    return buf[0..rows.len];
+}
+
+test "requests: the waiting, confirmed when that is required, oldest first, paged" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try seedRequests(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var buf: [8]u64 = undefined;
+
+    try testing.expectEqual(@as(u64, 2), try db.countRequests(true)); // 20 and 24; 3 (reset's) has not confirmed
+    try testing.expectEqual(@as(u64, 4), try db.countRequests(false)); // and 3 and 21; 22 is banned
+    try testing.expectEqualSlices(u64, &.{ 20, 24 }, idsOf(try db.listRequests(a, true, 10, 0), &buf));
+    try testing.expectEqualSlices(u64, &.{ 3, 20, 21, 24 }, idsOf(try db.listRequests(a, false, 10, 0), &buf));
+    try testing.expectEqualSlices(u64, &.{24}, idsOf(try db.listRequests(a, true, 1, 1), &buf));
+    try testing.expectEqualSlices(u64, &.{}, idsOf(try db.listRequests(a, true, 1, 2), &buf));
+}
+
+test "requests: accept is one conditional UPDATE with the rules of 2c" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try seedRequests(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const now = "2026-12-23 03:00:00";
+
+    try testing.expect(!try db.acceptUser(25, 24, true, now)); // an admin, and 25 is not the owner
+    try testing.expect(!try db.acceptUser(25, 22, true, now)); // banned
+    try testing.expect(!try db.acceptUser(25, 21, true, now)); // its address is not confirmed
+    try testing.expect(!try db.acceptUser(25, 23, true, now)); // already approved
+    try testing.expect(!try db.acceptUser(25, 1, true, now)); // never #1
+    try testing.expect(!try db.acceptUser(25, 99, true, now)); // not there
+    try testing.expect(!(try db.findUserById(a, 24)).?.enabled);
+    try testing.expect(try db.acceptUser(25, 20, true, now));
+    try testing.expect(!try db.acceptUser(25, 20, true, now)); // the second press
+    try testing.expect((try db.findUserById(a, 20)).?.enabled);
+    try testing.expect(try db.acceptUser(1, 24, true, now)); // the owner may accept an admin
+    try testing.expect((try db.findUserById(a, 24)).?.enabled);
+    // without the need for a confirmed address, 21 may be approved
+    try testing.expect(try db.acceptUser(25, 21, false, now));
+    // and nothing but `enabled` and the time changed
+    const row = (try db.findUserById(a, 21)).?;
+    try testing.expect(!row.confirmed and !row.admin and !row.banned);
+}
+
+test "requests: reject is one conditional DELETE, and the preferences row goes with it" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try seedRequests(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    try testing.expect(!try db.rejectUser(25, 24, true)); // an admin, and 25 is not the owner
+    try testing.expect(!try db.rejectUser(25, 23, true)); // approved: not a request
+    try testing.expect(!try db.rejectUser(25, 22, true)); // banned
+    try testing.expect(!try db.rejectUser(25, 21, true)); // not confirmed
+    try testing.expect(!try db.rejectUser(25, 25, true)); // oneself
+    try testing.expect(!try db.rejectUser(25, 1, true));
+    try testing.expect((try db.findUserById(a, 24)) != null and (try db.findUserById(a, 23)) != null);
+    try testing.expect((try db.findPreferences(a, 20)) != null);
+    try testing.expect(try db.rejectUser(25, 20, true));
+    try testing.expect(!try db.rejectUser(25, 20, true));
+    try testing.expect((try db.findUserById(a, 20)) == null);
+    try testing.expect((try db.findPreferences(a, 20)) == null);
+    try testing.expect(try db.rejectUser(1, 24, true));
+    try testing.expect((try db.findUserById(a, 24)) == null);
 }
