@@ -72,6 +72,8 @@ pub const Service = struct {
     failed: std.StringHashMapUnmanaged(void) = .empty,
     order: []?[]u8,
     next: usize = 0,
+    /// Whether the last thumbnail that was made could not be stored: told once, not for every picture.
+    store_failing: std.atomic.Value(bool) = .init(false),
 
     pub fn init(gpa: Allocator, io: Io, root: Io.Dir, worker: *runner.Runner, memory: usize) Allocator.Error!Service {
         const order = try gpa.alloc(?[]u8, memory);
@@ -95,6 +97,7 @@ pub const Service = struct {
         var key_buf: [24 + names.max_name_len]u8 = undefined;
         const key = std.fmt.bufPrint(&key_buf, "{d}/{s}", .{ user_id, name }) catch return .original;
 
+        var waited = false;
         var round: usize = 0;
         while (round < max_rounds) : (round += 1) {
             if (self.stored(gpa, rel)) |t| return .{ .thumbnail = t };
@@ -108,7 +111,14 @@ pub const Service = struct {
                 // The same picture is being done: wait for it, then look at what it left.
                 while (self.making.contains(key)) self.finished.waitUncancelable(self.io, &self.mutex);
                 self.mutex.unlock(self.io);
+                waited = true;
                 continue;
+            }
+            if (waited) {
+                // What the other request did left nothing (it could not store it, or no worker was free): one
+                // request tries per round of views, not one after another.
+                self.mutex.unlock(self.io);
+                return .original;
             }
             const mine = self.gpa.dupe(u8, key) catch {
                 self.mutex.unlock(self.io);
@@ -168,8 +178,8 @@ pub const Service = struct {
             .busy => return .skip,
             .failed => |why| {
                 log.warn("thumbnail: worker failed for user {d} image {d}: {s}", .{ user_id, upload_id, @tagName(why) });
-                // Not being able to start it says nothing of the picture.
-                return if (why == .spawn) .skip else .fail;
+                // Not being able to start it, or to talk to it, says nothing of the picture.
+                return if (why == .spawn or why == .io) .skip else .fail;
             },
             .thumbnail => |bytes| {
                 const kind = kindOf(bytes) orelse {
@@ -177,7 +187,12 @@ pub const Service = struct {
                     log.warn("thumbnail: worker failed for user {d} image {d}: not_a_picture", .{ user_id, upload_id });
                     return .fail;
                 };
-                self.store(bytes, rel) catch |err| log.warn("thumbnail: could not store the thumbnail of user {d} image {d}: {s}", .{ user_id, upload_id, @errorName(err) });
+                if (self.store(bytes, rel)) {
+                    if (self.store_failing.swap(false, .monotonic)) log.info("thumbnail: storing thumbnails works again", .{});
+                } else |err| {
+                    // Told once: with a disk that stays full every picture of every list view would say it.
+                    if (!self.store_failing.swap(true, .monotonic)) log.warn("thumbnail: could not store the thumbnail of user {d} image {d}: {s} (not told again until it works)", .{ user_id, upload_id, @errorName(err) });
+                }
                 log.debug("thumbnail: user {d} image {d}: created", .{ user_id, upload_id });
                 return .{ .ok = .{ .kind = kind, .bytes = bytes } };
             },
@@ -469,4 +484,48 @@ test "a thumbnail whose write fails halfway leaves nothing in tmp/" {
     defer dir.close(testing.io);
     var it = dir.iterate();
     try testing.expect((try it.next(testing.io)) == null);
+}
+
+test "requests for one picture at the same time run one worker even when the thumbnail cannot be stored" {
+    var fx: Fx = undefined;
+    try fx.init("echo x >> {d}/runs; sleep 1; " ++ jpeg_reply, &.{.{ "a.png", "GIF89a....." }}, 2, 8);
+    defer fx.deinit();
+    // Nothing can be stored below a file: those who wait for the first request find nothing, and must not each run
+    // the worker again.
+    try fx.tmp.dir.writeFile(testing.io, .{ .sub_path = "thumbnails", .data = "in the way" });
+    var calls: [3]Io.Future(Result) = undefined;
+    for (&calls) |*c| c.* = try testing.io.concurrent(Service.get, .{ &fx.svc, testing.allocator, @as(u64, 1), @as(u64, 5), @as(([]const u8), "a.png") });
+    var made: usize = 0;
+    for (&calls) |*c| switch (c.await(testing.io)) {
+        .thumbnail => |t| {
+            made += 1;
+            testing.allocator.free(t.bytes);
+        },
+        .original => {},
+    };
+    try testing.expectEqual(@as(usize, 1), made);
+    try testing.expectEqual(@as(usize, 1), fx.runs());
+}
+
+test "a request that is cancelled while the worker works is not held against the picture" {
+    var fx: Fx = undefined;
+    try fx.init("exec sleep 29", &.{.{ "a.png", "GIF89a....." }}, 1, 8);
+    defer fx.deinit();
+    var call = try testing.io.concurrent(Service.get, .{ &fx.svc, testing.allocator, @as(u64, 1), @as(u64, 5), @as(([]const u8), "a.png") });
+    try testing.io.sleep(.fromMilliseconds(400), .awake);
+    try testing.expect(call.cancel(testing.io) == .original);
+    // The worker was not asked a question about the picture: the next request may try it again.
+    try testing.expectEqual(@as(usize, 0), fx.svc.failed.count());
+}
+
+test "a failing store is reported once, until storing works again" {
+    var fx: Fx = undefined;
+    try fx.init(counting, &.{ .{ "a.png", "GIF89a....." }, .{ "b.png", "GIF89a....." } }, 1, 8);
+    defer fx.deinit();
+    try fx.tmp.dir.writeFile(testing.io, .{ .sub_path = "thumbnails", .data = "in the way" });
+    testing.allocator.free(fx.svc.get(testing.allocator, 1, 5, "a.png").thumbnail.bytes);
+    try testing.expect(fx.svc.store_failing.load(.monotonic));
+    try fx.tmp.dir.deleteFile(testing.io, "thumbnails");
+    testing.allocator.free(fx.svc.get(testing.allocator, 1, 6, "b.png").thumbnail.bytes);
+    try testing.expect(!fx.svc.store_failing.load(.monotonic));
 }

@@ -9,7 +9,9 @@ const protocol = @import("protocol.zig");
 const log = std.log.scoped(.thumbnail);
 
 /// Why there is no thumbnail (the reasons of the log line, spec 5.5).
-pub const Failure = enum { spawn, exit, signal, timeout, too_large, bad_output };
+/// `spawn` and `io` are about the server (it could not start the worker, or could not read or wait for it), the others
+/// are about what the worker did.
+pub const Failure = enum { spawn, exit, signal, timeout, too_large, bad_output, io };
 
 pub const Outcome = union(enum) {
     /// The thumbnail, owned by the caller (`gpa.free`).
@@ -69,6 +71,8 @@ pub const Runner = struct {
         var watch: Watchdog = .{ .pid = child.id.? };
         // Nothing else would end a worker that hangs, so there is no run without a watchdog.
         var timer = io.concurrent(Watchdog.run, .{ &watch, io, self.opts.deadline_ms }) catch {
+            // `kill` sends SIGTERM and waits without a limit, and nothing watches: make sure of it.
+            std.posix.kill(watch.pid, .KILL) catch {};
             child.kill(io);
             return .{ .failed = .spawn };
         };
@@ -97,14 +101,14 @@ pub const Runner = struct {
             defer _ = io.swapCancelProtection(protect);
             const term = child.wait(io) catch {
                 watch.reaped(io);
-                return .{ .failed = .exit };
+                return .{ .failed = .io };
             };
             watch.reaped(io);
             return classify(gpa, term, bytes, watch.fired);
         } else |err| {
             child.kill(io);
             watch.reaped(io);
-            return .{ .failed = if (err == error.StreamTooLong) .too_large else .exit };
+            return .{ .failed = if (err == error.StreamTooLong) .too_large else .io };
         }
     }
 };
@@ -267,4 +271,17 @@ test "a caller that is cancelled while it waits for the worker ends and reaps it
     const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, try tmp.dir.readFile(testing.io, "pid", &buf), "\n"), 10);
     // Reaped: the number names nothing any more. A worker left running, or left as a zombie, would still be there.
     try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
+}
+
+test "a caller that is cancelled while it reads the reply is told it was an I/O matter, not a bad picture" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "in", .data = "" });
+    const f = try tmp.dir.openFile(testing.io, "in", .{});
+    defer f.close(testing.io);
+    const argv = [_][]const u8{ "/bin/sh", "-c", "exec sleep 29" };
+    var runner = Runner.init(testing.io, .{ .argv = &argv, .workers = 1, .deadline_ms = 5000 });
+    var call = try testing.io.concurrent(Runner.run, .{ &runner, testing.allocator, Input{ .file = f } });
+    try testing.io.sleep(.fromMilliseconds(400), .awake);
+    try testing.expectEqual(Outcome{ .failed = .io }, call.cancel(testing.io));
 }
