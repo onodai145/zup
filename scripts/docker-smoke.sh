@@ -86,6 +86,13 @@ TK=$(curl -s -m 5 -b "$JAR" -H "$H" "$U/" | token_of)
 check "web UI: delete an upload" "303" "$(curl -s -m 5 -b "$JAR" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "csrf=$TK" "$U/u/uploads/$NAME/delete")"
 check "web UI: the file is gone from the mounted storage" "0" "$(find "$ST/uploads" -name "$NAME" | wc -l | tr -d ' ')"
 
+# Stage 3a-2b in the image: the sandboxed worker makes a thumbnail of a real JPEG and it lands on the mounted storage.
+TJ=$(json_name "$(curl -s -m 10 -F key=DKEY -F "file=@$HERE/../src/image/testdata/selftest.jpg" "$U/api/upload")")
+TID=$(sql "SELECT id FROM uploads WHERE name='$TJ'" | tail -1)
+TS=$(curl -s -m 20 -b "$JAR" -H "$H" -D "$WORK/th.head" -o "$WORK/th.body" -w '%{http_code}' "$U/u/uploads/$TID/thumbnail")
+check "thumbnails: the worker makes a thumbnail of a JPEG in the container (200, JPEG)" "200 image/jpeg ffd8ff" "$TS $(sed -n 's/^content-type: *//Ip' "$WORK/th.head" | tr -d '\r') $(head -c 3 "$WORK/th.body" | od -An -tx1 | tr -d ' \n')"
+check "thumbnails: ... and stores it on the mounted storage" "1" "$(find "$ST/thumbnails" -name "$TJ" -size +0 | wc -l | tr -d ' ')"
+
 # Stage 2d: libcurl and the CA certificates are in the image, and the image starts with mail settings.
 check "mail: libcurl is linked into the binary" "1" "$(docker run --rm --entrypoint sh "$IMAGE" -c 'ldd /usr/local/bin/zup' | grep -c 'libcurl\.so')"
 check "mail: the CA bundle is in the image" "yes" "$(docker run --rm --entrypoint sh "$IMAGE" -c 'test -s /etc/ssl/certs/ca-certificates.crt && echo yes || echo no')"
