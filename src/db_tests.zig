@@ -687,10 +687,9 @@ test "confirm: the code is used once, and only the matching row changes" {
     try testing.expect(!(try db.findUserById(a, other.id)).?.confirmed);
 }
 
-test "register: two posts into an empty table never make two admins" {
-    var root = try connectAs("root", "zup-test-root");
-    defer root.deinit();
-    try reset(&root);
+/// Two registrations into an empty `users` at once, `rounds` times: whoever gets in, exactly one of them is
+/// an admin. (One of the two may lose to a deadlock: the person registers again from the error page.)
+fn raceForAdmins(root: *mysql.Db, rounds: usize) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -700,14 +699,14 @@ test "register: two posts into an empty table never make two admins" {
             // Both are here before either goes on.
             _ = ready.fetchAdd(1, .acq_rel);
             while (ready.load(.acquire) < 2) std.atomic.spinLoopHint();
-            // One of the two may lose to a deadlock: the person registers again from the error page.
             _ = d.register(newUser(name, email, key, code, true, true)) catch return;
         }
     };
 
-    var db = try connectAs("zup", "zup-test-pw"); // two pooled connections: one per racer
+    // The connections are made after the server's default was set: two pooled connections, one per racer.
+    var db = try connectAs("zup", "zup-test-pw");
     defer db.deinit();
-    for (0..20) |_| {
+    for (0..rounds) |_| {
         try root.execRaw("DELETE FROM users");
         var ready: std.atomic.Value(u8) = .init(0);
         var group: std.Io.Group = .init;
@@ -719,9 +718,34 @@ test "register: two posts into an empty table never make two admins" {
         for (rows) |r| {
             if (r.admin) admins += 1;
         }
-        try testing.expect(admins <= 1);
         try testing.expect(rows.len >= 1); // someone got in
+        try testing.expectEqual(@as(usize, 1), admins); // and the first one is the admin
     }
+}
+
+/// The default isolation level of new connections. The variable is `transaction_isolation` (MySQL, MariaDB 11.1
+/// and later) or `tx_isolation` (older MariaDB).
+fn setServerIsolation(root: *mysql.Db, level: []const u8) !void {
+    var buf: [96]u8 = undefined;
+    root.execRaw(try std.fmt.bufPrint(&buf, "SET GLOBAL transaction_isolation = '{s}'", .{level})) catch {
+        try root.execRaw(try std.fmt.bufPrint(&buf, "SET GLOBAL tx_isolation = '{s}'", .{level}));
+    };
+}
+
+test "register: two posts into an empty table never make two admins" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    try raceForAdmins(&root, 20);
+}
+
+test "register: the first-user rule also holds on a server that defaults to READ COMMITTED" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    try setServerIsolation(&root, "READ-COMMITTED");
+    defer setServerIsolation(&root, "REPEATABLE-READ") catch {};
+    try raceForAdmins(&root, 40);
 }
 
 test "register: the columns granted are the only ones zup may write when it makes an account" {

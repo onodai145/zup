@@ -603,6 +603,11 @@ fn existsOp(conn: *c.MYSQL, sql: []const u8, value: []const u8) Error!bool {
 /// confirmed and enabled, and keeps no confirmation code. `DuplicateName`: the name, the address
 /// or the key exists (the caller finds out which). Whatever fails leaves nothing.
 fn registerOp(conn: *c.MYSQL, n: model.NewUser) Error!model.Registered {
+    // The first-user rule rests on the locks the SELECT side of the INSERT takes (a gap lock on an empty
+    // table, so that two posts at once deadlock and one is rolled back). That is REPEATABLE READ's doing:
+    // under READ COMMITTED the SELECT takes none, and both posts would become admins. So the level is set
+    // here, for this transaction only, whatever the server's default is.
+    try execRawOp(conn, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
     try execRawOp(conn, "START TRANSACTION");
     errdefer _ = c.mysql_real_query(conn, "ROLLBACK", 8);
     var id: u64 = 0;
