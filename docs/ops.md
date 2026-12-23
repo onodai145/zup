@@ -13,7 +13,7 @@
 - libjpeg(libjpeg-turbo)、libpng、giflib(サムネイルの画像ワーカー。サムネイルを使わなくても、ビルドと実行に要る)
   - Debian / Ubuntu: `libjpeg-dev`、`libpng-dev`、`libgif-dev`(ビルド用)と、`libjpeg62-turbo`(Debian bookworm)、`libpng16-16`、`libgif7`(実行用)。
   - `jpeglib.h` が読む `jconfig.h` は、Debian と Ubuntu では `/usr/include/<アーキテクチャ>-linux-gnu/` にあるので、`-Dimage-include=/usr/include/x86_64-linux-gnu`(arm64 は `aarch64-linux-gnu`)を付ける(Dockerfile と CI は付けている)。別の場所なら `-Dimage-include=<ディレクトリ>` と `-Dimage-libdir=<ディレクトリ>`。
-  - ビルドした環境と、動かす環境の、libjpeg の ABI(Debian は 62、Arch などは 8)は、そろえる。違うと、起動時の自己検査で、ワーカーが `jpeg` の画像で失敗し、サムネイルが無効になる(zup は、起動を続ける)。
+  - ビルドした環境と、動かす環境の、libjpeg の ABI(Debian は 62、Arch などは 8)は、そろえる。違うと、zup は起動しない(zup 本体が 3 つのライブラリを動的にリンクしているので、ローダーが `libjpeg.so.62` などを見つけられない)。ビルドした環境で動かすか、動かす環境でビルドする。ヘッダと、動かすライブラリの版が食い違う場合(同じ ABI の別の版)だけ、起動時の自己検査が `jpeg` の画像で失敗し、サムネイルが無効になる(zup は、起動を続ける)。
 - 画像ワーカーのテスト(C のライブラリと、実カーネルの seccomp を使う): `zig build test-image`(Debian と Ubuntu では `-Dimage-include=…` を付ける)。`zig build test` は、これを含まず、C の画像ライブラリを要らない。
 - `zig build --release=safe -Dmariadb-include=<mysql.h のあるディレクトリ> -Dmariadb-libdir=<libmariadb.so のあるディレクトリ>`
   既定は `/usr/include/mariadb` とシステムの検索パス。
