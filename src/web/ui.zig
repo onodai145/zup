@@ -22,6 +22,7 @@ const requests_ui = @import("requests_ui.zig");
 const session = @import("session.zig");
 const throttle = @import("throttle.zig");
 const tz = @import("tz.zig");
+const thumbnails = @import("../image/thumbnails.zig");
 const uploads_ui = @import("uploads_ui.zig");
 
 const log = std.log.scoped(.ui);
@@ -161,6 +162,8 @@ const Route = union(enum) {
     delete_all,
     /// The name as it came in the path; the handler checks it.
     delete_one: []const u8,
+    /// `/u/uploads/{id}/thumbnail`
+    thumbnail: u64,
     admin_home,
     admin_users,
     admin_requests,
@@ -176,7 +179,7 @@ const Route = union(enum) {
 
     fn methods(self: Route) Methods {
         return switch (self) {
-            .home_alias, .uploads, .resources, .script, .faq, .admin_home, .admin_users, .admin_uploads, .admin_requests => .get,
+            .home_alias, .uploads, .thumbnail, .resources, .script, .faq, .admin_home, .admin_users, .admin_uploads, .admin_requests => .get,
             .delete_all, .delete_one, .preferences, .admin_user_delete, .admin_upload_delete, .admin_reject => .both,
             .reset_key, .admin_ban, .admin_unban, .admin_accept => .post,
         };
@@ -185,7 +188,7 @@ const Route = union(enum) {
     fn adminOnly(self: Route) bool {
         return switch (self) {
             .admin_home, .admin_users, .admin_ban, .admin_unban, .admin_uploads, .admin_user_delete, .admin_upload_delete, .admin_requests, .admin_accept, .admin_reject => true,
-            .home_alias, .resources, .script, .faq, .preferences, .reset_key, .uploads, .delete_all, .delete_one => false,
+            .home_alias, .resources, .script, .faq, .preferences, .reset_key, .uploads, .thumbnail, .delete_all, .delete_one => false,
         };
     }
 
@@ -242,6 +245,9 @@ fn route(rel: []const u8) ?Route {
     if (std.mem.startsWith(u8, rel, uploads ++ "/")) {
         const rest = rel[uploads.len + 1 ..];
         if (std.mem.eql(u8, rest, "delete")) return .delete_all;
+        if (std.mem.endsWith(u8, rest, "/thumbnail")) {
+            if (accountId(rest[0 .. rest.len - "/thumbnail".len])) |id| return .{ .thumbnail = id };
+        }
         if (std.mem.endsWith(u8, rest, "/delete")) {
             const name = rest[0 .. rest.len - "/delete".len];
             if (name.len > 0 and std.mem.indexOfScalar(u8, name, '/') == null) return .{ .delete_one = name };
@@ -289,6 +295,9 @@ pub const State = struct {
     /// Where the pages put the mails they send; null when mail is off (`APP_URL` and `MAIL_HOST` unset).
     /// main.zig sets it once the queue is running.
     mail: ?*outbox.Outbox = null,
+    /// The thumbnails (3a spec, section 4); null when they are off. main.zig sets it once the image worker has passed
+    /// its check. Without it, `/u/uploads/{id}/thumbnail` sends everyone to the file itself.
+    thumbs: ?*thumbnails.Service = null,
     io: Io,
 
     pub fn init(gpa: Allocator, io: Io, cfg: *const Config) !State {
@@ -503,6 +512,7 @@ pub fn Ui(comptime Db: type) type {
                 .uploads => uploads_ui.list(self, arena, req, viewer),
                 .delete_all => uploads_ui.deleteAll(self, arena, req, viewer),
                 .delete_one => |name| uploads_ui.deleteOne(self, arena, req, viewer, name),
+                .thumbnail => |id| uploads_ui.thumbnail(self, arena, viewer, id),
                 .admin_home => self.redirect(arena, .see_other, if (self.requestsOn()) "/a/users/requests" else "/a/users"),
                 .admin_requests => requests_ui.list(self, arena, req, viewer),
                 .admin_accept => |id| requests_ui.accept(self, arena, viewer, id, now_ms),
