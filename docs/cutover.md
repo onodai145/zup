@@ -1,6 +1,7 @@
 # 旧 uPste(PHP)から zup(コア段階)への切り替え
 
 コア段階の zup は `POST /api/upload` と配信だけを受け持つ。Web UI(管理画面を含む)とログインは旧 PHP のまま動かす(並行運用)。zup の画面を使い始めるときは、`docs/ops.md` の「Web UI」を読む。
+画面の入口(`/`、`/login`、`/register`、`/password/…`、`/u/…`、`/a/…`)を旧 PHP から zup に移す最終の切り替えは、第 8 節に書く(それまでは、zup の画面は `UI_BASE_PATH=/z` の下に置く)。
 スキーマを変えないので、いつでも nginx の振り分けを戻すだけで元の状態になる。
 
 ## 0. 準備(ホスト、DB ユーザー、環境ファイル)
@@ -133,7 +134,81 @@ zup の画面で削除した分も、旧 PHP の集計には反映されない�
 - 管理画面(2c): ユーザーの一覧は、旧 PHP が常に「承認済みかつ確認済み」だけを出した。zup は、`REQUIRE_USER_APPROVAL` と `REQUIRE_EMAIL_VERIFICATION` が有効な分だけ、その条件で隠す。
 - 管理画面(2c): ユーザーの削除と、1件のアップロードの削除は、確認の画面を挟む(GET は何も変えない)。BAN と解除は、確認なしで即時。
 
+- 登録とメール(2d): メールのリンクは `APP_URL` と `UI_BASE_PATH` だけで作る(旧 PHP はリクエストの `Host` から作る)。
+- 登録とメール(2d): 承認待ちの人と BAN 中の人には、ログインさせてから断るのではなく、セッションを作らない。確認のリンクは GET だけで、2 回目は 404。
+- 登録とメール(2d): 名前は ASCII の英数字だけ(旧は Unicode の文字と数字。既存のユーザーの名前は、そのまま使える。制限は新しい登録だけ)。新しく決めるパスワードは 8 文字以上、72 バイト以下(旧は 6 文字以上)。
+- 登録とメール(2d): 登録の画面に、honeypot、5 秒以上の入力時間、接続元ごとに 1 分 5 回の上限がある(旧にはない)。
+- パスワードのリセット(2d): アカウントがあってもなくても、同じ画面と文面を返す(旧は「見つからない」と返す)。トークンは SHA-256 のハッシュで保存する(旧は生の値。旧 PHP が出したトークンは zup では使えず、逆も同じ。有効期間は 60 分)。
+- 承認と却下(2d): 却下は、申請中の人だけを削除する(旧 PHP は、相手が申請中かも番号 1 かも確かめずに削除した)。
+
 ## 7. 戻す
 
 nginx の振り分けを旧 PHP のみに戻して reload する。zup が作った行とファイルは、旧 PHP がそのまま読める。
 旧 PHP の `CACHE_DRIVER` を元に戻す場合は、`php artisan cache:clear` も実行する。
+
+## 8. 最終の切り替え(画面を `/` に移す)
+
+前提: 第 0〜5 節が済み、`UI_BASE_PATH=/z` の下で、zup の画面(2a〜2d)を使えている。この節は、画面の入口を旧 PHP から zup に移す手順で、**実行するかどうかと時期は、運用者が決める**(この節を書いたことは、実行したことではない)。
+
+### 8.1 移すと変わること
+
+- 画面の経路は、zup が受け持つ: `/`、`/login`、`/logout`、`/register`、`/register/verify/…`、`/password/…`、`/u`、`/u/…`、`/a`、`/a/…`、`/assets/…`(`/` は、ログイン前は `/login` へ 303、ログイン後はアカウントのトップ)。旧 PHP の同じ経路は使われなくなる。
+- **zup を再起動するので、zup のセッションは全部消え、全員がログインし直す。** 旧 PHP のセッション(`upste_session`)は、もう使われない。
+- メールが旧 PHP から zup に移る。旧 PHP のメールは `Host` からリンクを作る弱点がある(第 6 節)。zup は `APP_URL` だけで作る。**この弱点は、旧 PHP が画面を受け持つ間は残り、zup に移すと、PHP からは出なくなる。**
+- コードとトークン: PHP が出した確認コードは zup でも使える(列の形が同じ)。パスワードのリセットのトークンは PHP と zup で互換がなく、切り替えの時点で未使用のものは使えなくなる(有効期間 60 分。もう一度申請する)。
+- `/z/…` の URL は、切り替え後は zup が受け持たない(経路を外す)。旧 PHP に届いても、経路がないので 404 になるはず(**未確認**)。ブックマークや、`/z` で出したメールのリンクは切れる。
+- 旧 PHP が作っていたサムネイルの経路(`/u/uploads/{番号}/thumbnail`)は、zup では 404。zup の一覧は、元の画像を縮小して表示する(サムネイルの作成は第 3 段階)。
+- 旧 PHP に残るもの: 名前にドットがないファイルの配信。旧 PHP は、戻せるように、動かしたままにする。
+
+### 8.2 切り替えの前に確かめること
+
+1. **2d が `/z` の下で動いている**: 実際のメールで、パスワードのリセット(自分宛)と、登録 → 確認のメール → (承認が要るなら)承認 → ログインを、一度通す。ログに `mail: … failed` がない。
+2. **DB の権限**: `docs/ops.md` の「DB ユーザー」の 2d の `GRANT`(`password_resets`、`users` の `INSERT` と `UPDATE`。`INSERT` に `id` が入っている)が実行済みで、`SHOW GRANTS FOR 'zup'@'…';` に出る。`password_resets` の列は、第 1 節の問い合わせで確かめ済み。
+3. **設定が旧 PHP と揃っている**: `PASSWORD_HASH_ROUNDS`(違うと、片方でログインするたびに、もう片方がハッシュを書き直す)、`REQUIRE_USER_APPROVAL`、`REQUIRE_EMAIL_VERIFICATION`(旧 PHP の `.env` の値と同じにする)。`OWNER_EMAIL`(新規登録の通知の宛先)と、`IRC_CHANNEL` / `IRC_SERVER`(却下のメールの連絡先)も確かめる。
+4. **`TRUSTED_PROXIES`** が前段のプロキシを指し、起動ログに `not in TRUSTED_PROXIES` の警告がない(漏れると、ログインの制限が全員を同じ接続元として数える)。
+5. **配信ファイルが画面と同じオリジンで動かない守り**(`text/plain` への固定、`nosniff`、`Content-Security-Policy: sandbox`。nginx の `x-accel` では、`deploy/nginx.conf.example` の `add_header`)。画面は、配信と同じホストに出る(`docs/ops.md` の「Web UI」)。
+6. 申請中の人の数を控える(切り替え後の画面と見比べる): `SELECT COUNT(*) FROM users WHERE enabled = 0 AND banned = 0;`
+7. **いまの振り分けの設定(compose のラベルか、nginx の設定)の写しを取る**。戻すときに使う。
+
+### 8.3 手順
+
+1. 環境ファイルで、`UI_BASE_PATH` を空にする(行を消すか、`UI_BASE_PATH=`)。`APP_URL` は、`https://ホスト` のまま(`/z` を含めない。リンクは `APP_URL` に `UI_BASE_PATH` を足して作るので、ここを変える必要はない)。
+2. zup を再起動する(`systemctl restart zup`、または `docker compose up -d`)。起動ログにエラーと `not in TRUSTED_PROXIES` の警告がない。
+3. 前段の振り分けに、画面の経路を足し、`/z` の経路を外す:
+   - Traefik(単一ドメイン): `docs/docker.md` の「最終の切り替え」の規則。`deploy/docker/compose.example.yml` に例がある。
+   - nginx: `deploy/nginx.conf.example` の「最終の切り替え」の `location`。
+   設定を反映する(`nginx -t` のあと `systemctl reload nginx`、または `docker compose up -d`)。
+   確かめた範囲(2026-12-23): Traefik v3.7(ファイルプロバイダ)で、どの経路がどちらに届くか。nginx は、例の `location` を有効にして `nginx -t` を通し、zup の前に置いて、`/`、`/login` の GET と POST(ログイン成功)、`/assets/…`、`/password/email`、`/register`、`POST /api/upload` が zup に届くこと。**未検証**: TLS を通した経路、旧 PHP の `location` との組み合わせ(`include` する php-fpm の設定との優先順位)、Docker プロバイダのラベルの読み込み。
+4. 旧 PHP は止めない(戻すため)。旧 PHP の画面に直接つながる経路が残っていないか、第 8.4 節で確かめる。
+
+### 8.4 確認
+
+前段を通して(本番のホストで)、次を確かめる。先頭の数字は期待する応答。
+
+```
+curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' https://files.example.com/             # 303 …/login
+curl -s -o /dev/null -w '%{http_code}\n' https://files.example.com/login                         # 200
+curl -s -o /dev/null -w '%{http_code}\n' https://files.example.com/register                      # 200(メールが有効なとき。無効なら 404)
+curl -s -o /dev/null -w '%{http_code}\n' https://files.example.com/password/email                # 200(同上)
+curl -s -o /dev/null -w '%{http_code}\n' https://files.example.com/assets/app.css                # 200
+curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' https://files.example.com/a             # 303 …/login(ログイン前)
+curl -s -o /dev/null -w '%{http_code}\n' https://files.example.com/z/login                       # 404(zup が受け持たない。旧 PHP に届けば 404 のはず)
+```
+
+- 応答が zup のものであって、旧 PHP の画面ではない(zup のログインの画面には、`Forgot Password · Register` のリンクが出る。`/register` は、メールが有効なときだけ)。
+- ブラウザで: ログインして、アカウントのトップ、アップロード、一覧と削除、(管理者で)ユーザーの一覧と申請の一覧(`Requests (N)` が第 8.2 節の 6 の数と合う)が出る。
+- メール: パスワードのリセットを自分宛に申請し、届いたリンクが `APP_URL` の直下(`https://files.example.com/password/reset/…`)で、開ける。
+- 既存のファイルの配信と `POST /api/upload`(第 5 節)が、これまでどおり。
+- 旧 PHP の画面に届く経路が残っていないこと(例: `/login` の応答が旧 PHP のものでない)。
+
+### 8.5 戻す
+
+1. 前段の振り分けを、第 8.2 節の 7 の写しに戻す(画面の経路を外し、`/z` の経路を戻す)。反映する。
+2. 環境ファイルの `UI_BASE_PATH` を `/z` に戻して、zup を再起動する(zup のセッションは、また全部消える)。
+3. 旧 PHP のセッション(`upste_session`)は、残っていれば使える。切り替え中に zup で登録、承認、リセットしたものは、同じ `users` の行なので、旧 PHP でも有効(zup は、ログインのときに、コストの違うハッシュを `$2y$` で書き直すだけ)。zup が出した確認コードは PHP でも使える。zup が出したリセットのトークンは PHP では使えない。
+4. 旧 PHP が画面を受け持つ間は、第 2 節の `CACHE_DRIVER` の注意が、また当てはまる。
+
+### 8.6 切り替えのあと
+
+- 旧 PHP を止めるのは、サムネイルの経路と、名前にドットがないファイルの配信が不要と確かめてからにする(止めるのは、この文書の範囲外)。
+- 第 2 節の旧 PHP の `CACHE_DRIVER` の設定は、旧 PHP の画面を使わなくなれば、意味がなくなる。
