@@ -11,6 +11,7 @@ comptime {
     _ = @import("image/selftest.zig");
     _ = @import("image/strip.zig");
     _ = @import("image/thumb.zig");
+    _ = @import("image/thumbnails.zig");
     _ = @import("json.zig");
     _ = @import("listen.zig");
     _ = @import("mail/message.zig");
