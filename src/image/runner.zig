@@ -191,7 +191,9 @@ test "an exit with a code, a signal, a deadline, too much output and a lying len
 }
 
 test "a worker that does not end is killed at the deadline" {
-    const argv = [_][]const u8{ "/bin/sh", "-c", "sleep 30" };
+    // `exec`: the shell itself must be the process that is killed. A shell that runs `sleep` as a child (dash
+    // does; bash execs the last command) leaves a grandchild holding the output open after the kill.
+    const argv = [_][]const u8{ "/bin/sh", "-c", "exec sleep 30" };
     const t0 = std.Io.Clock.awake.now(testing.io);
     const got = try fakeRun("", "", .{ .argv = &argv, .workers = 1, .deadline_ms = 200 });
     try testing.expectEqual(Outcome{ .failed = .timeout }, got);
@@ -199,7 +201,7 @@ test "a worker that does not end is killed at the deadline" {
 }
 
 test "a worker that closes its output and then hangs is killed too" {
-    const argv = [_][]const u8{ "/bin/sh", "-c", "exec >&-; sleep 30" };
+    const argv = [_][]const u8{ "/bin/sh", "-c", "exec >&-; exec sleep 30" };
     const t0 = std.Io.Clock.awake.now(testing.io);
     const got = try fakeRun("", "", .{ .argv = &argv, .workers = 1, .deadline_ms = 200 });
     // Its output ended without a reply: that is what is reported, however it was ended.
