@@ -35,6 +35,21 @@ fn linkCurl(b: *std.Build, m: *std.Build.Module, cfg: Curl, target: std.Build.Re
     m.linkSystemLibrary("curl", .{ .use_pkg_config = .no });
 }
 
+const Image = struct {
+    include_dir: ?[]const u8,
+    lib_dir: ?[]const u8,
+};
+
+/// Makes libjpeg, libpng and giflib available to `m` as `@import("imgc")` (translate-c of src/image/c.h).
+fn linkImage(b: *std.Build, m: *std.Build.Module, cfg: Image, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    const tc = b.addTranslateC(.{ .root_source_file = b.path("src/image/c.h"), .target = target, .optimize = optimize });
+    if (cfg.include_dir) |d| tc.addIncludePath(.{ .cwd_relative = d });
+    m.addImport("imgc", tc.createModule());
+    m.link_libc = true;
+    if (cfg.lib_dir) |d| m.addLibraryPath(.{ .cwd_relative = d });
+    inline for (.{ "jpeg", "png", "gif" }) |l| m.linkSystemLibrary(l, .{ .use_pkg_config = .no });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
@@ -48,6 +63,30 @@ pub fn build(b: *std.Build) void {
         .lib_dir = b.option([]const u8, "curl-libdir", "Directory holding libcurl.so (default: system)"),
     };
 
+    const image: Image = .{
+        .include_dir = b.option([]const u8, "image-include", "Directory holding jpeglib.h, png.h and gif_lib.h (default: the compiler's system directories)"),
+        .lib_dir = b.option([]const u8, "image-libdir", "Directory holding libjpeg, libpng and libgif (default: system)"),
+    };
+
+    const worker = b.addExecutable(.{
+        .name = "zup-image-worker",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/image/worker_main.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    linkImage(b, worker.root_module, image, target, optimize);
+    const probe = b.addExecutable(.{
+        .name = "zup-sandbox-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/image/sandbox_probe.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    probe.root_module.link_libc = true;
+
     const exe = b.addExecutable(.{
         .name = "zup",
         .root_module = b.createModule(.{
@@ -58,6 +97,7 @@ pub fn build(b: *std.Build) void {
     });
     linkMariadb(b, exe.root_module, mariadb, target, optimize);
     linkCurl(b, exe.root_module, curl, target, optimize);
+    linkImage(b, exe.root_module, image, target, optimize);
     b.installArtifact(exe);
 
     const dev = b.addExecutable(.{
@@ -106,6 +146,20 @@ pub fn build(b: *std.Build) void {
     // The receivers are outside the build graph: without this the run is cached and never repeated.
     run_mail_tests.has_side_effects = true;
     b.step("test-mail", "Run SMTP integration tests (needs scripts/test-mail.sh start)").dependOn(&run_mail_tests.step);
+
+    const worker_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/image/worker_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const worker_options = b.addOptions();
+    worker_options.addOptionPath("worker_path", worker.getEmittedBin());
+    worker_options.addOptionPath("probe_path", probe.getEmittedBin());
+    worker_tests.root_module.addOptions("worker_options", worker_options);
+    const run_worker_tests = b.addRunArtifact(worker_tests);
+    b.step("test-image", "Run the image worker and sandbox tests (need libjpeg, libpng and giflib)").dependOn(&run_worker_tests.step);
 
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run unit tests");
