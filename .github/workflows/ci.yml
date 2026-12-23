@@ -21,14 +21,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-      - name: Install libmariadb and libcurl
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmariadb-dev libmariadb3 libcurl4-openssl-dev
+      - name: Install libmariadb, libcurl and the image libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmariadb-dev libmariadb3 libcurl4-openssl-dev libjpeg-dev libpng-dev libgif-dev
       - name: Format
         run: mise exec -- zig fmt --check src build.zig build.zig.zon
       - name: Unit tests
         run: mise exec -- zig build test --summary all
+      - name: Image worker tests (real libraries and seccomp)
+        run: mise exec -- zig build test-image --summary all -Dimage-include=/usr/include/x86_64-linux-gnu
       - name: Production build (ReleaseSafe)
-        run: mise exec -- zig build --release=safe -Dcurl-include=/usr/include/x86_64-linux-gnu
+        run: mise exec -- zig build --release=safe -Dcurl-include=/usr/include/x86_64-linux-gnu -Dimage-include=/usr/include/x86_64-linux-gnu
       - name: Dev server and HTTP smoke test
         run: |
           mise exec -- zig build dev-build -Dcurl-include=/usr/include/x86_64-linux-gnu
@@ -41,14 +43,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-      - name: Install libmariadb and libcurl
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmariadb-dev libmariadb3 libcurl4-openssl-dev
+      - name: Install libmariadb, libcurl and the image libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmariadb-dev libmariadb3 libcurl4-openssl-dev libjpeg-dev libpng-dev libgif-dev
       - name: Start the test MySQL
         run: scripts/test-db.sh start
       - name: DB integration tests
         run: mise exec -- zig build test-db --summary all
       - name: Production build (ReleaseSafe)
-        run: mise exec -- zig build --release=safe -Dcurl-include=/usr/include/x86_64-linux-gnu
+        run: mise exec -- zig build --release=safe -Dcurl-include=/usr/include/x86_64-linux-gnu -Dimage-include=/usr/include/x86_64-linux-gnu
       - name: Start the test mail servers
         run: scripts/test-mail.sh start
       - name: SMTP integration tests

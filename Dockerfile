@@ -13,7 +13,7 @@ ARG TARGETARCH
 ARG ZIG_SHA256_AMD64=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
 ARG ZIG_SHA256_ARM64=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl xz-utils libmariadb-dev libcurl4-openssl-dev \
+ && apt-get install -y --no-install-recommends ca-certificates curl xz-utils libmariadb-dev libcurl4-openssl-dev libjpeg-dev libpng-dev libgif-dev \
  && rm -rf /var/lib/apt/lists/*
 RUN set -eu; \
     case "${TARGETARCH:-amd64}" in \
@@ -29,18 +29,18 @@ RUN set -eu; \
 WORKDIR /src
 COPY build.zig build.zig.zon ./
 COPY src ./src
-# Debian puts curl/curl.h under the multiarch directory, which Zig's translate-c does not search by itself.
+# Debian puts curl/curl.h and jconfig.h under the multiarch directory, which Zig's translate-c does not search by itself.
 RUN set -eu; \
     case "${TARGETARCH:-amd64}" in \
       amd64) triplet=x86_64-linux-gnu ;; \
       arm64) triplet=aarch64-linux-gnu ;; \
       *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    /opt/zig/zig build --release=safe -Dcurl-include="/usr/include/${triplet}"
+    /opt/zig/zig build --release=safe -Dcurl-include="/usr/include/${triplet}" -Dimage-include="/usr/include/${triplet}"
 
 FROM ${DEBIAN_IMAGE}
 RUN apt-get update \
- && apt-get install -y --no-install-recommends libmariadb3 libcurl4 ca-certificates \
+ && apt-get install -y --no-install-recommends libmariadb3 libcurl4 libjpeg62-turbo libpng16-16 libgif7 ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/zig-out/bin/zup /usr/local/bin/zup
 # No .env is read from "/" and nothing is written here: configure with environment variables.
