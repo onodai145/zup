@@ -24,6 +24,8 @@ pub const Config = struct {
     user_storage_quota: u64, // bytes, 0 = unlimited
     require_user_approval: bool,
     require_email_verification: bool,
+    /// `STRIP_EXIF` (uPste's name): remove the metadata of uploaded JPEG and PNG files (spec 3a, section 3).
+    strip_exif: bool = true,
     sendfile: Sendfile,
     storage_path: []const u8,
     listen_host: []const u8,
@@ -140,6 +142,7 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
         .user_storage_quota = try parseMegabytes(lookup.get("USER_STORAGE_QUOTA"), 0),
         .require_user_approval = try parseFlag(lookup.get("REQUIRE_USER_APPROVAL"), true),
         .require_email_verification = try parseFlag(lookup.get("REQUIRE_EMAIL_VERIFICATION"), false),
+        .strip_exif = try parseFlag(lookup.get("STRIP_EXIF"), true),
         .sendfile = sendfile,
         .storage_path = try arena.dupe(u8, lookup.get("STORAGE_PATH") orelse return error.MissingSetting),
         .listen_host = try arena.dupe(u8, listen_host),
@@ -383,6 +386,7 @@ test "defaults and conversions follow .env.example" {
     try std.testing.expectEqual(@as(u64, 0), cfg.user_storage_quota);
     try std.testing.expect(cfg.require_user_approval);
     try std.testing.expect(!cfg.require_email_verification);
+    try std.testing.expect(cfg.strip_exif);
     try std.testing.expectEqual(Sendfile.x_accel, cfg.sendfile);
     try std.testing.expectEqualStrings("127.0.0.1", cfg.listen_host);
     try std.testing.expectEqual(@as(u16, 8080), cfg.listen_port);
@@ -707,4 +711,29 @@ test "OWNER_GPG is empty or an https URL" {
     try std.testing.expectEqualStrings("https://example.com/key.asc", (try loadWith(arena, "OWNER_GPG=https://example.com/key.asc\n")).owner_gpg);
     try std.testing.expectError(error.InvalidSetting, loadWith(arena, "OWNER_GPG=http://example.com/key.asc\n"));
     try std.testing.expectError(error.InvalidSetting, loadWith(arena, "OWNER_GPG=javascript:alert(1)\n"));
+}
+
+test "STRIP_EXIF: on by default, off with false, anything else is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = "DB_CONNECTION=mysql\nDB_DATABASE=d\nDB_USERNAME=u\nSTORAGE_PATH=/s\n";
+    const cases = [_]struct { extra: []const u8, want: ?bool }{
+        .{ .extra = "", .want = true },
+        .{ .extra = "STRIP_EXIF=true\n", .want = true },
+        .{ .extra = "STRIP_EXIF=false\n", .want = false },
+        .{ .extra = "STRIP_EXIF=(false)\n", .want = false },
+        .{ .extra = "STRIP_EXIF=0\n", .want = null },
+        .{ .extra = "STRIP_EXIF=\n", .want = null },
+    };
+    for (cases) |c| {
+        var map: std.StringHashMapUnmanaged([]const u8) = .empty;
+        try parseDotenv(arena, try std.mem.concat(arena, u8, &.{ base, c.extra }), &map);
+        if (c.want) |want| {
+            const cfg = try load(arena, MapLookup{ .map = &map });
+            try std.testing.expectEqual(want, cfg.strip_exif);
+        } else {
+            try std.testing.expectError(error.InvalidSetting, load(arena, MapLookup{ .map = &map }));
+        }
+    }
 }
