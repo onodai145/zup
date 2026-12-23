@@ -241,6 +241,9 @@ pub const Db = struct {
     pub fn findUploadByName(self: *Db, arena: std.mem.Allocator, user_id: u64, name: []const u8) !?model.Upload {
         return self.run(findUploadByNameOp, .{ arena, user_id, name });
     }
+    pub fn findUploadById(self: *Db, arena: std.mem.Allocator, user_id: u64, id: u64) !?model.Upload {
+        return self.run(findUploadByIdOp, .{ arena, user_id, id });
+    }
     pub fn deleteUpload(self: *Db, id: u64, user_id: u64) !void {
         return self.run(deleteUploadOp, .{ id, user_id });
     }
@@ -903,6 +906,19 @@ fn findUploadByNameOp(conn: *c.MYSQL, arena: std.mem.Allocator, user_id_in: u64,
     var params: [2]c.MYSQL_BIND = undefined;
     inU64(&params[0], &user_id);
     inStr(&params[1], name, &l);
+    try st.execute(&params);
+    const rows = try fetchUploads(st, arena, user_id_in);
+    return if (rows.len == 0) null else rows[0];
+}
+
+fn findUploadByIdOp(conn: *c.MYSQL, arena: std.mem.Allocator, user_id_in: u64, id_in: u64) Error!?model.Upload {
+    const st = try Stmt.open(conn, "SELECT id, name, original_name FROM uploads WHERE user_id = ? AND id = ? LIMIT 1");
+    defer st.close();
+    var user_id = user_id_in;
+    var id = id_in;
+    var params: [2]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &user_id);
+    inU64(&params[1], &id);
     try st.execute(&params);
     const rows = try fetchUploads(st, arena, user_id_in);
     return if (rows.len == 0) null else rows[0];
