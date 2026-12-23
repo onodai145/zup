@@ -215,11 +215,78 @@ fn copyScan(r: *Io.Reader, w: *Io.Writer) Error!void {
 
 // ---- PNG --------------------------------------------------------------------------
 
+const png_kept = [_][]const u8{
+    "IHDR", "PLTE", "IDAT", "IEND", "tRNS", "gAMA", "cHRM", "sRGB",
+    "iCCP", "sBIT", "bKGD", "pHYs", "hIST", "acTL", "fcTL", "fdAT",
+};
+
+/// Chunks that carry the picture or its colours stay; text, time, EXIF and unknown ancillary
+/// chunks go (spec 3.3). CRCs are not checked: kept chunks are copied with theirs.
 fn stripPng(gpa: Allocator, r: *Io.Reader, w: *Io.Writer) Error!void {
-    _ = gpa;
-    _ = r;
-    _ = w;
-    return error.Malformed;
+    const sig = try peekN(r, 8);
+    if (!std.mem.eql(u8, sig, &png_magic)) return error.Malformed;
+    try w.writeAll(sig);
+    r.toss(8);
+
+    var first = true;
+    var seen_idat = false;
+    var exif_done = false;
+    while (true) {
+        const hdr = try peekN(r, 8);
+        const len: u64 = std.mem.readInt(u32, hdr[0..4], .big);
+        const ty: [4]u8 = hdr[4..8].*;
+        if (len > 0x7FFF_FFFF) return error.Malformed;
+        if (first) {
+            if (!std.mem.eql(u8, &ty, "IHDR") or len != 13) return error.Malformed;
+            first = false;
+        }
+        const is_end = std.mem.eql(u8, &ty, "IEND");
+        if (is_end and !seen_idat) return error.Malformed;
+
+        var keep = false;
+        inline for (png_kept) |k| {
+            if (std.mem.eql(u8, &ty, k)) keep = true;
+        }
+        if (keep) {
+            if (std.mem.eql(u8, &ty, "IDAT")) seen_idat = true;
+            try w.writeAll(hdr[0..8]);
+            r.toss(8);
+            try copyN(r, w, len + 4); // data and CRC
+            if (is_end) return; // whatever follows is dropped
+        } else if (std.mem.eql(u8, &ty, "eXIf") and !exif_done) {
+            exif_done = true;
+            r.toss(8);
+            if (len <= 65536) {
+                const block = try gpa.alloc(u8, @intCast(len));
+                defer gpa.free(block);
+                r.readSliceAll(block) catch |e| return readErr(e);
+                try skipN(r, 4);
+                if (orientationOf(block)) |o| {
+                    if (o >= 2) try writePngExif(w, minimalTiff(o));
+                }
+            } else {
+                try skipN(r, len + 4);
+            }
+        } else if (ty[0] & 0x20 != 0) { // ancillary (lower case first letter): drop
+            r.toss(8);
+            try skipN(r, len + 4);
+        } else {
+            return error.Malformed; // an unknown critical chunk
+        }
+    }
+}
+
+fn writePngExif(w: *Io.Writer, tiff: [26]u8) Error!void {
+    var covered: [4 + 26]u8 = undefined; // type and data: what the CRC covers
+    @memcpy(covered[0..4], "eXIf");
+    @memcpy(covered[4..], &tiff);
+    var len_bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_bytes, 26, .big);
+    var crc_bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &crc_bytes, std.hash.Crc32.hash(&covered), .big);
+    try w.writeAll(&len_bytes);
+    try w.writeAll(&covered);
+    try w.writeAll(&crc_bytes);
 }
 
 // ---- tests ------------------------------------------------------------------------
@@ -537,4 +604,172 @@ test "jpeg: a failing output is WriteFailed, not a bad image" {
     var w: Io.Writer = .fixed(&buf);
     var r: Io.Reader = .fixed(clean.items);
     try testing.expectError(error.WriteFailed, strip(A, .jpeg, &r, &w));
+}
+
+// ---- PNG tests ----------------------------------------------------------------------
+
+/// Appends one chunk with a correct CRC.
+fn chunk(list: *List, ty: *const [4]u8, data: []const u8) !void {
+    var len: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len, @intCast(data.len), .big);
+    try list.appendSlice(A, &len);
+    var crc = std.hash.Crc32.init();
+    crc.update(ty);
+    crc.update(data);
+    try list.appendSlice(A, ty);
+    try list.appendSlice(A, data);
+    var sum: [4]u8 = undefined;
+    std.mem.writeInt(u32, &sum, crc.final(), .big);
+    try list.appendSlice(A, &sum);
+}
+
+const png_ihdr = "\x00\x00\x00\x10\x00\x00\x00\x10\x08\x02\x00\x00\x00";
+
+/// A PNG made of the parts that must survive; `exif` (an eXIf chunk's data) right after IHDR when
+/// given; metadata chunks and trailing bytes when `junk`.
+fn buildPng(list: *List, exif: ?[]const u8, junk: bool) !void {
+    try list.appendSlice(A, "\x89PNG\r\n\x1a\n");
+    try chunk(list, "IHDR", png_ihdr);
+    if (exif) |d| try chunk(list, "eXIf", d);
+    try chunk(list, "gAMA", "\x00\x01\x86\xA0");
+    if (junk) {
+        try chunk(list, "tEXt", "Comment\x00taken at the secret place");
+        try chunk(list, "zTXt", "Title\x00\x00xx");
+        try chunk(list, "iTXt", "XML:com.adobe.xmp\x00\x00\x00\x00\x00<x/>");
+        try chunk(list, "tIME", "\x07\xE8\x0C\x17\x0A\x00\x00");
+        try chunk(list, "sPLT", "pal\x00\x08");
+        try chunk(list, "prVt", "private ancillary");
+    }
+    try chunk(list, "iCCP", "icc\x00\x00xx");
+    try chunk(list, "pHYs", "\x00\x00\x0E\xC4\x00\x00\x0E\xC4\x01");
+    try chunk(list, "IDAT", "\x78\x9C\x01\x02\x03");
+    try chunk(list, "IDAT", "\x04\x05");
+    try chunk(list, "IEND", "");
+    if (junk) try list.appendSlice(A, "TRAILER-after-IEND");
+}
+
+test "png: metadata chunks and trailing bytes go, every other byte is copied" {
+    var clean: List = .empty;
+    defer clean.deinit(A);
+    try buildPng(&clean, null, false);
+
+    const t = testTiff(.big, 1);
+    var dirty: List = .empty;
+    defer dirty.deinit(A);
+    try buildPng(&dirty, &t, true);
+
+    try testing.expect(dirty.items.len > clean.items.len);
+    try expectStripped(.png, dirty.items, clean.items);
+    try expectStripped(.png, clean.items, clean.items);
+}
+
+test "png: the Orientation survives as a minimal eXIf chunk with a valid CRC" {
+    for ([_]std.builtin.Endian{ .big, .little }) |endian| {
+        for ([_]u8{ 2, 3, 4, 5, 6, 7, 8 }) |o| {
+            var dirty: List = .empty;
+            defer dirty.deinit(A);
+            try buildPng(&dirty, &testTiff(endian, o), true);
+            var expected: List = .empty;
+            defer expected.deinit(A);
+            try buildPng(&expected, &minimalTiff(o), false);
+            try expectStripped(.png, dirty.items, expected.items);
+        }
+    }
+}
+
+test "png: an eXIf chunk without a usable Orientation leaves no eXIf chunk, a huge one is skipped unread" {
+    var clean: List = .empty;
+    defer clean.deinit(A);
+    try buildPng(&clean, null, false);
+    const t = testTiff(.big, 6);
+    const huge = try A.alloc(u8, 70_000);
+    defer A.free(huge);
+    @memset(huge, 0);
+    const cases = [_][]const u8{ t[0..20], "garbage", "", huge };
+    for (cases) |d| {
+        var input: List = .empty;
+        defer input.deinit(A);
+        try buildPng(&input, d, false);
+        try expectStripped(.png, input.items, clean.items);
+    }
+}
+
+test "png: every truncation is Malformed, never a crash" {
+    var full: List = .empty;
+    defer full.deinit(A);
+    try buildPng(&full, &testTiff(.big, 6), false);
+    for (0..full.items.len) |n| try expectMalformed(.png, full.items[0..n]);
+}
+
+test "png: a broken structure is Malformed" {
+    var no_idat: List = .empty;
+    defer no_idat.deinit(A);
+    try no_idat.appendSlice(A, "\x89PNG\r\n\x1a\n");
+    try chunk(&no_idat, "IHDR", png_ihdr);
+    try chunk(&no_idat, "IEND", "");
+
+    var not_first: List = .empty;
+    defer not_first.deinit(A);
+    try not_first.appendSlice(A, "\x89PNG\r\n\x1a\n");
+    try chunk(&not_first, "gAMA", "\x00\x01\x86\xA0");
+    try chunk(&not_first, "IHDR", png_ihdr);
+    try chunk(&not_first, "IDAT", "x");
+    try chunk(&not_first, "IEND", "");
+
+    var critical: List = .empty;
+    defer critical.deinit(A);
+    try critical.appendSlice(A, "\x89PNG\r\n\x1a\n");
+    try chunk(&critical, "IHDR", png_ihdr);
+    try chunk(&critical, "XTRA", "unknown critical chunk");
+    try chunk(&critical, "IDAT", "x");
+    try chunk(&critical, "IEND", "");
+
+    var short_ihdr: List = .empty;
+    defer short_ihdr.deinit(A);
+    try short_ihdr.appendSlice(A, "\x89PNG\r\n\x1a\n");
+    try chunk(&short_ihdr, "IHDR", "\x00\x00");
+    try chunk(&short_ihdr, "IDAT", "x");
+    try chunk(&short_ihdr, "IEND", "");
+
+    const cases = [_][]const u8{
+        "",            "\x89PNG",       "GIF89a",       "\x89PNG\r\n\x1a\n",
+        no_idat.items, not_first.items, critical.items, short_ihdr.items,
+        "\x89PNG\r\n\x1a\n\xFF\xFF\xFF\xFFIHDR", // a length above 2^31 - 1
+    };
+    for (cases) |c| try expectMalformed(.png, c);
+}
+
+test "png: random damage never crashes and a success is still a PNG" {
+    var base: List = .empty;
+    defer base.deinit(A);
+    try buildPng(&base, &testTiff(.little, 6), true);
+
+    var prng = std.Random.DefaultPrng.init(0x3A02);
+    const rnd = prng.random();
+    const work = try A.alloc(u8, base.items.len);
+    defer A.free(work);
+    for (0..30_000) |_| {
+        @memcpy(work, base.items);
+        for (0..rnd.intRangeAtMost(usize, 1, 4)) |_| work[rnd.uintLessThan(usize, work.len)] = rnd.int(u8);
+        const used = if (rnd.boolean()) work else work[0..rnd.uintLessThan(usize, work.len)];
+        var out: Io.Writer.Allocating = .init(A);
+        defer out.deinit();
+        run(.png, used, &out) catch |e| {
+            try testing.expect(e == error.Malformed);
+            continue;
+        };
+        const o = out.written();
+        // Nothing is verified but the structure: a damaged length or CRC is copied as it is.
+        try testing.expect(std.mem.startsWith(u8, o, "\x89PNG\r\n\x1a\n") and std.mem.indexOf(u8, o, "IEND") != null);
+    }
+}
+
+test "png: a failing output is WriteFailed, not a bad image" {
+    var clean: List = .empty;
+    defer clean.deinit(A);
+    try buildPng(&clean, null, false);
+    var buf: [10]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    var r: Io.Reader = .fixed(clean.items);
+    try testing.expectError(error.WriteFailed, strip(A, .png, &r, &w));
 }
