@@ -134,6 +134,26 @@ pub fn handle(
         return success(arena, cfg, req, existing.name);
     }
 
+    // ---- remove the metadata of a JPEG or PNG (spec 3a, section 3.1) -------------
+    // The row keeps the hash of what was received (`original_hash`, for the duplicate check above)
+    // and the hash and size of what is stored.
+    var kept: storage.Stored = .{ .sha1 = stored.sha1, .size = stored.size };
+    var final_temp = stored.temp;
+    if (cfg.strip_exif) {
+        const clean_temp = try std.fmt.allocPrint(arena, "{s}.clean", .{stored.temp});
+        const copy = storage.stripCopy(io, arena, root, stored.temp, clean_temp) catch |e| switch (e) {
+            error.MalformedImage => return errReply(arena, 400, "The file you're trying to upload isn't a valid image."),
+            else => return e,
+        };
+        if (copy) |c| {
+            storage.discard(io, root, stored.temp);
+            // From here the copy is the temp file the cleanup above removes on a later failure.
+            file = .{ .stored = .{ .temp = clean_temp, .sha1 = c.sha1, .size = c.size, .original_name = stored.original_name } };
+            kept = c;
+            final_temp = clean_temp;
+        }
+    }
+
     // ---- reserve a unique name, then move the file into place -------------------
     const ext = names.sanitizeExt(names.extensionOf(original_name));
     var name_buf: [names.max_name_len]u8 = undefined;
@@ -149,9 +169,9 @@ pub fn handle(
         };
         db.insertUpload(.{
             .user_id = user.id,
-            .hash = &stored.sha1,
+            .hash = &kept.sha1,
             .name = c,
-            .size = stored.size,
+            .size = kept.size,
             .original_name = original_name,
             .original_hash = &stored.sha1,
             .now = req.now,
@@ -171,7 +191,7 @@ pub fn handle(
     const name = try arena.dupe(u8, candidate);
     // Everything that can fail except placing the file happens before it.
     const reply = try success(arena, cfg, req, name);
-    try storage.place(io, root, stored.temp, rel);
+    try storage.place(io, root, final_temp, rel);
     placed = true;
     // A deletion between the insert and here found no file to remove: look again, or the file
     // stays without a row. A deletion that commits after this look removes the file itself.
@@ -525,5 +545,134 @@ test "oversize file followed by the key: auth is decided first, nothing is left 
     try testing.expectEqual(@as(u16, 413), r.status);
     r = try h.run(comptime filePart("a.bin", "toolong") ++ "--XB--\r\n", null);
     try testing.expectEqual(@as(u16, 401), r.status); // no key at all: 401 wins over 413
+    try testing.expect(try h.tmpIsEmpty());
+}
+
+// ---- metadata removal (spec 3a, section 3) ----------------------------------------
+
+const jpeg_clean = "\xFF\xD8\xFF\xDB\x00\x03\x00\xFF\xC0\x00\x02\xFF\xDA\x00\x02\x55\xFF\xD9";
+const jpeg_dirty = "\xFF\xD8\xFF\xE1\x00\x08Exif\x00\x00\xFF\xFE\x00\x07where\xFF\xDB\x00\x03\x00\xFF\xC0\x00\x02\xFF\xDA\x00\x02\x55\xFF\xD9TRAILER";
+const png_head = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0DIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x00\x00\x00\x00";
+const png_text = "\x00\x00\x00\x0AtEXtk\x00secret!!\x00\x00\x00\x00";
+const png_tail = "\x00\x00\x00\x02IDATxx\x00\x00\x00\x00\x00\x00\x00\x00IEND\x00\x00\x00\x00";
+
+fn sha1Hex(data: []const u8) [40]u8 {
+    var d: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(data, &d, .{});
+    return std.fmt.bytesToHex(d, .lower);
+}
+
+fn storedBytes(h: *Harness, name: []const u8) ![]u8 {
+    var path_buf: [160]u8 = undefined;
+    const rel = try storage_path.relativePath(&path_buf, 7, name);
+    return h.tmp.dir.readFileAlloc(testing.io, rel, h.arena_state.allocator(), .limited(1 << 20));
+}
+
+test "a JPEG is stored without its metadata; the row describes the stored file and remembers the received one" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const reply = try h.run(comptime body(key_part, filePart("p.jpg", jpeg_dirty)), null);
+    try testing.expectEqual(@as(u16, 201), reply.status);
+    try testing.expectEqualStrings(jpeg_clean, try storedBytes(h, "AAA.jpg"));
+    const row = h.db.uploads.items[0];
+    try testing.expectEqual(@as(u64, jpeg_clean.len), row.size);
+    try testing.expectEqualStrings(&sha1Hex(jpeg_clean), row.hash);
+    try testing.expectEqualStrings(&sha1Hex(jpeg_dirty), row.original_hash);
+    try testing.expect(try h.tmpIsEmpty());
+}
+
+test "a PNG is stored without its text chunks" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const reply = try h.run(comptime body(key_part, filePart("p.png", png_head ++ png_text ++ png_tail ++ "TRAILER")), null);
+    try testing.expectEqual(@as(u16, 201), reply.status);
+    try testing.expectEqualStrings(png_head ++ png_tail, try storedBytes(h, "AAA.png"));
+    try testing.expect(try h.tmpIsEmpty());
+}
+
+test "the same photo uploaded twice is one row: the duplicate check sees the received file" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const raw = comptime body(key_part, filePart("p.jpg", jpeg_dirty));
+    const first = try h.run(raw, null);
+    const second = try h.run(raw, null);
+    try testing.expectEqual(@as(u16, 201), second.status);
+    try testing.expectEqualStrings(first.body, second.body);
+    try testing.expectEqual(@as(usize, 1), h.db.uploads.items.len);
+    try testing.expect(try h.tmpIsEmpty());
+}
+
+test "STRIP_EXIF=false stores the file as it came" {
+    const h = try Harness.init();
+    defer h.deinit();
+    h.cfg.strip_exif = false;
+    const reply = try h.run(comptime body(key_part, filePart("p.jpg", jpeg_dirty)), null);
+    try testing.expectEqual(@as(u16, 201), reply.status);
+    try testing.expectEqualStrings(jpeg_dirty, try storedBytes(h, "AAA.jpg"));
+    try testing.expectEqualStrings(&sha1Hex(jpeg_dirty), h.db.uploads.items[0].hash);
+}
+
+test "a GIF and a text file are stored untouched" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const gif = "GIF89a\x01\x00\x01\x00\x00\x00\x00;";
+    _ = try h.run(comptime body(key_part, filePart("p.gif", gif)), null);
+    try testing.expectEqualStrings(gif, try storedBytes(h, "AAA.gif"));
+    h.rng.byte = 1;
+    _ = try h.run(comptime body(key_part, filePart("p.txt", "FF D8 FF in words")), null);
+    try testing.expectEqualStrings("FF D8 FF in words", try storedBytes(h, "BBB.txt"));
+}
+
+test "a JPEG or PNG that cannot be walked is a 400 and leaves nothing behind" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const cases = [_][]const u8{
+        comptime body(key_part, filePart("p.jpg", "\xFF\xD8\xFF\xE1\x00\x20cut short")),
+        comptime body(key_part, filePart("p.png", png_head ++ png_tail[0..10])),
+    };
+    for (cases) |raw| {
+        const reply = try h.run(raw, null);
+        try testing.expectEqual(@as(u16, 400), reply.status);
+        try testing.expectEqualStrings("[\"The file you're trying to upload isn't a valid image.\"]", reply.body);
+    }
+    try testing.expectEqual(@as(usize, 0), h.db.uploads.items.len);
+    try testing.expect(try h.tmpIsEmpty());
+}
+
+test "the quota counts what was received, not what is left after the removal" {
+    const h = try Harness.init();
+    defer h.deinit();
+    h.cfg.user_storage_quota = jpeg_dirty.len; // used 0 + received >= quota
+    const reply = try h.run(comptime body(key_part, filePart("p.jpg", jpeg_dirty)), null);
+    try testing.expectEqual(@as(u16, 403), reply.status);
+    try testing.expect(try h.tmpIsEmpty());
+}
+
+test "a failure after the removal removes the stripped copy too" {
+    const h = try Harness.init();
+    defer h.deinit();
+    h.db.fail_insert_once = error.Boom;
+    try testing.expectError(error.Boom, h.run(comptime body(key_part, filePart("p.jpg", jpeg_dirty)), null));
+    try testing.expect(try h.tmpIsEmpty());
+}
+
+test "the kind comes from the content, not from the name" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.run(comptime body(key_part, filePart("looks-like.png", jpeg_dirty)), null);
+    try testing.expectEqualStrings(jpeg_clean, try storedBytes(h, "AAA.png"));
+    h.rng.byte = 1;
+    _ = try h.run(comptime body(key_part, filePart("looks-like.jpg", "plain text, not a picture")), null);
+    try testing.expectEqualStrings("plain text, not a picture", try storedBytes(h, "BBB.jpg"));
+}
+
+test "an empty file and a bare PNG signature" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const empty = try h.run(comptime body(key_part, filePart("e.png", "")), null);
+    try testing.expectEqual(@as(u16, 201), empty.status); // nothing to strip
+    h.rng.byte = 1;
+    const bare = try h.run(comptime body(key_part, filePart("b.png", "\x89PNG\r\n\x1a\n")), null);
+    try testing.expectEqual(@as(u16, 400), bare.status); // it says PNG and has no chunks
     try testing.expect(try h.tmpIsEmpty());
 }
