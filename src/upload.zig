@@ -676,3 +676,14 @@ test "an empty file and a bare PNG signature" {
     try testing.expectEqual(@as(u16, 400), bare.status); // it says PNG and has no chunks
     try testing.expect(try h.tmpIsEmpty());
 }
+
+test "a copy that cannot be made is an error for the caller (a 500), not a bad image, and nothing is left" {
+    const h = try Harness.init();
+    defer h.deinit();
+    // The name the copy would get is taken: the copy fails for a reason that is not the picture's.
+    try h.tmp.dir.createDirPath(testing.io, "tmp");
+    try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "tmp/AAAAAAAAAAAAAAAA.clean", .data = "in the way" });
+    try testing.expectError(error.PathAlreadyExists, h.run(comptime body(key_part, filePart("p.jpg", jpeg_dirty)), null));
+    try testing.expect(!storage.exists(testing.io, h.tmp.dir, "tmp/AAAAAAAAAAAAAAAA")); // the received file is gone
+    try testing.expectEqual(@as(usize, 0), h.db.uploads.items.len);
+}
