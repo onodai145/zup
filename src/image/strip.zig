@@ -773,3 +773,45 @@ test "png: a failing output is WriteFailed, not a bad image" {
     var r: Io.Reader = .fixed(clean.items);
     try testing.expectError(error.WriteFailed, strip(A, .png, &r, &w));
 }
+
+// ---- real files ---------------------------------------------------------------------
+// `testdata/` holds a 32x32 picture written by Pillow with a fake camera name, GPS position,
+// comment and author, and Orientation 6.
+
+test "a real JPEG loses its camera data and keeps its picture data byte for byte" {
+    const input = @embedFile("testdata/exif-gps.jpg");
+    var out: Io.Writer.Allocating = .init(A);
+    defer out.deinit();
+    try run(.jpeg, input, &out);
+    const o = out.written();
+    try testing.expect(o.len < input.len);
+    try testing.expect(std.mem.indexOf(u8, o, "zup-test-camera") == null);
+    try testing.expect(std.mem.indexOf(u8, o, "secret comment") == null);
+    // The scan is everything from the last SOS marker to EOI: `FF DA` cannot occur inside entropy-coded data.
+    const sos_in = std.mem.lastIndexOf(u8, input, "\xFF\xDA").?;
+    const sos_out = std.mem.lastIndexOf(u8, o, "\xFF\xDA").?;
+    try testing.expectEqualSlices(u8, input[sos_in..], o[sos_out..]);
+    // The Orientation (6) is all that is left of the EXIF block: one 34-byte APP1 segment.
+    const at = std.mem.indexOf(u8, o, "Exif\x00\x00").?;
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, o, "Exif\x00\x00"));
+    try testing.expectEqual(@as(u8, 6), o[at + 6 + 19]);
+}
+
+test "a real PNG loses its text and EXIF chunks and keeps its picture data byte for byte" {
+    const input = @embedFile("testdata/text-exif.png");
+    var out: Io.Writer.Allocating = .init(A);
+    defer out.deinit();
+    try run(.png, input, &out);
+    const o = out.written();
+    try testing.expect(o.len < input.len);
+    for ([_][]const u8{ "tEXt", "zup-test-author", "secret comment", "zup-test-camera" }) |gone| {
+        try testing.expect(std.mem.indexOf(u8, o, gone) == null);
+    }
+    // From the first IDAT chunk (its length is the 4 bytes before the type) to the end nothing changes.
+    const idat_in = std.mem.indexOf(u8, input, "IDAT").? - 4;
+    const idat_out = std.mem.indexOf(u8, o, "IDAT").? - 4;
+    try testing.expectEqualSlices(u8, input[idat_in..], o[idat_out..]);
+    const at = std.mem.indexOf(u8, o, "eXIf").?;
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, o, "eXIf"));
+    try testing.expectEqual(@as(u8, 6), o[at + 4 + 19]);
+}
