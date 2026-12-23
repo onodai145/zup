@@ -38,6 +38,9 @@ services:
       - traefik.http.routers.zup-ui.entrypoints=websecure
       - traefik.http.routers.zup-ui.tls=true
       - traefik.http.routers.zup-ui.service=zup
+      # Final cutover (docs/cutover.md, section 8; UI_BASE_PATH empty): replace the zup-ui rule above with
+      #   Host(`files.example.com`) && PathRegexp(`^/((login|logout|register|u|a)(/.*)?|password/.*|assets/.*)?$$`)
+      # (`$$` is how compose writes a `$`). Everything else, such as /loginx or /about, stays with PHP.
 
 networks:
   traefik:

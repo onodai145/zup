@@ -3,7 +3,7 @@
 - 日付: 2026-12-21
 - 対象: 第2段階(Web UI)のうち 2d。
 - 親の仕様: `2026-12-18-zup-web-ui-2a-design.md`(2a 仕様)、`2026-12-20-zup-web-ui-2b-design.md`(2b 仕様)、`2026-12-20-zup-web-ui-2c-design.md`(2c 仕様)、`2026-12-18-zup-core-design.md`(コア仕様)。この文書は、2c 仕様までの DB の権限を**拡張**し、2c 仕様が「2d で移す」とした項目(承認と却下、申請の件数)を引き受ける。
-- 状態: 承認済み(2026-12-21)。実装計画: 2d-1 `docs/superpowers/plans/2026-12-21-zup-web-ui-2d-1.md`、2d-2 `docs/superpowers/plans/2026-12-22-zup-web-ui-2d-2.md`、2d-3 `docs/superpowers/plans/2026-12-23-zup-web-ui-2d-3.md`(2d-4 は、2d-3 の後に書く)
+- 状態: 承認済み(2026-12-21)。実装計画: 2d-1 `docs/superpowers/plans/2026-12-21-zup-web-ui-2d-1.md`、2d-2 `docs/superpowers/plans/2026-12-22-zup-web-ui-2d-2.md`、2d-3 `docs/superpowers/plans/2026-12-23-zup-web-ui-2d-3.md`、2d-4 は文書だけなので計画書を置かない(`docs/cutover.md` の第 8 節、`docs/docker.md` の「最終の切り替え」、`deploy/nginx.conf.example`、`deploy/docker/compose.example.yml`)
 
 ## 1. 目的と範囲
 

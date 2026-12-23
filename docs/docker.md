@@ -143,6 +143,20 @@ traefik.http.routers.zup-ui.priority=100
 - 画面は、ファイルと同じホストにある。配信ファイルを画面と同じオリジンで実行されないように、`docs/ops.md` の「Web UI」の守りを必ず入れる。
 - ログインの制限は、zup が持つ(接続元ごとと、メールと接続元の組ごと。`docs/ops.md`)。Cloudflare の背後では、`CLIENT_IP_HEADER` の設定がないと接続元がエッジの IP になる(下の「Cloudflare とクライアント IP」)。Cloudflare のレート制限(ルール)の併用は任意(**未検証**)。
 
+### 最終の切り替え(`UI_BASE_PATH` を空にした後。手順は `docs/cutover.md` の第 8 節)
+
+画面の入口を `/` に移すときは、`zup-ui` の規則を、次に替える(`/z` の経路は外す):
+
+```
+traefik.http.routers.zup-ui.rule=Host(`files.example.com`) && PathRegexp(`^/((login|logout|register|u|a)(/.*)?|password/.*|assets/.*)?$$`)
+traefik.http.routers.zup-ui.priority=100
+```
+
+- `$$` は、compose のラベルでの `$`(コンテナには `$` が入る。`docker inspect` で確かめた。`docker compose config` の出力は `$$` のままで、確認にならない)。
+- zup に振るのは、`/`、`/login`、`/logout`、`/register…`、`/password/…`、`/u…`、`/a…`、`/assets/…`。`/loginx`、`/about`、`/api/other` のような近い名前は、旧 PHP に残る。ファイルの URL(拡張子を持つ1階層)と、`POST /api/upload` は、これまでの `zup` ルーターのまま。
+- **確かめたこと(2026-12-23)**: Traefik v3.7 のファイルプロバイダで、この規則(ホストは `files.localhost`)と、上の `zup` ルーターの規則、優先度 1 の「それ以外は PHP」のルーターを置き、`/`、`/login`、`/logout`、`/register`、`/register/verify/…`、`/password/…`、`/assets/…`、`/u…`、`/a…`、`/file.png`、`POST /api/upload` が zup に、`/loginx`、`/user`、`/about`、`/administrator`、`/ab`、`/api/other`、`/uploads/x`、`/noext`、`/z/login`、`/passwordx` が PHP に届いた。
+  **未検証**: Docker プロバイダでこのラベルを読ませること(ラベルの値が `$` になることは確かめた)、利用環境の Traefik の版、TLS を通した経路。
+
 ## Redis(旧 PHP のキャッシュ)
 
 旧 PHP は、`uploads_size:{id}` などの集計を `Cache::rememberForever` で持つ。zup はこれを無効化できない。
@@ -168,6 +182,7 @@ traefik.http.routers.zup-ui.priority=100
 | linux/arm64 | 未検証 |
 | Traefik での振り分けと優先度 | v3.7 の Docker プロバイダで、compose の例を確認済み。利用環境の版は未確認 |
 | Traefik のミドルウェア | 未検証 |
+| 最終の切り替えの規則 | v3.7 のファイルプロバイダで、振り分けを確認済み。Docker プロバイダのラベルと TLS は未検証 |
 | `CF-Connecting-IP` の上書き | ドキュメントに明記なし。実機で未確認 |
 | NFS 上の `rename`、`mtime`、UID | 実機で未確認 |
 | Docker の NAT 越しの MariaDB から見た接続元 | 実機で未確認 |
