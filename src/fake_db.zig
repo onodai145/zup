@@ -519,6 +519,11 @@ pub const FakeDb = struct {
         return null;
     }
 
+    pub fn findUploadById(self: *FakeDb, arena: std.mem.Allocator, user_id: u64, id: u64) !?model.Upload {
+        for (self.uploads.items) |r| if (r.user_id == user_id and r.id == id) return try uploadOf(arena, r);
+        return null;
+    }
+
     fn removeUpload(self: *FakeDb, id: u64, user_id: u64) !bool {
         if (self.fail_delete_after) |left| {
             if (left == 0) {
@@ -803,6 +808,10 @@ test "upload list, stats, ownership and batches" {
 
     try std.testing.expect((try db.findUploadByName(a, 1, "oth.png")) == null);
     const new = (try db.findUploadByName(a, 1, "new.png")).?;
+    // By number, as the real one does: only the owner's.
+    try std.testing.expectEqualStrings("new.png", (try db.findUploadById(a, 1, new.id)).?.name);
+    try std.testing.expect((try db.findUploadById(a, 2, new.id)) == null);
+    try std.testing.expect((try db.findUploadById(a, 1, 99_999)) == null);
     const max = try db.maxUploadId(1);
     try std.testing.expectEqual(new.id, max);
     const first = try db.listUploadsBetween(a, 1, 0, max, 2);

@@ -140,6 +140,13 @@ test "uploads: stats, the list's order, lookup by owner, deletion and batches" {
     try testing.expect((try db.findUploadByName(a, 1, "NEW.png")) == null);
     try testing.expect((try db.findUploadByName(a, 1, "new.png' OR '1'='1")) == null);
 
+    // By number: only the owner's.
+    const by_id = (try db.findUploadById(a, 1, new.id)).?;
+    try testing.expectEqualStrings("new.png", by_id.name);
+    try testing.expectEqual(new.id, by_id.id);
+    try testing.expect((try db.findUploadById(a, 2, new.id)) == null);
+    try testing.expect((try db.findUploadById(a, 1, 99_999_999)) == null);
+
     const max = try db.maxUploadId(1);
     try testing.expectEqual(@as(u64, 0), try db.maxUploadId(3));
     const batch = try db.listUploadsBetween(a, 1, 0, max, 2);

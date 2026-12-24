@@ -4,6 +4,7 @@
 //! `longjmp` error handling, which Zig cannot cross safely, is never used.
 const std = @import("std");
 const c = @import("imgc");
+const orient = @import("orient.zig");
 const thumb = @import("thumb.zig");
 const protocol = @import("protocol.zig");
 
@@ -293,6 +294,8 @@ pub fn thumbnail(a: Allocator, kind: Kind, data: []const u8, out: []u8) usize {
     const img = decode(a, kind, data);
     var small: [thumb.bytes]u8 = undefined;
     thumb.fit(&small, img.px, img.w, img.h);
+    // The browser turns the picture by its Orientation; the decoder did not (3a spec, section 4.2).
+    orient.apply(&small, orient.of(data));
     return switch (kind) {
         .jpeg => encodeJpeg(&small, out),
         .png, .gif => encodePng(&small, out),

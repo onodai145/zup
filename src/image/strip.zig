@@ -63,7 +63,7 @@ fn skipN(r: *Io.Reader, n: u64) Error!void {
 
 /// The Orientation (1 to 8) in IFD0 of a TIFF block (the part of an EXIF block after
 /// `Exif\0\0`), or null. Every offset and count is checked against the block; any mismatch is null.
-fn orientationOf(t: []const u8) ?u8 {
+pub fn orientationOf(t: []const u8) ?u8 {
     if (t.len < 8) return null;
     const endian: std.builtin.Endian = if (std.mem.eql(u8, t[0..2], "MM"))
         .big

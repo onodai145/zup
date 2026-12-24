@@ -9,7 +9,9 @@ const protocol = @import("protocol.zig");
 const log = std.log.scoped(.thumbnail);
 
 /// Why there is no thumbnail (the reasons of the log line, spec 5.5).
-pub const Failure = enum { spawn, exit, signal, timeout, too_large, bad_output };
+/// `spawn` and `io` are about the server (it could not start the worker, or could not read or wait for it), the others
+/// are about what the worker did.
+pub const Failure = enum { spawn, exit, signal, timeout, too_large, bad_output, io };
 
 pub const Outcome = union(enum) {
     /// The thumbnail, owned by the caller (`gpa.free`).
@@ -21,7 +23,8 @@ pub const Outcome = union(enum) {
 
 /// What the worker is given as its standard input.
 pub const Input = union(enum) {
-    /// A file open for reading: the worker reads the file itself, the server copies nothing.
+    /// A file open for reading, at its start: the worker reads the file itself, the server copies nothing. The
+    /// worker's standard input is this very file description, so whoever looked at the file first used `pread`.
     file: Io.File,
     /// A few bytes (the start-up check).
     bytes: []const u8,
@@ -66,10 +69,16 @@ pub const Runner = struct {
         }) catch return .{ .failed = .spawn };
 
         var watch: Watchdog = .{ .pid = child.id.? };
-        var timer = io.concurrent(Watchdog.run, .{ &watch, io, self.opts.deadline_ms }) catch null;
+        // Nothing else would end a worker that hangs, so there is no run without a watchdog.
+        var timer = io.concurrent(Watchdog.run, .{ &watch, io, self.opts.deadline_ms }) catch {
+            // `kill` sends SIGTERM and waits without a limit, and nothing watches: make sure of it.
+            std.posix.kill(watch.pid, .KILL) catch {};
+            child.kill(io);
+            return .{ .failed = .spawn };
+        };
         // The watchdog stays until the worker is reaped: one that closes its output and then hangs is
         // killed too.
-        defer if (timer) |*t| t.cancel(io);
+        defer timer.cancel(io);
 
         if (input == .bytes) {
             // A worker that ended before it read it all makes this fail: its reply tells why.
@@ -86,16 +95,20 @@ pub const Runner = struct {
 
         if (reply) |bytes| {
             defer gpa.free(bytes);
+            // Not cancellable: a cancelled `wait` lets go of the child without reaping it, and what is left is a
+            // zombie, or a worker nobody watches. The watchdog bounds the wait.
+            const protect = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protect);
             const term = child.wait(io) catch {
                 watch.reaped(io);
-                return .{ .failed = .exit };
+                return .{ .failed = .io };
             };
             watch.reaped(io);
             return classify(gpa, term, bytes, watch.fired);
         } else |err| {
             child.kill(io);
             watch.reaped(io);
-            return .{ .failed = if (err == error.StreamTooLong) .too_large else .exit };
+            return .{ .failed = if (err == error.StreamTooLong) .too_large else .io };
         }
     }
 };
@@ -238,4 +251,37 @@ test "when every slot is taken the caller waits, then is told it is busy" {
     try testing.io.sleep(.fromMilliseconds(300), .awake);
     try testing.expectEqual(Outcome.busy, runner.run(testing.allocator, .{ .file = f }));
     try expectThumb("x", first.await(testing.io));
+}
+
+test "a caller that is cancelled while it waits for the worker ends and reaps it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "in", .data = "" });
+    const f = try tmp.dir.openFile(testing.io, "in", .{});
+    defer f.close(testing.io);
+    // `exec >&-` closes the output at once, so the caller is left waiting for the process itself.
+    const script = try std.fmt.allocPrint(testing.allocator, "echo $$ > .zig-cache/tmp/{s}/pid; exec >&-; exec sleep 29", .{tmp.sub_path});
+    defer testing.allocator.free(script);
+    const argv = [_][]const u8{ "/bin/sh", "-c", script };
+    var runner = Runner.init(testing.io, .{ .argv = &argv, .workers = 1, .deadline_ms = 1500 });
+    var call = try testing.io.concurrent(Runner.run, .{ &runner, testing.allocator, Input{ .file = f } });
+    try testing.io.sleep(.fromMilliseconds(500), .awake);
+    try testing.expect(call.cancel(testing.io) == .failed);
+    var buf: [32]u8 = undefined;
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, try tmp.dir.readFile(testing.io, "pid", &buf), "\n"), 10);
+    // Reaped: the number names nothing any more. A worker left running, or left as a zombie, would still be there.
+    try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
+}
+
+test "a caller that is cancelled while it reads the reply is told it was an I/O matter, not a bad picture" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "in", .data = "" });
+    const f = try tmp.dir.openFile(testing.io, "in", .{});
+    defer f.close(testing.io);
+    const argv = [_][]const u8{ "/bin/sh", "-c", "exec sleep 29" };
+    var runner = Runner.init(testing.io, .{ .argv = &argv, .workers = 1, .deadline_ms = 5000 });
+    var call = try testing.io.concurrent(Runner.run, .{ &runner, testing.allocator, Input{ .file = f } });
+    try testing.io.sleep(.fromMilliseconds(400), .awake);
+    try testing.expectEqual(Outcome{ .failed = .io }, call.cancel(testing.io));
 }

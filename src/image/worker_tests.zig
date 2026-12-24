@@ -16,6 +16,7 @@ const jpeg_cmyk = @embedFile("testdata/cmyk.jpg");
 const png = @embedFile("testdata/text-exif.png");
 const png_interlaced = @embedFile("testdata/interlaced-alpha.png");
 const gif = @embedFile("testdata/two-frames.gif");
+const png_oriented = @embedFile("testdata/orient8.png");
 
 const Run = struct {
     term: std.process.Child.Term,
@@ -172,12 +173,26 @@ test "a PNG gives a 128 x 128 PNG with the picture of the original" {
     defer r.deinit();
     const px = try pngPixels(try r.body());
     defer gpa.free(px);
-    // The original is a 32 x 32 gradient (red grows to the right, green downward, see the fixture's maker).
-    const tl = pixel(px, 0, 0);
-    const br = pixel(px, 127, 127);
-    try testing.expect(tl[0] < 16 and tl[1] < 16);
-    try testing.expect(br[0] > 230 and br[1] > 230);
-    try testing.expectEqual(@as(u8, 255), tl[3]);
+    // The original is a 32 x 32 gradient (red grows to the right, green downward, see the fixture's maker) with
+    // Orientation 6, so it is shown turned a quarter clockwise: its dark top left corner is at the top right.
+    const dark = pixel(px, 127, 0);
+    const bright = pixel(px, 0, 127);
+    try testing.expect(dark[0] < 16 and dark[1] < 16);
+    try testing.expect(bright[0] > 230 and bright[1] > 230);
+    try testing.expectEqual(@as(u8, 255), dark[3]);
+}
+
+test "a PNG with an Orientation gives a thumbnail turned as a browser shows the picture" {
+    // 64 x 32, red on the left and blue on the right, Orientation 8: shown turned a quarter counterclockwise, so the
+    // red is at the bottom and the blue at the top.
+    const r = try work(png_oriented);
+    defer r.deinit();
+    const px = try pngPixels(try r.body());
+    defer gpa.free(px);
+    const top = pixel(px, 32, 10);
+    const bottom = pixel(px, 32, 118);
+    try testing.expect(top[2] > 230 and top[0] < 20);
+    try testing.expect(bottom[0] > 230 and bottom[2] < 20);
 }
 
 test "an interlaced PNG with an alpha channel keeps its transparency" {

@@ -39,6 +39,7 @@ pub fn viewRows(self: anytype, arena: Allocator, timezone: []const u8, rows: []c
         var size: [48]u8 = undefined;
         var stamp: [tz.stamp_len]u8 = undefined;
         row.* = .{
+            .id = r.id,
             .name = r.name,
             .original_name = r.original_name,
             .size = try arena.dupe(u8, try format.formatBytes(&size, r.size)),
@@ -64,6 +65,21 @@ pub fn list(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer) !ui.
         .page = page,
         .last_page = last,
     }) };
+}
+
+/// `GET /u/uploads/{id}/thumbnail` (3a spec, section 4.1): the thumbnail of the user's own upload, made now if it does
+/// not exist yet; and the file itself, whenever there is no thumbnail.
+pub fn thumbnail(self: anytype, arena: Allocator, v: ui.Viewer, id: u64) !ui.Response {
+    // Someone else's upload is not found either: the answer must not tell which numbers exist.
+    const up = (try self.db.findUploadById(arena, v.user.id, id)) orelse return self.notFound(arena);
+    if (!names.isValidName(up.name)) return self.notFound(arena);
+    const original: ui.Response = .{ .status = .found, .location = try std.fmt.allocPrint(arena, "/{s}", .{up.name}) };
+    const svc = self.state.thumbs orelse return original;
+    // The arena is the request's: what the service allocates goes with it.
+    return switch (svc.get(arena, v.user.id, up.id, up.name)) {
+        .original => original,
+        .thumbnail => |t| .{ .body = t.bytes, .content_type = t.kind.mime(), .cache_control = "private, max-age=3600" },
+    };
 }
 
 /// Rows handled between two queries of "delete all".
@@ -165,8 +181,9 @@ test "the list shows only the user's uploads, newest first, dates in the chosen 
     try testing.expect(has(r.body, "2016-01-01 09:00:00 JST"));
     try testing.expect(std.mem.indexOf(u8, r.body, "second.png").? < std.mem.indexOf(u8, r.body, "first.txt").?);
     try testing.expect(!has(r.body, "secret.png"));
-    try testing.expect(has(r.body, "src=\"/new.png\""));
-    try testing.expect(!has(r.body, "src=\"/old.txt\""));
+    // The picture is the thumbnail, asked for by the number of the upload (new.png is the second one).
+    try testing.expect(has(r.body, "src=\"/u/uploads/2/thumbnail\""));
+    try testing.expect(!has(r.body, "src=\"/new.png\"") and !has(r.body, "/u/uploads/1/thumbnail"));
     try testing.expectEqual(std.http.Status.method_not_allowed, (try fx.post("/u/uploads", "", me, t0)).status);
 }
 
@@ -428,4 +445,125 @@ test "deleteExisting removes the files only of the rows the given delete removed
     try testing.expect(!fx.hasFile(try storage_path.relativePath(&a, 8, "yes.txt")));
     try testing.expect(fx.hasFile(try storage_path.relativePath(&b, 8, "no.txt")));
     try testing.expectEqual(@as(u64, 1), (try fx.db.userUploadStats(8)).count);
+}
+
+// ---- the thumbnail route ---------------------------------------------------------------------------------------------
+
+const thumbnails = @import("../image/thumbnails.zig");
+const image_runner = @import("../image/runner.zig");
+
+/// The thumbnail service of a test, over a shell script that plays the worker.
+const Thumbs = struct {
+    argv: [3][]const u8,
+    runner: image_runner.Runner,
+    svc: thumbnails.Service,
+
+    /// The value must stay where it is from here on: the service points into it.
+    fn start(self: *Thumbs, fx: *Fx, script: []const u8) !void {
+        self.argv = .{ "/bin/sh", "-c", script };
+        self.runner = image_runner.Runner.init(testing.io, .{ .argv = &self.argv, .workers = 1, .deadline_ms = 5000, .wait_ms = 200 });
+        self.svc = try thumbnails.Service.init(testing.allocator, testing.io, fx.tmp.dir, &self.runner, 16);
+        fx.state.thumbs = &self.svc;
+    }
+
+    fn deinit(self: *Thumbs) void {
+        self.svc.deinit();
+    }
+};
+
+/// What a worker says for a 4-byte thumbnail that starts like a JPEG.
+const worker_says_jpeg = "printf '\\000\\000\\000\\000\\004\\377\\330\\377\\340'";
+
+/// An upload of user 7 whose file is `content`, and the path of its thumbnail.
+fn seedPicture(fx: *Fx, name: []const u8, content: []const u8) !u64 {
+    try fx.db.seedUploadAt(7, name, name, content.len, 1);
+    var a: [160]u8 = undefined;
+    const rel = try storage_path.relativePath(&a, 7, name);
+    try fx.tmp.dir.createDirPath(testing.io, std.fs.path.dirname(rel).?);
+    try fx.tmp.dir.writeFile(testing.io, .{ .sub_path = rel, .data = content });
+    return (try fx.db.findUploadByName(fx.arena(), 7, name)).?.id;
+}
+
+fn thumbPath(fx: *Fx, id: u64) ![]const u8 {
+    return std.fmt.allocPrint(fx.arena(), "/u/uploads/{d}/thumbnail", .{id});
+}
+
+test "thumbnail: the first request makes it, and the answer carries its type and the cache headers" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var th: Thumbs = undefined;
+    try th.start(&fx, worker_says_jpeg);
+    defer th.deinit();
+    const id = try seedPicture(&fx, "aaa.png", "GIF89a....");
+    const me = try fx.signIn(t0);
+    const r = try fx.get(try thumbPath(&fx, id), me, t0);
+    try testing.expectEqual(std.http.Status.ok, r.status);
+    try testing.expectEqualStrings("image/jpeg", r.content_type);
+    try testing.expectEqualStrings("private, max-age=3600", r.cache_control);
+    try testing.expectEqualStrings("\xff\xd8\xff\xe0", r.body);
+    var buf: [160]u8 = undefined;
+    try testing.expect(fx.hasFile(try storage_path.thumbnailPath(&buf, 7, "aaa.png")));
+    // HEAD is the same answer (the server leaves the body out).
+    const head = try fx.call(.{ .method = .HEAD, .path = try thumbPath(&fx, id), .host = fixture.host, .cookie = me, .client_ip = "203.0.113.5" }, t0);
+    try testing.expectEqual(std.http.Status.ok, head.status);
+}
+
+test "thumbnail: someone else's upload, an unknown number and a name outside the allowlist are 404, a post is 405" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var th: Thumbs = undefined;
+    try th.start(&fx, worker_says_jpeg);
+    defer th.deinit();
+    try fx.db.seedUploadAt(8, "oth.png", "theirs.png", 4, 1);
+    const theirs = (try fx.db.findUploadByName(fx.arena(), 8, "oth.png")).?.id;
+    try fx.db.seedUploadAt(7, "..x.png", "legacy.png", 4, 1);
+    const odd = (try fx.db.findUploadByName(fx.arena(), 7, "..x.png")).?.id;
+    const me = try fx.signIn(t0);
+    for ([_]u64{ theirs, 999, odd }) |id| {
+        try testing.expectEqual(std.http.Status.not_found, (try fx.get(try thumbPath(&fx, id), me, t0)).status);
+    }
+    for ([_][]const u8{ "/u/uploads/x/thumbnail", "/u/uploads//thumbnail", "/u/uploads/-1/thumbnail", "/u/uploads/99999999999999999999999/thumbnail" }) |path| {
+        try testing.expectEqual(std.http.Status.not_found, (try fx.get(path, me, t0)).status);
+    }
+    const mine = try seedPicture(&fx, "mine.png", "GIF89a....");
+    const posted = try fx.post(try thumbPath(&fx, mine), "", me, t0);
+    try testing.expectEqual(std.http.Status.method_not_allowed, posted.status);
+    try testing.expectEqualStrings("GET, HEAD", posted.allow.?);
+    // Nobody who is not signed in is told anything.
+    try testing.expectEqualStrings("/login", (try fx.get(try thumbPath(&fx, mine), null, t0)).location.?);
+}
+
+test "thumbnail: with no service, or when none can be made, the answer is the file itself" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const png = try seedPicture(&fx, "aaa.png", "GIF89a....");
+    const webp = try seedPicture(&fx, "bbb.webp", "RIFF....WEBP");
+    const me = try fx.signIn(t0);
+    // Off: even a thumbnail PHP made is not served.
+    var a: [160]u8 = undefined;
+    const rel = try storage_path.thumbnailPath(&a, 7, "aaa.png");
+    try fx.tmp.dir.createDirPath(testing.io, std.fs.path.dirname(rel).?);
+    try fx.tmp.dir.writeFile(testing.io, .{ .sub_path = rel, .data = "\xff\xd8\xff\xe0" });
+    const off = try fx.get(try thumbPath(&fx, png), me, t0);
+    try testing.expectEqual(std.http.Status.found, off.status);
+    try testing.expectEqualStrings("/aaa.png", off.location.?);
+
+    var th: Thumbs = undefined;
+    try th.start(&fx, "exit 1");
+    defer th.deinit();
+    // Not a picture the worker takes.
+    const w = try fx.get(try thumbPath(&fx, webp), me, t0);
+    try testing.expectEqual(std.http.Status.found, w.status);
+    try testing.expectEqualStrings("/bbb.webp", w.location.?);
+    // A worker that fails, and then the memory of it.
+    try fx.tmp.dir.deleteFile(testing.io, rel);
+    for (0..2) |_| {
+        const failed = try fx.get(try thumbPath(&fx, png), me, t0);
+        try testing.expectEqual(std.http.Status.found, failed.status);
+        try testing.expectEqualStrings("/aaa.png", failed.location.?);
+    }
+    try testing.expect(!fx.hasFile(rel));
 }

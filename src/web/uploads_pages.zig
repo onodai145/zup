@@ -5,6 +5,8 @@ const pages = @import("pages.zig");
 const Html = @import("html.zig").Html;
 
 pub const Row = struct {
+    /// The number of the upload: the thumbnail is asked for by it.
+    id: u64,
     name: []const u8,
     original_name: []const u8,
     size: []const u8,
@@ -53,6 +55,9 @@ pub const TableView = struct {
     /// False for a banned owner: the files are not served, so no link and no picture.
     served: bool = true,
     can_delete: bool = true,
+    /// The pictures are the thumbnails of `/u/uploads/{id}/thumbnail`, which only the owner may ask for. Off, they
+    /// are the files themselves (an admin looks at the list of somebody else).
+    thumbnails: bool = false,
 };
 
 /// One line of the table. A name outside the allowlist (a row the server would not serve either)
@@ -67,7 +72,11 @@ fn listRow(h: *Html, ctx: pages.Ctx, v: TableView, r: Row) pages.Error!void {
         try h.attr("href", url);
         // From this origin, whatever UPLOAD_URL says: the CSP allows images from 'self' only.
         try h.raw("><img loading=\"lazy\" alt=\"\"");
-        try h.attr("src", try std.fmt.allocPrint(h.arena, "/{s}", .{r.name}));
+        if (v.thumbnails) {
+            try pages.path(h, ctx, "src", try std.fmt.allocPrint(h.arena, "/u/uploads/{d}/thumbnail", .{r.id}));
+        } else {
+            try h.attr("src", try std.fmt.allocPrint(h.arena, "/{s}", .{r.name}));
+        }
         try h.raw("></a>");
     }
     try h.raw("</td><td class=\"name\">");
@@ -129,7 +138,7 @@ pub fn list(arena: std.mem.Allocator, ctx: pages.Ctx, v: ListView) pages.Error![
         try h.raw("<p><a role=\"button\" class=\"secondary outline\"");
         try pages.path(&h, ctx, "href", "/u/uploads/delete");
         try h.raw(">Delete all uploads</a></p>\n");
-        try table(&h, ctx, .{ .csrf = v.signed.csrf, .upload_url = v.upload_url, .rows = v.rows });
+        try table(&h, ctx, .{ .csrf = v.signed.csrf, .upload_url = v.upload_url, .rows = v.rows, .thumbnails = true });
     }
     try pagination(&h, ctx, "/u/uploads", v.page, v.last_page);
     try pages.end(&h);
@@ -204,8 +213,9 @@ test "list: one row with link, preview, delete form; names are escaped" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const page = try list(a, test_ctx, view(&.{.{ .name = "aB3.PNG", .original_name = "<img src=x>\"'.png", .size = "1.5 KB", .views = 12, .uploaded = "2026-12-20 21:00:00 JST" }}, 1, 1));
-    try testing.expect(has(page, "<img loading=\"lazy\" alt=\"\" src=\"/aB3.PNG\">"));
+    const page = try list(a, test_ctx, view(&.{.{ .id = 5, .name = "aB3.PNG", .original_name = "<img src=x>\"'.png", .size = "1.5 KB", .views = 12, .uploaded = "2026-12-20 21:00:00 JST" }}, 1, 1));
+    try testing.expect(has(page, "<img loading=\"lazy\" alt=\"\" src=\"/z/u/uploads/5/thumbnail\">"));
+    try testing.expect(!has(page, "src=\"/aB3.PNG\""));
     try testing.expect(has(page, "href=\"https://files.example.com/aB3.PNG\""));
     try testing.expect(has(page, "&lt;img src=x&gt;&quot;&#39;.png"));
     try testing.expect(!has(page, "<img src=x"));
@@ -222,8 +232,8 @@ test "list: no preview for other files, nothing clickable for a name outside the
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const page = try list(a, test_ctx, view(&.{
-        .{ .name = "a.svg", .original_name = "drawing.svg", .size = "1 B", .views = 0, .uploaded = "-" },
-        .{ .name = "../x.png", .original_name = "legacy.png", .size = "1 B", .views = 0, .uploaded = "-" },
+        .{ .id = 2, .name = "a.svg", .original_name = "drawing.svg", .size = "1 B", .views = 0, .uploaded = "-" },
+        .{ .id = 3, .name = "../x.png", .original_name = "legacy.png", .size = "1 B", .views = 0, .uploaded = "-" },
     }, 1, 1));
     try testing.expect(!has(page, "<img"));
     try testing.expect(has(page, "legacy.png"));
@@ -234,7 +244,7 @@ test "list: pagination links, and the empty list" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const row = [_]Row{.{ .name = "a.txt", .original_name = "a.txt", .size = "1 B", .views = 0, .uploaded = "-" }};
+    const row = [_]Row{.{ .id = 4, .name = "a.txt", .original_name = "a.txt", .size = "1 B", .views = 0, .uploaded = "-" }};
     const middle = try list(a, test_ctx, view(&row, 2, 3));
     try testing.expect(has(middle, "href=\"/z/u/uploads?page=1\""));
     try testing.expect(has(middle, "href=\"/z/u/uploads?page=3\""));
@@ -261,7 +271,7 @@ test "table: another base for the forms, unserved files without link or picture,
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const rows = [_]Row{.{ .name = "aB3.png", .original_name = "one.png", .size = "1 B", .views = 0, .uploaded = "-" }};
+    const rows = [_]Row{.{ .id = 5, .name = "aB3.png", .original_name = "one.png", .size = "1 B", .views = 0, .uploaded = "-" }};
     const base: TableView = .{ .csrf = "TOKEN", .upload_url = "https://files.example.com/", .rows = &rows, .delete_under = "/a/users/8/uploads" };
 
     var h = Html.init(a);
@@ -269,6 +279,7 @@ test "table: another base for the forms, unserved files without link or picture,
     const served = h.finish();
     try testing.expect(has(served, "action=\"/z/a/users/8/uploads/aB3.png/delete\""));
     try testing.expect(has(served, "src=\"/aB3.png\""));
+    try testing.expect(!has(served, "/thumbnail"));
 
     var h2 = Html.init(a);
     var hidden = base;
