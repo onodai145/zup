@@ -2105,7 +2105,7 @@ git commit -m "feat: turn the captcha on at start-up and document it" -m "Co-Aut
 scripts/docker-smoke.sh
 ```
 
-期待: 失敗 0(25 本から、`captcha:` の 4 本が増える)。
+期待: 失敗 0(25 本から、`captcha:` の 3 本が増えて、28 本)。
 
 - [ ] **手順 4: 全体の確認**
 

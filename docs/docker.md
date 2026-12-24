@@ -191,3 +191,6 @@ traefik.http.routers.zup-ui.priority=100
 | MariaDB 10.8.3 との接続 | 手元の 10.8.3 で確認済み(`mysql_native_password`、`utf8mb3_bin`。DB 結合、e2e、`scripts/docker-smoke.sh`)。本番のサーバーへの接続は未確認 |
 | PHP 7.2 とのパスワードハッシュの互換 | `php:7.2-apache`(7.2.34)と双方向で確認済み |
 | Firefox 162 での画面と配信ファイル | 確認済み。Safari は未検証 |
+| キャプチャ(reCAPTCHA v2、Turnstile、hCaptcha)のウィジェットと検証 | 各提供元の公式のテスト用キーで、headless の Chromium 159 を使い、登録とリセットの依頼を通した(ウィジェットが出る、解ける、検証が通る、CSP の違反なし、400 px の幅に収まる)。Firefox は、ページとウィジェットの表示だけ確認(解く操作と検証は未確認)。**本番のキーと、本物の課題の画面は未確認**。イメージでの起動、ウィジェットの出力、CSP は `scripts/docker-smoke.sh` で確認済み(提供元には送らない) |
+| キャプチャのトークンの長さ | テスト用キーで、reCAPTCHA が約 1700〜1750 文字、Turnstile が 21 文字、hCaptcha が 36 文字(上限 4096 に余裕)。本番のキーでの長さは未確認 |
+| キャプチャの `style-src`(reCAPTCHA、Turnstile) | 足さなくても、テスト用キーでは CSP の違反が出なかった。本物の課題の画面は未確認 |
