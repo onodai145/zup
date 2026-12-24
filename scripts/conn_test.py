@@ -141,6 +141,21 @@ def alive():
     return ok
 
 
+def limits():
+    with Server("UPLOAD_RATE_LIMIT=3", "UPLOAD_FAILURE_LIMIT=0"):
+        codes = [upload(b"x%d" % i)[0] for i in range(3)]
+        status, headers, body = upload(b"x")
+        check("uploads within the rate are accepted", codes == [201] * 3, codes)
+        check("the next one is refused", status == 429 and body == b'["Too Many Requests"]', (status, body))
+        check("with Retry-After", 1 <= int(headers.get("retry-after", 0)) <= 60, headers)
+    with Server("UPLOAD_FAILURE_LIMIT=2"):
+        codes = [upload(b"y%d" % i)[0] for i in range(5)]
+        check("good uploads do not count as failures", codes == [201] * 5, codes)
+        codes = [upload(b"y", key="wrong")[0] for _ in range(2)]
+        status = upload(b"y")[0]
+        check("after two bad keys even a good one waits", codes == [401, 401] and status == 429, (codes, status))
+
+
 def timeouts():
     with Server(*TIMES, "PER_UPLOAD_LIMIT=20") as srv:
         took = closed_within(conn(), 8)
@@ -261,5 +276,6 @@ def caps():
 
 timeouts()
 caps()
+limits()
 print(f"{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

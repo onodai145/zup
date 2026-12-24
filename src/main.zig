@@ -9,6 +9,7 @@ const mysql = @import("db/mysql.zig");
 const outbox = @import("mail/outbox.zig");
 const server = @import("server.zig");
 const conn_guard = @import("conn_guard.zig");
+const upload_limit = @import("upload_limit.zig");
 const smtp_curl = @import("mail/smtp_curl.zig");
 const verify_curl = @import("captcha/verify_curl.zig");
 const storage = @import("storage.zig");
@@ -159,7 +160,9 @@ pub fn main(init: std.process.Init) !void {
         .max_per_source = cfg.max_connections_per_ip,
     });
     defer guard.deinit();
-    var app: server.App(mysql.Db) = .{ .gpa = init.gpa, .io = io, .cfg = &cfg, .db = &db, .root = root, .debounce = &debounce, .ui = &ui_state, .guard = &guard };
+    var uploads = upload_limit.UploadLimits.init(init.gpa, cfg.upload_rate_limit, cfg.upload_failure_limit);
+    defer uploads.deinit();
+    var app: server.App(mysql.Db) = .{ .gpa = init.gpa, .io = io, .cfg = &cfg, .db = &db, .root = root, .debounce = &debounce, .ui = &ui_state, .guard = &guard, .uploads = &uploads };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     log.info("listening on {s}:{d}, uploads at {s}, web UI at {s}/", .{ cfg.listen_host, cfg.listen_port, cfg.upload_url, cfg.ui_base_path });

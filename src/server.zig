@@ -17,6 +17,7 @@ const proxy = @import("proxy.zig");
 const throttle = @import("web/throttle.zig");
 const ui = @import("web/ui.zig");
 const upload = @import("upload.zig");
+const upload_limit = @import("upload_limit.zig");
 
 const log = std.log.scoped(.zup);
 
@@ -41,6 +42,8 @@ pub fn App(comptime Db: type) type {
         ui: *ui.State,
         /// Caps and deadlines of the connections.
         guard: *conn_guard.Guard,
+        /// Per-source limits of the upload endpoint.
+        uploads: *upload_limit.UploadLimits,
         /// Set once the warning about ignored forwarding headers is out.
         warned_untrusted_forwarding: std.atomic.Value(bool) = .init(false),
 
@@ -257,6 +260,19 @@ pub fn App(comptime Db: type) type {
 
         fn handleUpload(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, headers: Headers, query: []const u8, conn: *conn_guard.Conn) !bool {
             const json_header = [_]http.Header{.{ .name = "content-type", .value = "application/json" }};
+            const now_ms = Io.Timestamp.now(self.io, .awake).toMilliseconds();
+            const source = switch (self.uploads.begin(self.io, now_ms, headers.client_ip)) {
+                .ok => |key| key,
+                .retry_after => |seconds| {
+                    var buf: [16]u8 = undefined;
+                    const hs = [_]http.Header{ json_header[0], .{ .name = "retry-after", .value = std.fmt.bufPrint(&buf, "{d}", .{seconds}) catch unreachable } };
+                    // keep_alive = false: the body is not read.
+                    try req.respond(try json.errorArray(arena, "Too Many Requests"), .{ .status = .too_many_requests, .extra_headers = &hs, .keep_alive = false });
+                    return false;
+                },
+            };
+            var status: u16 = 400;
+            defer self.uploads.end(self.io, source, status);
             const boundary = if (req.head.content_type) |ct| multipart.boundaryFromContentType(ct) else null;
             if (boundary == null) {
                 // keep_alive = false: respond() would otherwise drain an unbounded body.
@@ -303,6 +319,7 @@ pub fn App(comptime Db: type) type {
                 log.err("upload failed: {s}", .{@errorName(err)});
                 break :blk upload.Reply{ .status = 500, .body = try json.errorArray(arena, "Internal Server Error") };
             };
+            status = reply.status;
             // Never reuse the connection after an upload, success included: the
             // multipart parser stops at the closing boundary and any epilogue or
             // trailing bytes are still unread. std's discardBody does not drain

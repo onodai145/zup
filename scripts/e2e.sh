@@ -40,6 +40,7 @@ INSERT INTO uploads (user_id,hash,name,size,original_name,original_hash) VALUES 
 
 env DB_CONNECTION=mysql DB_HOST=127.0.0.1 DB_PORT=13306 DB_DATABASE=upste DB_USERNAME=zup DB_PASSWORD=zup-test-pw \
     UPLOAD_URL="http://files.localhost:$PORT" STORAGE_PATH="$ST" LISTEN="127.0.0.1:$PORT" PER_UPLOAD_LIMIT=1 \
+    UPLOAD_RATE_LIMIT=0 UPLOAD_FAILURE_LIMIT=0 \
     LOGIN_RATE_LIMIT=1000 \
     "$BIN" > "$WORK/server.log" 2>&1 &
 PID=$!
@@ -129,7 +130,7 @@ check "nothing of it is left in tmp/" "0" "$(find "$ST/tmp" -type f 2>/dev/null 
 start_extra() { # port, then VAR=value pairs for the extra instance
   p="$1"; shift
   env DB_CONNECTION=mysql DB_HOST=127.0.0.1 DB_PORT=13306 DB_DATABASE=upste DB_USERNAME=zup DB_PASSWORD=zup-test-pw \
-      UPLOAD_URL="http://files.localhost:$p" STORAGE_PATH="$ST" LISTEN="127.0.0.1:$p" PER_UPLOAD_LIMIT=1 "$@" \
+      UPLOAD_URL="http://files.localhost:$p" STORAGE_PATH="$ST" LISTEN="127.0.0.1:$p" PER_UPLOAD_LIMIT=1 UPLOAD_RATE_LIMIT=0 UPLOAD_FAILURE_LIMIT=0 "$@" \
       ${EXTRA_PREFIX:-} "$BIN" > "$WORK/server-$p.log" 2>&1 &
   EXTRA_PID=$!
   wait_for_port "$p" || { cat "$WORK/server-$p.log"; exit 1; }
@@ -172,6 +173,10 @@ check "peer not trusted: forged X-Forwarded-For does not create extra viewers" "
 check "peer not trusted: X-Forwarded-Proto is ignored" "http" "$(curl -s -m 5 -H 'X-Forwarded-Proto: https' -F key=E2EKEY -F "file=@$WORK/proto.txt" "http://127.0.0.1:18081/api/upload" | sed 's/.*"delete_url":"\([a-z]*\):.*/\1/')"
 check "peer not trusted: ignored forwarding headers are warned about, once" "1" "$(grep -c 'not in TRUSTED_PROXIES' "$WORK/server-18081.log")"
 check "peer trusted: no such warning" "0" "$(grep -c 'not in TRUSTED_PROXIES' "$WORK/server.log")"
+stop_extra
+start_extra 18093 UPLOAD_RATE_LIMIT=1
+curl -s -m 5 -o /dev/null -F key=E2EKEY -F "file=@$WORK/proto.txt" "http://127.0.0.1:18093/api/upload"
+check "production binary: the upload limit answers 429" "429" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -F key=E2EKEY -F "file=@$WORK/proto.txt" "http://127.0.0.1:18093/api/upload")"
 stop_extra
 start_extra 18082 TRUSTED_PROXIES=127.0.0.0/8 CLIENT_IP_HEADER=CF-Connecting-IP
 check "CLIENT_IP_HEADER: three CF-Connecting-IP values count three times" "3" "$(view_delta 18082 CF-Connecting-IP 9.8.2.1 9.8.2.2 9.8.2.3)"

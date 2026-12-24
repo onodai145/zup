@@ -11,6 +11,7 @@ const password = @import("web/password.zig");
 const proxy = @import("proxy.zig");
 const server = @import("server.zig");
 const conn_guard = @import("conn_guard.zig");
+const upload_limit = @import("upload_limit.zig");
 const web = @import("web/ui.zig");
 
 pub fn main(init: std.process.Init) !void {
@@ -83,7 +84,9 @@ pub fn main(init: std.process.Init) !void {
         .max_per_source = cfg.max_connections_per_ip,
     });
     defer guard.deinit();
-    var app: server.App(FakeDb) = .{ .gpa = init.gpa, .io = io, .cfg = &cfg, .db = &db, .root = root, .debounce = &debounce, .ui = &ui_state, .guard = &guard };
+    var uploads = upload_limit.UploadLimits.init(init.gpa, cfg.upload_rate_limit, cfg.upload_failure_limit);
+    defer uploads.deinit();
+    var app: server.App(FakeDb) = .{ .gpa = init.gpa, .io = io, .cfg = &cfg, .db = &db, .root = root, .debounce = &debounce, .ui = &ui_state, .guard = &guard, .uploads = &uploads };
     const addr = try Io.net.IpAddress.parse(cfg.listen_host, cfg.listen_port);
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
