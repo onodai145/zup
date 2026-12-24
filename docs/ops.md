@@ -60,6 +60,12 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
   **満杯のとき、SMTP が落ちているとき、プロセスが止まるときは、メールが失われる**(保存も再送もしない。zup は SIGTERM を処理しないので、止めるときに待ち行列にあるメールは送られない)。
   失敗は `warn` で、`mail: <種類> to user <番号> failed (curl <コード>)`(コードは libcurl の `CURLcode`。例: 6 = 名前が引けない、7 = 接続できない、60 = 証明書の検証に失敗、64 = STARTTLS が使えない、67 = ログインに失敗)。
   いま送るのは、API キーの再発行の通知、パスワードのリセット、登録の確認、新規登録の通知(`OWNER_EMAIL` 宛て)、承認と却下の通知。メールが有効なとき、`OWNER_EMAIL` がアドレスの形でなければ、起動を止める(でなければ、登録の通知がすべて捨てられる)。`APP_URL` は、zup の画面が見える側を指す(本文のリンクは `{APP_URL}{UI_BASE_PATH}/password/...`、`/register/verify/...`、`/login`、`/a/users/requests`)。
+- キャプチャ(第 3 段階の 3b)の設定。`CAPTCHA_PROVIDER`(`none`(既定)、`recaptcha`(Google reCAPTCHA v2 のチェックボックス)、`turnstile`(Cloudflare Turnstile)、`hcaptcha`。大文字小文字は区別しない。それ以外は `InvalidSetting` で起動しない)、
+  `CAPTCHA_SITE_KEY`(画面に出す公開キー)、`CAPTCHA_SECRET_KEY`(検証に使う秘密キー。ログにも画面にも出さない)。`none` 以外でどちらかがなければ、`MissingSetting` で起動しない。
+  `CAPTCHA_VERIFY_URL`(任意。検証の URL の差し替え。テスト用の偽の提供元と、Turnstile の中国向けのエンドポイントのため。`https://` が普通。`http://` は起動時に警告する)。
+  旧 uPste の `RECAPTCHA_PUBLIC_KEY` と `RECAPTCHA_PRIVATE_KEY` は、**`CAPTCHA_PROVIDER` が未設定で、両方が設定されているときだけ**、reCAPTCHA v2 のキーとして読む(旧 PHP と `.env` を共有する間、書き換えずに済む。片方が `null` なら無効。旧と同じ)。
+  キャプチャが出るのは、登録(`/register`)と、パスワードリセットの依頼(`/password/email`)の 2 つのフォームだけ。この 2 つのページは、メールが有効なときだけあるので、**メールなしでキャプチャだけを設定しても、守る対象がない**(起動時に警告する)。ログインには付けない。
+  検証は libcurl で、`https` だけ(証明書とホスト名は常に検証。リダイレクトは追わない。`all_proxy` などのプロキシの環境変数は使わない)。接続 3 秒、全体 5 秒、応答は 16 KiB まで。
 - zup は**作業ディレクトリの `.env`** も読む(実環境の変数が優先)。`deploy/zup.service` は `WorkingDirectory=/` を指定するので、
   systemd で動かすときに効くのは `EnvironmentFile`(`/etc/zup/zup.env`)だけ。手元で動かすときは、起動するディレクトリに `.env` を置ける。
 - 次の 2 組は手で揃える(自動では検査されない)。
@@ -129,7 +135,7 @@ GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'12
   配信ファイルを `text/plain` に固定する、`nosniff`、`Content-Security-Policy: sandbox`(PDF・動画・音声を除く)の3つが、**画面を出す環境では必須**。zup が付けるので、前段の設定は要らない。
   ただし **`SENDFILE_METHOD=x-accel` では、nginx が応答を作り直して zup のヘッダを落とす**ので、`deploy/nginx.conf.example` の `add_header` が必要(`x-sendfile` は未検証)。
   セッション Cookie は `HttpOnly; SameSite=Lax`。信頼する接続元が `X-Forwarded-Proto: https` を付けるときは `Secure` も付く。
-- 画面の応答には、`Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; ...` などを付ける。画面は外部のスクリプトや CDN を使わない。
+- 画面の応答には、`Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; ...` などを付ける。画面は外部のスクリプトや CDN を使わない。**例外は、キャプチャを有効にしたときの、登録とリセットの依頼の 2 つのページだけ**(エラーの出し直しを含む)。そのページの CSP にだけ、設定した提供元のホストを足す(`script-src`、`frame-src`、`connect-src`。hCaptcha は `style-src` も。`'unsafe-inline'` は足さない)。ほかのページは変わらない。
 - **前段のプロキシで、画面の応答の `Referrer-Policy` を `no-referrer` に書き換えない。** ブラウザがフォーム送信に `Origin: null` を付け、zup が 403 で断るので、ログインもログアウトもできなくなる。
 - 削除は、行を消してから、ファイルと旧 PHP のサムネイルを消す。空になったディレクトリは残す。ファイルを消せなくても応答は成功になり、ログに `could not delete` の警告が出る。zup が開かない形の名前の行は、全件削除で行だけが消え、`left the file of a deleted upload` の警告(利用者の ID と名前)が出る。
 - 件数が非常に多い全件削除は、前段のプロキシのタイムアウトで、エラー画面になることがある。接続が切れても zup は削除を続ける(5000 件の削除中に接続を切り、全件が消えることを確認)。一覧を開き直して確認し、残っていれば、もう一度実行する。
@@ -181,6 +187,16 @@ GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'12
   ほかの管理者の申請は、番号 1 だけが承認と却下ができる(2c の規則と同じ)。
 - ログ: `register: user {id} created / confirmed`、`admin {id}: accepted user {id}`、`admin {id}: rejected user {id}`。アドレス、確認コード、パスワードは出ない。
 - **確認リンクの URL にコードが入る。** 前段のプロキシのアクセスログに、`/register/verify/<コード>` が残る。コードは 1 回で使い切るので、パスワードのリセットほどの危険はないが、ログの閲覧者は絞る。
+
+### キャプチャ(`/register` と `/password/email`。3b)
+
+- 設定は上の「設定」。有効にすると、**訪問者のブラウザが、提供元に接続する**(スクリプトと iframe。reCAPTCHA は Google、Turnstile は Cloudflare、hCaptcha は hCaptcha)。**zup のサーバーも、投稿のたびに、訪問者のアドレス(`remoteip`)を提供元に送って、検証する。** プライバシーの方針と、訪問者への説明に反映する。
+- 順序: 登録は、回数制限、honeypot、最短時間、形式の検査、**キャプチャ**、名前とメールの重複、bcrypt。リセットの依頼は、回数制限、メールの形式、**キャプチャ**、リンクのメール。キャプチャを通らない投稿は、名前やメールの存在を教えず、bcrypt も動かさない。形式の誤りで断る投稿は、提供元に問い合わせない(トークンは 1 回しか使えない。有効期間は、reCAPTCHA が 2 分、Turnstile が 300 秒、hCaptcha が 120 秒)。
+- 失敗: トークンがない、空、4096 バイトを超える、または提供元が「通さない」と言った: 422 `A valid captcha is required.`(旧と同じ文言)。提供元に届かない、5 秒で終わらない、HTTP が 200 でない、JSON でない: **503 `The captcha could not be checked. Please try again in a moment.` で、通さない**(ボットが検証を邪魔できても、キャプチャが外れないように)。どちらも、入力のしなおしは、新しいウィジェットで。
+- **提供元が止まると、登録とリセットの依頼ができなくなる**(既存のユーザーのログインとアップロードには、影響しない)。すぐに外すには、`CAPTCHA_PROVIDER=none` にして、再起動する。
+- ログ(`warn`): `captcha: a token was refused for <接続元>: <error-codes>`、`captcha: the provider could not be asked (<理由>), for <接続元>`、`captcha: the provider answered with status <N>, ...`、`captcha: a post without a usable token from <接続元>`。`error-codes` に `invalid-input-secret` や `missing-input-secret` が出たら、運用の設定の誤り(秘密鍵)。**秘密鍵、トークン、提供元の応答の本文は、ログに書かない。**
+- 提供元のスクリプトに SRI(`integrity`)は付けない(提供元が更新し続けるため)。代わりに、CSP で、この 2 つのページにだけ、提供元のホストだけを許す。スクリプトが乗っ取られると、この 2 つのページが影響を受ける(ログイン後の画面は、CSP が許さないので、受けない)。
+- JavaScript が無効なとき: ウィジェットが出ず、`<noscript>` が理由を伝える。投稿は 422 になる。
 
 ## ファイルの権限(旧 PHP と共存するために必須)
 

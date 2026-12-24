@@ -42,6 +42,7 @@ docker compose -f deploy/docker/compose.example.yml up -d --build
 | `TRUSTED_PROXIES` | Traefik のネットワークの Subnet(できれば Traefik のコンテナのアドレスだけ) | `docker network inspect traefik_traefik` で確認する。同じネットワークの他のコンテナ(旧 PHP など)も範囲に入るとクライアント IP を偽装できるので、広い範囲(`172.16.0.0/12` など)にしない。ここにない接続元の転送ヘッダは無視される。**値が外れていてもログインは成功する**が、Cookie から `Secure` と `__Host-` が落ち、全員が同じ接続元になる。起動後にログの `not in TRUSTED_PROXIES` を確認する |
 | `CLIENT_IP_HEADER` | 既定(`X-Forwarded-For`)。条件を満たせば `CF-Connecting-IP` | 次の「Cloudflare とクライアント IP」 |
 | `DB_HOST` | MariaDB のアドレス | 旧 PHP の `.env` と同じ |
+| `CAPTCHA_PROVIDER`、`CAPTCHA_SITE_KEY`、`CAPTCHA_SECRET_KEY` | 使うときだけ | 登録とリセットの依頼にキャプチャを付ける(`docs/ops.md` の「キャプチャ」)。コンテナから、提供元へ HTTPS(443)で出られること。イメージは変えない(libcurl は、メールで入っている) |
 
 zup のポートは、ホストに公開しない(`ports:` を書かない)。Traefik とのあいだは Docker ネットワークだけでつなぐ。
 

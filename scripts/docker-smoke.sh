@@ -101,6 +101,13 @@ check_contains "mail: the image starts with mail settings, and says so" "mail is
 check "thumbnails: libjpeg, libpng and giflib are linked" "3" "$(docker run --rm --entrypoint sh "$IMAGE" -c 'ldd /usr/local/bin/zup' | grep -c -E 'libjpeg\.so|libpng16\.so|libgif\.so')"
 check_contains "thumbnails: the image worker passes its start-up check in the container (read-only, no capabilities, its own seccomp)" "thumbnails are on (2 image workers)" "$(docker logs "$APP" 2>&1)"
 
+# The captcha (3b): the image starts with one, and its pages carry the widget and the policy. Nothing is sent to a provider.
+run_app -e APP_URL=https://app.example.com -e MAIL_HOST=smtp.invalid -e MAIL_FROM=noreply@example.com -e CAPTCHA_PROVIDER=turnstile -e CAPTCHA_SITE_KEY=1x00000000000000000000AA -e CAPTCHA_SECRET_KEY=1x0000000000000000000000000000000AA || exit 1
+check_contains "captcha: the image starts with a captcha, and says so" "captcha: on (turnstile)" "$(docker logs "$APP" 2>&1)"
+CAPPAGE=$(curl -s -m 5 -D "$WORK/cap.head" -H "$H" "$U/register")
+check_contains "captcha: the registration page has the widget" 'class="cf-turnstile" data-sitekey="1x00000000000000000000AA"' "$CAPPAGE"
+check_contains "captcha: and its policy lets the provider in" "frame-src https://challenges.cloudflare.com" "$(tr -d '\r' < "$WORK/cap.head")"
+
 t0=$(date +%s)
 docker stop "$APP" >/dev/null
 t1=$(date +%s)
