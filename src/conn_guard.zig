@@ -137,6 +137,13 @@ pub const Guard = struct {
         conn.waiting = .none;
     }
 
+    /// Whether the guard itself shut the connection down: its task's errors are then expected.
+    pub fn wasCut(self: *Guard, io: Io, conn: *Conn) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return conn.cut;
+    }
+
     /// Shuts down every connection that is past its deadline.
     pub fn sweep(self: *Guard, io: Io, now_ms: i64) void {
         self.mutex.lockUncancelable(io);

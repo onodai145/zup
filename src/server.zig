@@ -111,7 +111,9 @@ pub fn App(comptime Db: type) type {
                 var arena_state = std.heap.ArenaAllocator.init(self.gpa);
                 defer arena_state.deinit();
                 const keep = self.handle(arena_state.allocator(), &req, peer, conn) catch |err| {
-                    log.err("request failed: {s}", .{@errorName(err)});
+                    if (self.guard.wasCut(self.io, conn)) {
+                        log.debug("request failed on a connection that was cut: {s}", .{@errorName(err)});
+                    } else log.err("request failed: {s}", .{@errorName(err)});
                     return;
                 };
                 if (!keep or !client_keep_alive) return;
@@ -316,7 +318,9 @@ pub fn App(comptime Db: type) type {
                     log.err("upload failed, database unavailable: {s}", .{@errorName(err)});
                     break :blk upload.Reply{ .status = 503, .body = try json.errorArray(arena, "Service Unavailable") };
                 }
-                log.err("upload failed: {s}", .{@errorName(err)});
+                if (self.guard.wasCut(self.io, conn)) {
+                    log.debug("upload on a connection that was cut: {s}", .{@errorName(err)});
+                } else log.err("upload failed: {s}", .{@errorName(err)});
                 break :blk upload.Reply{ .status = 500, .body = try json.errorArray(arena, "Internal Server Error") };
             };
             status = reply.status;

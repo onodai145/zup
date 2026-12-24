@@ -230,6 +230,8 @@ def timeouts():
         check("a client that does not read is cut", n < len(big), n)
         s.close()
         check("server still answers and logged no panic", alive() and "panic" not in srv.output(), srv.output()[-500:])
+        errors = [l for l in srv.output().splitlines() if l.startswith("error")]
+        check("cutting a slow client logs no error", not errors, errors[:3])
 
 
 def caps():
