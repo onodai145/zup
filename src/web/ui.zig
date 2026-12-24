@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const account_ui = @import("account_ui.zig");
 const admin_ui = @import("admin_ui.zig");
 const assets = @import("assets.zig");
+const captcha = @import("../captcha.zig");
 const clock = @import("../clock.zig");
 const Config = @import("../config.zig").Config;
 const csrf = @import("csrf.zig");
@@ -57,7 +58,23 @@ fn loginCookie(req: Request) ?session.Token {
 }
 
 /// Spec section 10. `img-src data:` is for the icons Pico CSS draws with data: URIs.
-pub const csp = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+/// The two pages that carry a captcha get the hosts of its provider as well (3b spec, section 5.2): `cspFor`.
+fn buildCsp(comptime x: captcha.Csp) []const u8 {
+    return "default-src 'none'; style-src 'self'" ++ x.style ++ "; script-src 'self'" ++ x.script ++
+        "; img-src 'self' data:; connect-src 'self'" ++ x.connect ++
+        (if (x.frame.len > 0) "; frame-src" ++ x.frame else "") ++
+        "; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+}
+
+pub const csp = buildCsp(.{});
+
+/// The policy of a page that carries the widget of `provider`; of every other page (null): `csp`.
+pub fn cspFor(provider: ?captcha.Provider) []const u8 {
+    const p = provider orelse return csp;
+    return switch (p) {
+        inline else => |q| comptime buildCsp(captcha.info(q).csp),
+    };
+}
 
 const cookie_attrs = "; Path=/; HttpOnly; SameSite=Lax";
 const clear_cookie_plain = cookie_name ++ "=" ++ cookie_attrs ++ "; Max-Age=0";
@@ -110,6 +127,8 @@ pub const Response = struct {
     cache_control: []const u8 = "no-store",
     allow: ?[]const u8 = null,
     retry_after: ?[]const u8 = null,
+    /// The page carries the widget of this provider: its CSP lets the provider in (3b spec, section 5.2).
+    captcha: ?captcha.Provider = null,
 
     /// The six fixed headers of `headers` and its six optional ones.
     pub const max_headers = 12;
@@ -119,7 +138,7 @@ pub const Response = struct {
         var n: usize = 0;
         const fixed = [_]http.Header{
             .{ .name = "content-type", .value = self.content_type },
-            .{ .name = "content-security-policy", .value = csp },
+            .{ .name = "content-security-policy", .value = cspFor(self.captcha) },
             .{ .name = "x-content-type-options", .value = "nosniff" },
             .{ .name = "referrer-policy", .value = "same-origin" },
             .{ .name = "x-frame-options", .value = "DENY" },
@@ -298,6 +317,8 @@ pub const State = struct {
     /// The thumbnails (3a spec, section 4); null when they are off. main.zig sets it once the image worker has passed
     /// its check. Without it, `/u/uploads/{id}/thumbnail` sends everyone to the file itself.
     thumbs: ?*thumbnails.Service = null,
+    /// The captcha of the registration and of the reset request (3b spec); null when it is off. main.zig sets it.
+    captcha: ?*const captcha.Checker = null,
     io: Io,
 
     pub fn init(gpa: Allocator, io: Io, cfg: *const Config) !State {
@@ -1684,4 +1705,52 @@ test "the signed-in header: links, count and usage; the quota only for ordinary 
     fx.db.logins.items[0].admin = true;
     const admin = try fx.get("/z/", me, t0);
     try testing.expect(has(admin.body, "Uploads: 2 (3.5 KB)"));
+}
+
+test "cspFor: nothing extra is the old policy byte for byte; each provider adds only what the spec says" {
+    try testing.expectEqualStrings(
+        "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        cspFor(null),
+    );
+    try testing.expectEqualStrings(csp, cspFor(null));
+    try testing.expectEqualStrings(
+        "default-src 'none'; style-src 'self'; script-src 'self' https://www.google.com/recaptcha/ https://www.gstatic.com/recaptcha/; img-src 'self' data:; connect-src 'self' https://www.google.com/recaptcha/; frame-src https://www.google.com/recaptcha/ https://recaptcha.google.com/recaptcha/; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        cspFor(.recaptcha),
+    );
+    try testing.expectEqualStrings(
+        "default-src 'none'; style-src 'self'; script-src 'self' https://challenges.cloudflare.com; img-src 'self' data:; connect-src 'self'; frame-src https://challenges.cloudflare.com; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        cspFor(.turnstile),
+    );
+    try testing.expectEqualStrings(
+        "default-src 'none'; style-src 'self' https://hcaptcha.com https://*.hcaptcha.com; script-src 'self' https://hcaptcha.com https://*.hcaptcha.com; img-src 'self' data:; connect-src 'self' https://hcaptcha.com https://*.hcaptcha.com; frame-src https://hcaptcha.com https://*.hcaptcha.com; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        cspFor(.hcaptcha),
+    );
+    for ([_]captcha.Provider{ .recaptcha, .turnstile, .hcaptcha }) |p| {
+        const c = cspFor(p);
+        try testing.expect(has(c, "default-src 'none'") and has(c, "form-action 'self'") and has(c, "frame-ancestors 'none'"));
+        try testing.expect(!has(c, "unsafe-inline") and !has(c, "unsafe-eval"));
+    }
+}
+
+test "headers: a response with a captcha carries the policy of its provider, any other the usual one" {
+    var buf: [Response.max_headers]http.Header = undefined;
+    const plain: Response = .{};
+    const with: Response = .{ .captcha = .hcaptcha };
+    var seen: usize = 0;
+    for (plain.headers(&buf)) |h| if (std.mem.eql(u8, h.name, "content-security-policy")) {
+        try testing.expectEqualStrings(csp, h.value);
+        seen += 1;
+    };
+    for (with.headers(&buf)) |h| if (std.mem.eql(u8, h.name, "content-security-policy")) {
+        try testing.expectEqualStrings(cspFor(.hcaptcha), h.value);
+        seen += 1;
+    };
+    try testing.expectEqual(@as(usize, 2), seen);
+}
+
+test "the captcha is off in a new state" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try testing.expect(fx.state.captcha == null);
 }
