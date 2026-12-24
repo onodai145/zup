@@ -37,7 +37,7 @@ cp deploy/docker/zup.env.example deploy/docker/zup.env   # DB と URL などを�
 docker compose -f deploy/docker/compose.example.yml up -d --build
 ```
 
-ビルドせずに公開イメージを使う場合は、compose の `build:` を消して `image: ghcr.io/onodai145/zup:<版>` を指定します。**公開イメージは、最初のリリースのあとに使えるようになります**(`docs/release.md`)。
+ビルドせずに公開イメージを使う場合は、compose の `build:` を消して `image: ghcr.io/onodai145/zup:<版>` を指定します。版の一覧は [Releases](https://github.com/onodai145/zup/releases) にあります。取得に認証は要りません。本番は、完全な版(`0.1.0`)か digest で固定してください。
 
 zup 用の DB ユーザーの権限は `docs/ops.md`、イメージと構成の詳細は `docs/docker.md` を見てください。
 
@@ -80,7 +80,7 @@ Debian と Ubuntu では、ヘッダの場所の指定が要ります(`docs/ops.
 - 本番の DB サーバーへの zup の接続と、zup 用ユーザーの権限(版 10.8.3、認証方式、文字セットは本番で確認済み。zup と MariaDB 10.8.3 の接続は手元のサーバーで確認済み)
 - 本番の既存のファイル名が、許可する文字に収まること(`docs/cutover.md` の事前確認)
 - systemd のサンドボックスを、`User=zup` と実パス(`/usr/local/bin`、`/srv/upste/...`)で動かした確認
-- arm64 の実機での運用。公開イメージのワークフロー(`release.yml`)は、まだ一度も動かしていないので、arm64 のイメージは未検証です
+- arm64 の実機での運用(公開イメージは、CI の arm64 ランナーでスモークテストを通しています。長時間の運用と、利用環境の機器では未確認です)
 - Safari での配信ファイルと画面の表示、画面の CSP(確認したのは Chrome 159 と Firefox 162 です)
 - 利用環境の Traefik(Traefik v3.7 の Docker プロバイダで、compose の例の振り分けは手元で確認済み)、Cloudflare の背後、NFS 上の動作(`docs/docker.md`)
 
