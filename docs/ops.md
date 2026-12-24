@@ -48,7 +48,7 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
 - **サムネイル**(3a-2b): 一覧の画像は、`GET /u/uploads/{番号}/thumbnail`(ログインした本人の画像だけ。他人、ない番号、数でないものは 404)の、128×128 のサムネイルで表示する(JPEG は JPEG、PNG と GIF は PNG。写真の向き(EXIF の Orientation)は、サムネイルの画素に適用して、サムネイルには書かない)。初めて表示されるときに、画像ワーカーが作り、`STORAGE_PATH/thumbnails/{md5(利用者番号)}/{md5(名前の先頭 1 文字)}/{名前}` に、`tmp/` 経由の `rename` で置く(旧 PHP のサムネイルと同じ場所。旧が作った JPEG と PNG は、そのまま使う)。応答は `Cache-Control: private, max-age=3600`。作れないとき(`webp` など画像でないもの、CMYK の JPEG、壊れた画像、`THUMBNAILS=false`、起動時の検査に落ちた、ワーカーが満杯のまま 5 秒待った)は、元の画像へ 302 する(同じオリジンの `/{名前}`)。`THUMBNAILS=false` のときは、保存済みのサムネイルがあっても、302。管理画面の一覧は、他人の画像を見せるので、サムネイルを使わず、元の画像を表示する。
   壊れた画像は、(利用者番号、名前)の組を 4096 件まで、メモリに覚えて(古いものから捨てる。再起動で消える)、ワーカーを再び起動しない。ログには、`thumbnail: worker failed for user N image M: <理由>`(warn。理由は `exit`、`signal`、`timeout`、`too_large`、`bad_output`、`not_a_picture`、`io`)が、`io` 以外は、覚えるときに 1 回だけ出る(画像の名前は出さない)。`signal` は、閉じ込めの違反(`SIGSYS`)のほかに、CPU 上限(10 秒。`SIGKILL`)でも出る。満杯、ファイルがない、画像でない、ワーカーを起動できない、は、覚えない。同じ画像への同時の要求は、1 つのワーカーにまとめる。サムネイルを保存できなかったとき(権限、空き容量)は、警告を出して(保存が直るまで、1 回だけ。直ると `thumbnail: storing thumbnails works again`)、作ったものは返す。書きかけの一時ファイルは消す。ワーカーとの読み書きの失敗(`io`。リクエストの取り消しなど)は、画像のせいではないので、覚えない。サムネイルの作成は、`THUMBNAIL_WORKERS` の数までが同時で、一覧の 1 ページ(最大 50 枚)を開くと、最初は、その数ずつ作られる。
 - systemd の単位(`deploy/zup.service`)の制限(`NoNewPrivileges`、`MemoryDenyWriteExecute`、`SystemCallArchitectures=native`、`RestrictAddressFamilies` など)の下でも、ワーカーは動く(`systemd-run` で、同じ性質を付けて確かめた)。
-- Web UI(第2段階。`docs/ops.md` の「Web UI」の節)の設定: `UI_BASE_PATH`(既定は空。共存の間は `/z`)、`PASSWORD_HASH_ROUNDS`(bcrypt のコスト。既定 10、4〜31)、
+- Web UI(第2段階。`docs/ops.md` の「Web UI」の節)の設定: `UI_BASE_PATH`(既定は空。画面を `/` に置く)、`PASSWORD_HASH_ROUNDS`(bcrypt のコスト。既定 10、4〜31)、
   `SESSION_LIFETIME`(セッションのアイドル期限、分。既定 120、1〜1440)、`LOGIN_RATE_LIMIT`(1つの接続元が 60 秒に送れる `POST /login` の回数。既定 20、1〜10000)、`SITE_NAME`(既定 `uPste`)、`OWNER_NAME` / `OWNER_EMAIL`(アカウントのトップと FAQ の連絡先)、`OWNER_GPG`(脆弱性報告用の公開鍵の URL。`https://` のみ。未設定なら出さない)、`IRC_CHANNEL` / `IRC_SERVER`(却下のメールに書く連絡先。両方あるときだけ書く。未設定、空、`null` は「なし」。各 100 / 255 文字まで)。
 - メール(第2段階の 2d)の設定。**`APP_URL` と `MAIL_HOST` の両方**を設定したときだけ、メールを送る(片方だけなら、`MailSettingIncomplete` で起動しない)。
   `APP_URL`(`https://host[:port]`。メールのリンクの根拠。リクエストの `Host` は使わない。`http://` でループバック以外だと、起動時に警告する)、
@@ -63,7 +63,7 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
 - キャプチャ(第 3 段階の 3b)の設定。`CAPTCHA_PROVIDER`(`none`(既定)、`recaptcha`(Google reCAPTCHA v2 のチェックボックス)、`turnstile`(Cloudflare Turnstile)、`hcaptcha`。大文字小文字は区別しない。それ以外は `InvalidSetting` で起動しない)、
   `CAPTCHA_SITE_KEY`(画面に出す公開キー)、`CAPTCHA_SECRET_KEY`(検証に使う秘密キー。ログにも画面にも出さない)。`none` 以外でどちらかがなければ、`MissingSetting` で起動しない。
   `CAPTCHA_VERIFY_URL`(任意。検証の URL の差し替え。テスト用の偽の提供元と、Turnstile の中国向けのエンドポイントのため。`https://` が普通。`http://` は起動時に警告する)。
-  旧 uPste の `RECAPTCHA_PUBLIC_KEY` と `RECAPTCHA_PRIVATE_KEY` は、**`CAPTCHA_PROVIDER` が未設定で、両方が設定されているときだけ**、reCAPTCHA v2 のキーとして読む(旧 PHP と `.env` を共有する間、書き換えずに済む。片方が `null` なら無効。旧と同じ)。
+  旧 uPste の `RECAPTCHA_PUBLIC_KEY` と `RECAPTCHA_PRIVATE_KEY` は、**`CAPTCHA_PROVIDER` が未設定で、両方が設定されているときだけ**、reCAPTCHA v2 のキーとして読む(旧の `.env` の値をそのまま使える。片方が `null` なら無効。旧と同じ)。
   **`CAPTCHA_PROVIDER` を書かずに、キーだけを設定すると、キャプチャは無効のまま**(起動時に `captcha: CAPTCHA_SITE_KEY or CAPTCHA_SECRET_KEY is set but CAPTCHA_PROVIDER is not: the captcha is OFF` と警告する)。
   キャプチャが出るのは、登録(`/register`)と、パスワードリセットの依頼(`/password/email`)の 2 つのフォームだけ。この 2 つのページは、メールが有効なときだけあるので、**メールなしでキャプチャだけを設定しても、守る対象がない**(起動時に警告する)。ログインには付けない。
   検証は libcurl で、`https` だけ(証明書とホスト名は常に検証。リダイレクトは追わない。`all_proxy` などのプロキシの環境変数は使わない)。接続 3 秒、全体 5 秒、応答は 16 KiB まで。
@@ -115,9 +115,7 @@ GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'12
 - できること: ログイン、ログアウト、アカウントのトップ(API キーの表示と再発行、API の説明、ブラウザからのアップロード)、アップロードの一覧と削除、設定(タイムゾーン、1ページの件数)、bash スクリプトの配布、FAQ、所有者の閲覧を数えない処理。
   管理画面は、ユーザーの一覧、BAN と解除、削除、ユーザーごとのアップロードの一覧と削除(下の「管理画面」)。
   メールの設定(上の `APP_URL` と `MAIL_HOST`)があれば、パスワードのリセット(下の「パスワードのリセット」)、登録、メール確認、承認と却下(下の「登録、メール確認、承認と却下」)、API キーの再発行の通知。
-- **共存の間は `UI_BASE_PATH=/z`** にする。画面は `/z/`、`/z/login`、`/z/assets/...` に出る。ルートの `/`、`/login`、`/u/...`、`/a/...` は PHP のまま。
-  ログインの入口を zup に切り替えると、PHP のままの画面(承認の画面など)に、PHP のセッションなしで入れなくなるため。
-  Traefik は `PathPrefix(`/z/`)` と `Path(`/z`)` を zup に振る(`docs/docker.md`)。最終の切り替えで `UI_BASE_PATH` を空にする(手順と戻し方は `docs/cutover.md` の第 8 節)。
+- 画面は `/` にある。`UI_BASE_PATH`(例: `/z`)は、別のアプリと同じホストで並べるときだけ使う(画面が `/z/…` に出る)。旧 uPste からは、並べずに一度に切り替える(`docs/cutover.md`)。
 - **セッションはプロセスのメモリにある。再起動すると、全員がログインし直す。** 同時に持てるセッションは、1ユーザーあたり 16 件(超えると、そのユーザーの最も長く使っていないものが消える)、全体で 4096 件(満杯なら期限切れを消し、それでも満杯なら、誰のものでも最も長く使っていないものが消える)。
   ログインしていない訪問者の状態は持たない。ログインフォームは、専用の Cookie(HTTPS では `__Host-zup_login`)から作ったトークンを使う。
   期限はアイドル `SESSION_LIFETIME` 分と、絶対 24 時間。旧 PHP のセッション(`upste_session`)とは共有しない(Cookie 名は、HTTPS では `__Host-zup_session`、HTTP では `zup_session`)。
@@ -155,12 +153,11 @@ GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'12
 - BAN も解除も、相手のセッションをすべて消す。解除しても、元のセッションは戻らない。BAN された人のファイルは、配信されない。
 - 管理者が、ほかの人のアップロードの一覧を開くと、表示した画像が、閲覧数に加わる(同じ接続元と名前は 60 分に 1 回)。
 - 操作は info、拒否は warn で、ログに残る(`admin 5 banned user 6 "name"`、`refused an admin action: by user 5, ban of user 1`)。拒否の記録は書き込み(POST)だけで、確認画面を GET で開いて断られたときは残らない。ユーザー名は 1 行に収まる形にエスケープして出し、メールアドレスは出さない。
-- **旧 PHP の「却下」(`POST /a/users/{id}/reject`)は、相手が申請中かどうかも、番号 1 かどうかも確かめず削除する**(旧実装の不具合)。承認の画面を旧 PHP で使う間は、管理者のアカウントの扱いに注意する。
 - 本番の前提(`docs/cutover.md` の第 1 節): `uploads` と `preferences` の、`users` への外部キーが `ON DELETE CASCADE` であること。
 
 ### パスワードのリセット(`/password/email`)
 
-- `APP_URL` と `MAIL_HOST` を設定したときだけ、zup の画面がある(なければ `/password/…` は 404 で、ログイン画面の「Forgot Password」は、接頭辞なしの `/password/email`、つまり旧 PHP を指したまま)。「Register」も同じ条件で、zup の `/register` を指す(なければ旧 PHP)。
+- `APP_URL` と `MAIL_HOST` を設定したときだけ、zup の画面がある(なければ `/password/…` は 404。ログイン画面の「Forgot Password」と「Register」のリンクは出たままなので、押すと 404 になる)。
 - **`SELECT, INSERT, DELETE ON password_resets` の権限が要る。** テーブルは、旧 Laravel のマイグレーションのもの(`email`、`token`、`created_at`)を使う。
 - リンクは 60 分、1 回だけ使える。DB には、トークンの SHA-256 だけを入れる。旧 PHP が出したリンクは zup では使えず、zup のリンクは旧 PHP で使えない。同じリンクで同時に 2 回送ると、パスワードを変えるのは片方だけで、もう片方は 404。トークンの削除とパスワードの更新は 1 つのトランザクションなので、どちらかだけが済むことはない(`users` と `password_resets` が InnoDB であることが前提。MyISAM のテーブルでは巻き戻らない。移行前に `SHOW TABLE STATUS` の `Engine` で確かめる)。
 - `password_resets.created_at` は `TIMESTAMP` で、DB のセッションのタイムゾーンを通して読み書きする(アップロード日時と同じ。`docs/cutover.md`)。夏時間のあるタイムゾーンでは、時刻が戻る 1 時間の間に出したリンクが、年に一度、最大 1 時間長く使える。DB を UTC で動かせば起きない。
@@ -173,7 +170,7 @@ GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'12
 
 ### 登録、メール確認、承認と却下(`/register`、`/a/users/requests`)
 
-- `APP_URL` と `MAIL_HOST` を設定したときだけ、`/register` がある(なければ 404 で、ログイン画面の「Register」は、旧 PHP の `/register` のまま)。`/register/verify/{code}` は、さらに `REQUIRE_EMAIL_VERIFICATION=true` のときだけ、`/a/users/requests` と承認、却下は、`REQUIRE_USER_APPROVAL=true` のときだけある(それ以外は 404)。
+- `APP_URL` と `MAIL_HOST` を設定したときだけ、`/register` がある(なければ 404)。`/register/verify/{code}` は、さらに `REQUIRE_EMAIL_VERIFICATION=true` のときだけ、`/a/users/requests` と承認、却下は、`REQUIRE_USER_APPROVAL=true` のときだけある(それ以外は 404)。
 - **`INSERT` と `UPDATE` の権限が要る**(上の「DB ユーザー」の `-- Web UI(2d-3)`)。
 - 最初のユーザー: `users` が空のとき、最初の登録は、管理者になり、確認も承認も要らず、すぐにログインする(メールは送らない)。ほかの登録は、設定に従って、確認と承認を待つ。最初のユーザーの番号は、(失敗した登録が番号を使い切っていても)必ず 1 にする。そのため、`users` への INSERT の権限に `id` が入っている。
   空の `users` に 2 件の登録が同時に来ると、片方がデッドロックで戻されて失敗することがある(その人は、エラーの画面から、もう一度登録できる)。管理者が 2 人になることはない。この規則は、登録の文の読み取り側が取るロックに頼るので、zup は登録のトランザクションだけ `REPEATABLE READ` に固定する(サーバーの既定が `READ COMMITTED` でも守られる)。実 DB で、同時の登録を繰り返して確かめた(MariaDB 10.6 と 10.11。既定が `READ COMMITTED` の場合も)。**MySQL 8 と MariaDB 11.4 では未検証。** 本番がそれらなら、`scripts/test-db.sh` の `ZUP_TEST_MYSQL_IMAGE` で、`zig build test-db` を流してから使う。
@@ -199,7 +196,7 @@ GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'12
 - 提供元のスクリプトに SRI(`integrity`)は付けない(提供元が更新し続けるため)。代わりに、CSP で、この 2 つのページにだけ、提供元のホストだけを許す。スクリプトが乗っ取られると、この 2 つのページが影響を受ける(ログイン後の画面は、CSP が許さないので、受けない)。
 - JavaScript が無効なとき: ウィジェットが出ず、`<noscript>` が理由を伝える。投稿は 422 になる。
 
-## ファイルの権限(旧 PHP と共存するために必須)
+## ファイルの権限(旧 PHP が作ったファイルを扱い、戻せるようにするために必要)
 
 - zup が作るファイルとディレクトリは、PHP(UI からの削除)と nginx(x-accel)からも触れる必要がある。
 - zup の画面からの削除(2b)では、逆に、PHP が作ったファイルを zup が消す。親ディレクトリへの書き込みが要るので、PHP と同じユーザーで動かすか、PHP が作るディレクトリにもグループの書き込みがあることを確認する。

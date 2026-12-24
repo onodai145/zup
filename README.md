@@ -23,13 +23,13 @@
 - 公開はリバースプロキシ(nginx、Docker では Traefik)の背後に限る前提です。TLS、リクエストの大きさ、遅いクライアント対策はプロキシが受け持ちます。zup は、既定ではループバックでしか待ち受けません(`LISTEN`、`docs/docker.md`)。
 - Web UI は、外部のスクリプトや CDN を使いません(Pico CSS を埋め込んでいます。キャプチャを有効にした場合だけ、登録とパスワードリセットの依頼のページが提供元のスクリプトを読み込みます)。セッションはメモリ上で、再起動すると全員がログインし直します(`docs/ops.md` の「Web UI」)。
 
-## 旧 uPste からの移行
+## 旧 uPste からの切り替え
 
-はじめは、`/api/upload` と配信だけを zup に振り分け、残りは旧 PHP に渡す並行運用ができます。振り分けを戻せば、元の状態になります。この間、zup の画面は `UI_BASE_PATH=/z` の下に置きます。画面を `/` に移す最終の切り替えを含めた手順と戻し方は、`docs/cutover.md` にあります。
+画面、管理画面、API、ファイル配信のすべてを、同じホストで一度に zup に切り替えます。スキーマと保存先は変えないので、振り分けを戻せば旧 PHP に戻れます。手順は `docs/cutover.md` にあります。
 
 ## Docker で使う
 
-旧 uPste の DB と保存先がある前提です。compose の例は、Traefik と NFS を使う構成なので、**起動の前に自分の環境に合わせて編集してください**。
+旧 uPste の DB と保存先がある前提です。compose の例は、Traefik と NFS を使い、ホスト全体を zup に向ける構成なので、**起動の前に自分の環境に合わせて編集してください**。
 
 ```sh
 cp deploy/docker/zup.env.example deploy/docker/zup.env   # DB と URL などを編集する。git には入れない
@@ -62,7 +62,7 @@ Debian と Ubuntu では、ヘッダの場所の指定が要ります(`docs/ops.
 ## ドキュメント
 
 - `docs/ops.md`: ビルドの依存、認証プラグイン、設定、DB ユーザー、ファイルの権限
-- `docs/cutover.md`: 旧 uPste からの切り替え手順(コア段階と、画面を `/` に移す最終の切り替え)
+- `docs/cutover.md`: 旧 uPste からの切り替え手順(事前確認、切り替え、確認、戻し方)
 - `docs/docker.md`: Docker での運用(イメージ、compose の例、Traefik と Cloudflare の前提、未検証の点)
 - `docs/release.md`: イメージの公開(版の上げ方、タグの打ち方、取得と検証、失敗したとき)
 - `deploy/`: `zup.service`(systemd)、`nginx.conf.example`、`zup.env.example`
