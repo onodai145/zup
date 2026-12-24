@@ -174,6 +174,12 @@ traefik.http.routers.zup-ui.priority=100
 - UID:GID の対応(`root_squash`、NFSv4 の idmapping)は、実機で確認する。zup のコンテナの UID が、旧 PHP が作ったファイルを読め、
   新しいファイルを旧 PHP が読み書きできることを確認する。旧 PHP と同じ UID:GID なら、権限の問題は起きにくい(実機で未確認)。
 
+## 公開イメージ(ghcr.io)
+
+ビルドせずに、公開したイメージを使える: `ghcr.io/onodai145/zup:<版>`(`linux/amd64` と `linux/arm64`)。
+compose の例では、`build:` の代わりに `image:` を書く(例の中のコメントを見る)。本番は、完全な版(`0.1.0`)か digest で固定する。
+出し方、取得と検証(`gh attestation verify`)、失敗したときの直し方は、`docs/release.md`。
+
 ## 検証済みと未検証
 
 | 項目 | 状況 |

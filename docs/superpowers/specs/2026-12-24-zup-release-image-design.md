@@ -84,11 +84,12 @@
 ## 7. `publish` ジョブ
 
 1. `docker/login-action`(ghcr.io)。
-2. 2 つの digest を、`docker buildx imagetools create` で、1 つの index にまとめ、仮のタグ `sha-<コミットの 40 桁>` で push する。
+2. 2 つの digest を、`docker buildx imagetools create` で、1 つの index にまとめ、仮のタグ `sha-<コミットの ID>`(このリポジトリは SHA-256 なので 64 桁)で push する。
 3. レジストリの既存のタグを調べる。付けようとする版のタグ(`0.1.0` など)が、すでにあれば、ここで失敗する。既存のタグの一覧は、第 5 節の `latest` の規則にも使う(`scripts/release-check.sh tags <版> <既存のタグ…>` が、付けるタグを最終的に決める)。
 4. index の digest に、attestation を付ける。
-   - 出自の証明: `actions/attest-build-provenance`(`push-to-registry: true`)。
-   - SBOM: index の digest のイメージから、SPDX を作り(ツールは、計画で、試して決める)、`actions/attest-sbom`(`push-to-registry: true`)で付ける。
+   - 出自の証明: `actions/attest`(`push-to-registry: true`)。
+   - SBOM: index の digest のイメージから、`anchore/sbom-action` で SPDX を作り(linux/amd64 のもの)、`actions/attest`(`sbom-path`、`push-to-registry: true`)で付ける。
+   - 実装のときの変更: `actions/attest-sbom` は非推奨になっていたので、どちらも `actions/attest` にした。storage record は作らない(組織のリポジトリだけの機能で、権限が増える)。
 5. 自分で検証する: `gh attestation verify oci://ghcr.io/onodai145/zup@<digest> --repo onodai145/zup`。両方のアーキテクチャが index に入っていること(`imagetools inspect`)。
 6. 版のタグを付ける(`imagetools create -t 0.1.0 -t 0.1 -t latest ghcr.io/…@<digest>`。`latest` と `MAJOR.MINOR` は、第 5 節の規則のとき)。これが、公開の瞬間。
 7. GitHub Release を作る(`gh release create v0.1.0 --generate-notes`。プレリリースなら `--prerelease`。ノートの末尾に、イメージの取得と検証のコマンドを書く)。
@@ -106,7 +107,7 @@
 
 - 起動は、タグの push だけ。`pull_request_target` と、`workflow_dispatch` は使わない。シークレットは `GITHUB_TOKEN` だけ(追加の登録は要らない)。
 - `permissions` の既定は `contents: read`。書き込み権限は、第 6 節と第 7 節のジョブにだけ与える。
-- 第三者のアクションは、`ci.yml` と同じく、コミットの SHA で固定し、コメントに版を書く。使うもの: `actions/checkout`、`docker/setup-buildx-action`、`docker/login-action`、`docker/build-push-action`、`docker/metadata-action`、`actions/upload-artifact`、`actions/download-artifact`、`actions/attest-build-provenance`、`actions/attest-sbom`、`jdx/mise-action`(`ci.yml` が使っているもの)。SHA は、実装のときに、各リポジトリのタグから、`gh api` で引く(推測で書かない)。
+- 第三者のアクションは、`ci.yml` と同じく、コミットの SHA で固定し、コメントに版を書く。使うもの: `actions/checkout`、`docker/setup-buildx-action`、`docker/login-action`、`docker/build-push-action`、`docker/metadata-action`、`actions/upload-artifact`、`actions/download-artifact`、`actions/attest`、`anchore/sbom-action`、`jdx/mise-action`(`ci.yml` が使っているもの)。SHA は、実装のときに、各リポジトリのタグから、`gh api` で引く(推測で書かない)。
 - `concurrency: release-${{ github.ref }}`(キャンセルしない)。
 - タグの保護(**あなたの側の作業。おすすめ**): `v*` のタグに ruleset をかけ、作成できる人を絞る。書き込み権限を持つ人が、勝手に公開できないようにする。
 - ghcr.io のタグは、上書きできる。だから、本番は digest(`@sha256:…`)か、完全な版(`0.1.0`)で固定することを、文書に書く。`0.1` と `latest` は、動くタグ。
