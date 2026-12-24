@@ -26,6 +26,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      packages: read
     outputs:
       version: ${{ steps.rules.outputs.version }}
       prerelease: ${{ steps.rules.outputs.prerelease }}
@@ -43,6 +44,11 @@ jobs:
         run: scripts/release-check.sh validate "$TAG" build.zig.zon >> "$GITHUB_OUTPUT"
       - name: The tagged commit is in the history of main
         run: scripts/release-check.sh on-main "$GITHUB_SHA" origin/main
+      - name: The version is not published yet (checked again before tagging)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.rules.outputs.version }}
+        run: scripts/release-check.sh unpublished "$VERSION" "$GITHUB_REPOSITORY"
 
   ci:
     name: tests
@@ -189,11 +195,9 @@ jobs:
         id: tags
         run: |
           set -euo pipefail
-          token=$(printf '%s' "$GH_TOKEN" | base64 -w0)
-          curl -fsS --retry 3 -H "Authorization: Bearer $token" -o tags.json "https://ghcr.io/v2/${GITHUB_REPOSITORY}/tags/list?n=1000"
-          jq -r '.tags[]?' tags.json > existing.txt
-          # shellcheck disable=SC2046 # the registry tag names have no spaces
-          tags=$(scripts/release-check.sh tags "$VERSION" $(cat existing.txt))
+          existing=$(scripts/release-check.sh list-tags "$GITHUB_REPOSITORY")
+          # shellcheck disable=SC2086 # the registry tag names have no spaces
+          tags=$(scripts/release-check.sh tags "$VERSION" $existing)
           { echo 'tags<<EOF'; echo "$tags"; echo 'EOF'; } >> "$GITHUB_OUTPUT"
       - name: SBOM (SPDX) of the image
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
@@ -249,18 +253,11 @@ jobs:
           TAGS: ${{ steps.tags.outputs.tags }}
         run: |
           set -eu
-          {
-            echo "## Container image"
-            echo
-            echo "    docker pull $IMAGE:$VERSION"
-            echo
-            echo "Verify the build (GitHub attestation):"
-            echo
-            echo "    gh attestation verify oci://$IMAGE@$DIGEST --repo $GITHUB_REPOSITORY"
-            echo
-            echo "Digest: \`$DIGEST\`. Pin the full version or the digest, not 0.x or latest."
-          } > notes.md
+          # The generated notes first, the image section at the end (spec 7).
+          gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" --jq .body > notes.md
+          echo >> notes.md
+          scripts/release-check.sh notes "$IMAGE" "$VERSION" "$DIGEST" "$GITHUB_REPOSITORY" >> notes.md
           # "Latest" on the releases page follows the image's latest tag (without the flag GitHub would pick this one).
           if [[ $'\n'"$TAGS"$'\n' == *$'\nlatest\n'* ]]; then set -- --latest; else set -- --latest=false; fi
           if [ "$PRERELEASE" = true ]; then set -- --prerelease "$@"; fi
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --notes-file notes.md "$@"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md "$@"

@@ -67,4 +67,67 @@ check "tags: no version is refused" "1|" "$(run tags)"
 check "no sub-command is refused" "1|" "$(run)"
 check "an unknown sub-command is refused" "1|" "$(run frobnicate)"
 
+# list-tags and unpublished: a fake curl stands in for the registry
+mkdir "$WORK/bin"
+cat > "$WORK/bin/curl" <<'FAKE'
+#!/bin/sh
+# Serves $FAKE/page<N>.json and .hdr for the N-th call; a missing page is an HTTP error (exit 22, as curl -f does).
+hdr=""; out=""; url=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    -D) hdr=$2; shift ;;
+    -o) out=$2; shift ;;
+    -H | --retry) shift ;;
+    -*) ;;
+    *) url=$1 ;;
+  esac
+  shift
+done
+n=$(($(cat "$FAKE/calls" 2>/dev/null || echo 0) + 1))
+echo "$n" > "$FAKE/calls"
+echo "$url" >> "$FAKE/urls"
+[ -r "$FAKE/page$n.json" ] || exit 22
+cp "$FAKE/page$n.json" "$out"
+if [ -r "$FAKE/page$n.hdr" ]; then cp "$FAKE/page$n.hdr" "$hdr"; else : > "$hdr"; fi
+FAKE
+chmod +x "$WORK/bin/curl"
+FAKE="$WORK/registry"
+export FAKE
+PATH="$WORK/bin:$PATH"
+GH_TOKEN=test-token
+export GH_TOKEN
+registry() { rm -rf "$FAKE"; mkdir "$FAKE"; }
+page() { printf '%s' "$2" > "$FAKE/page$1.json"; }
+next() { printf 'HTTP/2 200\r\nlink: </v2/o/r/tags/list?last=%s&n=1000>; rel="next"\r\n\r\n' "$2" > "$FAKE/page$1.hdr"; }
+
+registry; page 1 '{"name":"o/r","tags":["0.1.0","latest"]}'
+check "list-tags: one page" "0|0.1.0,latest" "$(run list-tags o/r)"
+registry; page 1 '{"name":"o/r","tags":["a","b"]}'; next 1 b; page 2 '{"name":"o/r","tags":["c"]}'
+check "list-tags: follows the next page" "0|a,b,c" "$(run list-tags o/r)"
+check "list-tags: the second request is the linked one" "https://ghcr.io/v2/o/r/tags/list?last=b&n=1000" "$(tail -n 1 "$FAKE/urls")"
+registry; page 1 '{"name":"o/r","tags":null}'
+check "list-tags: a package without tags" "0|" "$(run list-tags o/r)"
+registry
+check "list-tags: a failed request is an error" "1|" "$(run list-tags o/r)"
+registry; page 1 '{"name":"o/r","tags":["a"]}'; next 1 a
+check "list-tags: a failed second page is an error" "1|" "$(run list-tags o/r)"
+registry; page 1 '{"errors":[]}'
+check "list-tags: a body without tags is an error" "1|" "$(run list-tags o/r)"
+registry; page 1 'not json'
+check "list-tags: a body that is not JSON is an error" "1|" "$(run list-tags o/r)"
+
+registry; page 1 '{"tags":["0.1.0"]}'
+check "unpublished: a new version" "0|" "$(run unpublished 0.2.0 o/r)"
+registry; page 1 '{"tags":["0.1.0"]}'
+check "unpublished: a version already in the registry is refused" "1|" "$(run unpublished 0.1.0 o/r)"
+registry
+check "unpublished: an unreadable registry does not stop the early check (publish checks again)" "0|" "$(run unpublished 0.1.0 o/r)"
+
+# notes: the image section of a GitHub Release
+NOTES=$("$RC" notes ghcr.io/o/r 0.1.0 sha256:abc o/r 2>/dev/null)
+check "notes: exit status" "0" "$?"
+check_contains "notes: pull command" "docker pull ghcr.io/o/r:0.1.0" "$NOTES"
+check_contains "notes: verify command" "gh attestation verify oci://ghcr.io/o/r@sha256:abc --repo o/r" "$NOTES"
+check "notes: missing arguments are refused" "1|" "$(run notes ghcr.io/o/r)"
+
 summary

@@ -45,7 +45,14 @@ gh attestation verify oci://ghcr.io/onodai145/zup:0.1.0 --repo onodai145/zup
   `image` が push した、タグのない digest がレジストリに残ることがある。害はなく、手では消さなくてよい。
 - `publish` の、版のタグを付けるより前で失敗: 版のタグは付いていない。同じ実行を、GitHub の画面から再実行してよい(仮のタグ `sha-<コミット>` を上書きするだけ)。
 - 版のタグを付けたあとで失敗(Release の作成など): 再実行は「同じ版がある」で止まる。足りないものだけを手で直す。
-  - Release がなければ: `gh release create v0.1.0 --verify-tag --generate-notes`(プレリリースなら `--prerelease`。そのイメージに `latest` が付いていなければ `--latest=false`)。
+  - Release がなければ、次の手順で作る。`<digest>` は `docker buildx imagetools inspect ghcr.io/onodai145/zup:0.1.0` の `Digest:`。プレリリースなら `--prerelease`、そのイメージに `latest` が付いていなければ `--latest=false` を足す。
+
+    ```sh
+    gh api --method POST repos/onodai145/zup/releases/generate-notes -f tag_name=v0.1.0 --jq .body > notes.md
+    echo >> notes.md
+    scripts/release-check.sh notes ghcr.io/onodai145/zup 0.1.0 <digest> onodai145/zup >> notes.md
+    gh release create v0.1.0 --verify-tag --title v0.1.0 --notes-file notes.md
+    ```
   - イメージに問題があれば: 版のタグを、パッケージの画面で消し、**新しい版**で出し直す。公開した版は、書き換えない。
 - 公開した版に問題が見つかったとき: その版は消さず、直した次の版を出す。`latest` は、次の安定版で動く。
 
@@ -56,7 +63,7 @@ gh attestation verify oci://ghcr.io/onodai145/zup:0.1.0 --repo onodai145/zup
 
 ## 仕組み(要点)
 
-- `check`: タグの形式、`build.zig.zon` との一致、`main` の履歴を、`scripts/release-check.sh` で確かめる(テストは `scripts/test-release-check.sh`)。
+- `check`: タグの形式、`build.zig.zon` との一致、`main` の履歴、版が未公開であること(読めなければ警告だけで、`publish` でもう一度確かめる)を、`scripts/release-check.sh` で確かめる(テストは `scripts/test-release-check.sh`)。
 - `tests`: `ci.yml` を、タグのコミットで、そのまま呼ぶ(単体、DB、e2e、スモーク)。
 - `image`: アーキテクチャごとに、実機のランナーで、ビルド → `docker-smoke.sh` → digest で push(タグなし)→ push した digest を取得して、もう一度 `docker-smoke.sh`。
 - `publish`: 2 つを 1 つの index にまとめ(仮のタグだけ)→ レジストリの既存のタグを見て、付けるタグを決める → SBOM → 出自の証明と SBOM の attestation → `gh attestation verify` → 版のタグを付ける(ここが公開の瞬間)→ GitHub Release。

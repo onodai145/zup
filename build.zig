@@ -182,6 +182,8 @@ pub fn build(b: *std.Build) void {
 
     tests.root_module.addOptions("build_options", build_options);
     const run_tests = b.addRunArtifact(tests);
+    // version.zig reads build.zig.zon by a path under the project.
+    run_tests.setCwd(b.path("."));
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
 }
