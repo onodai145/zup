@@ -232,6 +232,97 @@ fn osOutq(handle: Io.net.Socket.Handle) ?u32 {
     return @intCast(v);
 }
 
+/// A `Io.net.Stream.Reader` that records when it waits on its socket. The std reader is embedded, with
+/// only its vtable replaced; it finds itself through `@fieldParentPtr` as before. Use `inner.interface`,
+/// and do not move the value after `init`.
+pub const Reader = struct {
+    inner: Io.net.Stream.Reader,
+    guard: *Guard,
+    conn: *Conn,
+    original: *const Io.Reader.VTable,
+    vtable: Io.Reader.VTable,
+
+    pub fn init(self: *Reader, stream: Io.net.Stream, io: Io, buffer: []u8, guard: *Guard, conn: *Conn) void {
+        const inner = stream.reader(io, buffer);
+        const original = inner.interface.vtable;
+        self.* = .{ .inner = inner, .guard = guard, .conn = conn, .original = original, .vtable = original.* };
+        self.vtable.stream = streamImpl;
+        self.vtable.readVec = readVec;
+        self.inner.interface.vtable = &self.vtable;
+    }
+
+    fn from(r: *Io.Reader) *Reader {
+        const inner: *Io.net.Stream.Reader = @alignCast(@fieldParentPtr("interface", r));
+        return @alignCast(@fieldParentPtr("inner", inner));
+    }
+
+    fn streamImpl(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const self = from(r);
+        const io = self.inner.io;
+        self.guard.readBegins(io, self.conn, nowMs(io));
+        var got = false;
+        defer self.guard.readEnds(io, self.conn, nowMs(io), got);
+        const n = try self.original.stream(r, w, limit);
+        got = n > 0;
+        return n;
+    }
+
+    fn readVec(r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
+        const self = from(r);
+        const io = self.inner.io;
+        self.guard.readBegins(io, self.conn, nowMs(io));
+        const before = r.end;
+        var got = false;
+        defer self.guard.readEnds(io, self.conn, nowMs(io), got);
+        const n = try self.original.readVec(r, data);
+        got = n > 0 or r.end > before;
+        return n;
+    }
+};
+
+/// The same for the writer.
+pub const Writer = struct {
+    inner: Io.net.Stream.Writer,
+    guard: *Guard,
+    conn: *Conn,
+    original: *const Io.Writer.VTable,
+    vtable: Io.Writer.VTable,
+
+    pub fn init(self: *Writer, stream: Io.net.Stream, io: Io, buffer: []u8, guard: *Guard, conn: *Conn) void {
+        const inner = stream.writer(io, buffer);
+        const original = inner.interface.vtable;
+        self.* = .{ .inner = inner, .guard = guard, .conn = conn, .original = original, .vtable = original.* };
+        self.vtable.drain = drain;
+        self.vtable.sendFile = sendFile;
+        self.inner.interface.vtable = &self.vtable;
+    }
+
+    fn from(w: *Io.Writer) *Writer {
+        const inner: *Io.net.Stream.Writer = @alignCast(@fieldParentPtr("interface", w));
+        return @alignCast(@fieldParentPtr("inner", inner));
+    }
+
+    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const self = from(w);
+        const io = self.inner.io;
+        self.guard.writeBegins(io, self.conn, nowMs(io));
+        defer self.guard.writeEnds(io, self.conn);
+        return self.original.drain(w, data, splat);
+    }
+
+    fn sendFile(w: *Io.Writer, file_reader: *Io.File.Reader, limit: Io.Limit) Io.Writer.FileError!usize {
+        const self = from(w);
+        const io = self.inner.io;
+        self.guard.writeBegins(io, self.conn, nowMs(io));
+        defer self.guard.writeEnds(io, self.conn);
+        return self.original.sendFile(w, file_reader, limit);
+    }
+};
+
+fn nowMs(io: Io) i64 {
+    return Io.Timestamp.now(io, .awake).toMilliseconds();
+}
+
 const t = std.testing;
 
 var fake_down: [8]u32 = @splat(0);

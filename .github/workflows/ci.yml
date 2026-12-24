@@ -38,6 +38,7 @@ jobs:
         run: |
           mise exec -- zig build dev-build -Dcurl-include=/usr/include/x86_64-linux-gnu
           scripts/smoke.sh
+          scripts/conn_test.py
 
   integration:
     name: MySQL integration and end-to-end
