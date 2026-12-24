@@ -20,7 +20,7 @@ docker compose -f deploy/docker/compose.example.yml up -d --build
 
 - イメージは複数段。ビルド段が Zig を公式サイトから取得し、**SHA-256 を検証してから**使う(`Dockerfile` の `ZIG_SHA256_*`。
   値は https://ziglang.org/download/index.json のもの。Zig の版を上げるときは `ZIG_VERSION` と一緒に更新する)。
-  linux/amd64 でビルドと動作を確認済み。linux/arm64 はチェックサムを載せているが、**未検証**。
+  linux/amd64 と linux/arm64 の両方で、ビルドと `scripts/docker-smoke.sh` を確認済み(arm64 は GitHub の arm64 ランナー。CI は、PR のたびに両方を通す)。
 - ベースイメージ `debian:bookworm-slim` は、マルチアーキテクチャのインデックスの digest で固定している(`Dockerfile` の `DEBIAN_IMAGE`。更新手順は同じ場所のコメント)。
 - 実行段は `debian:bookworm-slim` + `libmariadb3`(`mysql_native_password` は組み込み。`MARIADB_PLUGIN_DIR` は不要)+ `libcurl4` と `ca-certificates`(メールの送信、キャプチャの検証、TLS の検証)+ `libjpeg62-turbo`、`libpng16-16`、`libgif7`(サムネイルの画像ワーカー)。
 - 画像ワーカーは、コンテナの既定の seccomp の下で、`read_only`、`cap_drop: [ALL]`、`no-new-privileges`、非 root のままで、自分のフィルタを入れられる(`scripts/docker-smoke.sh` が、起動ログの `thumbnails are on` で確かめる)。`/proc` が見えること(`/proc/self/exe` で自分を起動する)が、前提。サムネイルを作って保存するところまで(アップロードした JPEG の `/u/uploads/{番号}/thumbnail` が 200 `image/jpeg` で、`thumbnails/` に保存されること)も、同じスクリプトが確かめる。
@@ -155,10 +155,10 @@ compose の例では、`build:` の代わりに `image:` を書く(例の中の�
 
 | 項目 | 状況 |
 |---|---|
-| イメージのビルド、Zig のチェックサム検証、linux/amd64 | 手元で検証済み(`scripts/docker-smoke.sh`)。BuildKit での `TARGETARCH` の経路は、CI で確認する |
+| イメージのビルド、Zig のチェックサム検証、linux/amd64 | 手元と CI で検証済み(`scripts/docker-smoke.sh`)。BuildKit での `TARGETARCH` の経路は、`v0.1.0` の公開で確認済み |
 | 非 root・読み取り専用・`cap_drop: ALL`・`init` での動作、アップロードと配信、`docker stop` の速さ | 検証済み(同上) |
 | 信頼リストによる転送ヘッダの扱い | 単体テストと `scripts/e2e.sh` で検証済み |
-| linux/arm64 | 未検証 |
+| linux/arm64 | CI の arm64 ランナーで、ビルドと `scripts/docker-smoke.sh` を確認済み。利用環境の実機では未確認 |
 | Traefik での振り分けと優先度、zup を止めて旧 PHP に戻ること | v3.7 の Docker プロバイダで、compose の例を確認済み。利用環境の版と、本物の証明書は未確認 |
 | Traefik のミドルウェア | 未検証 |
 | `CF-Connecting-IP` の上書き | ドキュメントに明記なし。実機で未確認 |
