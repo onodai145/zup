@@ -17,12 +17,20 @@ gh attestation verify oci://ghcr.io/onodai145/zup:0.1.0 --repo onodai145/zup
 
 ## 出す手順(出す側)
 
-1. 版を上げる PR を作る。`build.zig.zon` の `.version` を、出す版に書き換える(`0.1.0` や `0.1.0-rc.1`)。マージする。
-2. `main` の、そのコミットに、タグを打って push する。`v` + 版(`.version` と一致すること)。
+1. 最新の `main` で、版を上げるコミットを作る。`release/v0.1.0` ブランチができ、`build.zig.zon` の `.version` だけが書き換わる(プレリリースは `0.1.0-rc.1` のように指定する)。push やタグはしない。
+
+   ```sh
+   scripts/release.sh 0.1.0
+   git push -u origin release/v0.1.0
+   gh pr create
+   ```
+
+   作業ツリーが綺麗で、`main` が `origin/main` と同じでなければ、何も変えずに止まる。`.version` がすでにその版なら(最初の公開を同じ版で出すときなど)、この手順は要らない。
+2. PR をマージし、`main` の、そのコミットに、注釈付きのタグを打って push する。**この push が公開になる**。
 
    ```sh
    git checkout main && git pull
-   git tag v0.1.0
+   git tag -a v0.1.0 -m v0.1.0
    git push origin v0.1.0
    ```
 
@@ -59,7 +67,8 @@ gh attestation verify oci://ghcr.io/onodai145/zup:0.1.0 --repo onodai145/zup
 ## 最初の公開のあとに、一度だけ(あなたの作業)
 
 - ghcr.io のパッケージ `zup` が「非公開」になっていないか、パッケージの設定(リポジトリの Packages)で確かめる。非公開なら、取得に認証が要る。「公開」に変えると、元に戻せない可能性がある(未確認)ので、確かめてから変える。
-- `v*` のタグに、リポジトリの ruleset をかけて、作れる人を絞る(書き込み権限のある人が、勝手に公開できないようにする)。
+
+`v*` のタグには、リポジトリの ruleset(`release tags (v*)`)を設定してある。
 
 ## 仕組み(要点)
 
