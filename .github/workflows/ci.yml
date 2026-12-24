@@ -25,7 +25,7 @@ jobs:
       - name: Install libmariadb, libcurl and the image libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmariadb-dev libmariadb3 libcurl4-openssl-dev libjpeg-dev libpng-dev libgif-dev
       - name: Release rules (shell tests of scripts/release-check.sh)
-        run: scripts/test-release-check.sh
+        run: scripts/test-release-check.sh && scripts/test-release.sh
       - name: Format
         run: mise exec -- zig fmt --check src build.zig build.zig.zon
       - name: Unit tests
