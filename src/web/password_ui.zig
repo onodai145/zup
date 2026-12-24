@@ -7,6 +7,7 @@ const Io = std.Io;
 const http = std.http;
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const captcha = @import("../captcha.zig");
 const clock = @import("../clock.zig");
 const model = @import("../model.zig");
 const message = @import("../mail/message.zig");
@@ -24,6 +25,8 @@ const log = std.log.scoped(.ui);
 
 const msg_email_required = "The email field is required.";
 const msg_email_invalid = "The email must be a valid email address.";
+const msg_captcha = "A valid captcha is required.";
+const msg_captcha_unavailable = "The captcha could not be checked. Please try again in a moment.";
 const msg_bad_token = "This password reset token is invalid.";
 /// How long a link works.
 const token_lifetime_s = 60 * 60;
@@ -168,9 +171,24 @@ fn requestForm(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64) !u
         .visitor => |v| v,
     };
     return .{
-        .body = try pages.request(arena, self.ctx(), .{ .csrf = &v.token }),
+        .body = try pages.request(arena, self.ctx(), .{ .csrf = &v.token, .captcha = self.captchaWidget() }),
         .set_cookie = v.set_cookie,
         .set_login_cookie = v.set_login_cookie,
+        .captcha = self.captchaProvider(),
+    };
+}
+
+/// The request page again, with `text` as the reason (and the widget, if the captcha is on).
+fn requestAgain(self: anytype, arena: Allocator, token: []const u8, email: []const u8, status: http.Status, text: []const u8) !ui.Response {
+    return .{
+        .status = status,
+        .body = try pages.request(arena, self.ctx(), .{
+            .csrf = token,
+            .email = email,
+            .message = .{ .is_error = true, .text = text },
+            .captcha = self.captchaWidget(),
+        }),
+        .captcha = self.captchaProvider(),
     };
 }
 
@@ -183,16 +201,21 @@ fn requestSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, 
     const source = throttle.sourceKey(req.client_ip);
     if (self.state.reset_requests.tryAcquire(self.io, now_ms, source)) |seconds| {
         logLimited(req.client_ip);
-        return .{
-            .status = .too_many_requests,
-            .body = try pages.request(arena, self.ctx(), .{ .csrf = &v.token, .email = email, .message = .{ .is_error = true, .text = try tooManyText(arena, seconds) } }),
-            .retry_after = try std.fmt.allocPrint(arena, "{d}", .{seconds}),
-        };
+        var r = try requestAgain(self, arena, &v.token, email, .too_many_requests, try tooManyText(arena, seconds));
+        r.retry_after = try std.fmt.allocPrint(arena, "{d}", .{seconds});
+        return r;
     }
-    if (!message.validAddress(email)) return .{
-        .status = .unprocessable_entity,
-        .body = try pages.request(arena, self.ctx(), .{ .csrf = &v.token, .email = email, .message = .{ .is_error = true, .text = if (email.len == 0) msg_email_required else msg_email_invalid } }),
-    };
+    if (!message.validAddress(email))
+        return requestAgain(self, arena, &v.token, email, .unprocessable_entity, if (email.len == 0) msg_email_required else msg_email_invalid);
+    // After the form's own checks (a token is used up by one question), before anything is looked up or mailed (3b spec, section 7.2).
+    if (self.state.captcha) |checker| {
+        const token = try forms.field(arena, req.body, captcha.info(checker.settings.provider).field);
+        switch (checker.check(arena, token, req.client_ip)) {
+            .passed => {},
+            .rejected => return requestAgain(self, arena, &v.token, email, .unprocessable_entity, msg_captcha),
+            .unavailable => return requestAgain(self, arena, &v.token, email, .service_unavailable, msg_captcha_unavailable),
+        }
+    }
     try sendLink(self, arena, req, now_ms, mail, email);
     return self.redirect(arena, .see_other, "/login?msg=reset_sent");
 }
@@ -244,6 +267,18 @@ fn ask(fx: *Fx, email: []const u8, ip: []const u8, now_ms: i64) !ui.Response {
     const path = try std.fmt.allocPrint(fx.arena(), "{s}/password/email", .{fx.cfg.ui_base_path});
     const page = try fx.loginPage(path, now_ms);
     const body = try std.fmt.allocPrint(fx.arena(), "csrf={s}&email={s}", .{ page.token, email });
+    return fx.call(.{ .method = .POST, .path = path, .host = fixture.host, .cookie = page.cookie, .body = body, .client_ip = ip }, now_ms);
+}
+
+/// `ask` with what the provider's script put in the form (null: nothing).
+fn askWith(fx: *Fx, email: []const u8, token: ?[]const u8, ip: []const u8, now_ms: i64) !ui.Response {
+    const path = try std.fmt.allocPrint(fx.arena(), "{s}/password/email", .{fx.cfg.ui_base_path});
+    const page = try fx.loginPage(path, now_ms);
+    const plain = try std.fmt.allocPrint(fx.arena(), "csrf={s}&email={s}", .{ page.token, email });
+    const body = if (token) |t|
+        try std.fmt.allocPrint(fx.arena(), "{s}&{s}={s}", .{ plain, captcha.info(fx.state.captcha.?.settings.provider).field, t })
+    else
+        plain;
     return fx.call(.{ .method = .POST, .path = path, .host = fixture.host, .cookie = page.cookie, .body = body, .client_ip = ip }, now_ms);
 }
 
@@ -832,4 +867,114 @@ test "reset: the PHP application's Remember Me cookie ends with the old password
     for (after) |ch| try testing.expect(std.ascii.isAlphanumeric(ch));
     // and it is not the token of the link, which was in a mail
     try testing.expect(!std.mem.eql(u8, token, &after));
+}
+
+const good_reply: captcha.Reply = .{ .http = .{ .status = 200, .body = "{\"success\":true}" } };
+const refused_reply: captcha.Reply = .{ .http = .{ .status = 200, .body = "{\"success\":false,\"error-codes\":[\"invalid-input-response\"]}" } };
+
+test "captcha on: the request page has the widget and the policy of its provider; the login page keeps the usual one" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    var fc: fixture.FakeCaptcha = .{ .provider = .recaptcha };
+    fc.install(&fx);
+    const r = try fx.get("/z/password/email", null, t0);
+    try testing.expectEqual(http.Status.ok, r.status);
+    try testing.expect(has(r.body, "<div class=\"g-recaptcha\" data-sitekey=\"SITEKEY\"></div>"));
+    try testing.expect(has(r.body, "<script src=\"https://www.google.com/recaptcha/api.js\" async defer></script>"));
+    try testing.expect(std.mem.indexOf(u8, r.body, "g-recaptcha").? < std.mem.indexOf(u8, r.body, "Send Reset Link").?);
+    try testing.expect(!has(r.body, "style=") and !has(r.body, "SECRETKEY"));
+    try testing.expectEqualStrings(ui.cspFor(.recaptcha), fixture.cspOf(r));
+    try testing.expectEqualStrings(ui.csp, fixture.cspOf(try fx.get("/z/login", null, t0)));
+}
+
+test "captcha on: no token, an empty one or a refused one: 422, no mail; the page is back with the widget and the address" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    var fc: fixture.FakeCaptcha = .{ .reply = refused_reply };
+    fc.install(&fx);
+    const cases = [_]?[]const u8{ null, "", "bad" };
+    for (cases, 0..) |token, n| {
+        const ip = try std.fmt.allocPrint(fx.arena(), "198.51.100.{d}", .{n + 1});
+        const r = try askWith(&fx, "me%40example.com", token, ip, t0);
+        try testing.expectEqual(http.Status.unprocessable_entity, r.status);
+        try testing.expect(has(r.body, "A valid captcha is required."));
+        try testing.expect(has(r.body, "data-sitekey=\"SITEKEY\"") and has(r.body, "value=\"me@example.com\""));
+        try testing.expect(!has(r.body, "invalid-input-response") and !has(r.body, "SECRETKEY"));
+        try testing.expectEqualStrings(ui.cspFor(.recaptcha), fixture.cspOf(r));
+    }
+    try testing.expectEqual(@as(usize, 1), fc.calls);
+    try testing.expectEqual(@as(usize, 0), try box.sent());
+}
+
+test "captcha on: a provider that cannot be asked is a 503 and no mail goes; once it can, the request goes through" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    var fc: fixture.FakeCaptcha = .{ .reply = .{ .failed = "Timeout was reached" } };
+    fc.install(&fx);
+    const down = try askWith(&fx, "me%40example.com", "good", "198.51.100.1", t0);
+    try testing.expectEqual(http.Status.service_unavailable, down.status);
+    try testing.expect(has(down.body, "The captcha could not be checked. Please try again in a moment."));
+    try testing.expect(!has(down.body, "Timeout") and !has(down.body, "SECRETKEY"));
+    try testing.expectEqual(@as(usize, 0), try box.sent());
+    fc.reply = good_reply;
+    const up = try askWith(&fx, "me%40example.com", "good", "198.51.100.2", t0);
+    try testing.expectEqual(http.Status.see_other, up.status);
+    try testing.expectEqualStrings("/z/login?msg=reset_sent", up.location.?);
+    try testing.expectEqual(@as(usize, 1), try box.sent());
+    try testing.expectEqualStrings("me@example.com", box.mail(0).to);
+}
+
+test "captcha on: an unknown address gets the same answer, after the same question; a bad address or a source over its limit is not asked about" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    var fc: fixture.FakeCaptcha = .{};
+    fc.install(&fx);
+    const unknown = try askWith(&fx, "nobody%40example.com", "good", "198.51.100.1", t0);
+    try testing.expectEqual(http.Status.see_other, unknown.status);
+    try testing.expectEqualStrings("/z/login?msg=reset_sent", unknown.location.?);
+    try testing.expectEqual(@as(usize, 1), fc.calls);
+    try testing.expectEqual(@as(usize, 0), try box.sent());
+    // not an address: the form is refused before the provider is asked
+    const bad = try askWith(&fx, "alice", "good", "198.51.100.2", t0);
+    try testing.expectEqual(http.Status.unprocessable_entity, bad.status);
+    try testing.expect(has(bad.body, "The email must be a valid email address."));
+    try testing.expectEqual(@as(usize, 1), fc.calls);
+    // a source over its limit is turned away first
+    for (0..5) |_| _ = try askWith(&fx, "alice", "good", "198.51.100.50", t0);
+    const limited = try askWith(&fx, "me%40example.com", "good", "198.51.100.50", t0);
+    try testing.expectEqual(http.Status.too_many_requests, limited.status);
+    try testing.expectEqual(@as(usize, 1), fc.calls);
+}
+
+test "captcha on, mail off: the page is still not there; captcha off: no widget, the usual policy" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var fc: fixture.FakeCaptcha = .{};
+    fc.install(&fx);
+    try testing.expectEqual(http.Status.not_found, (try fx.get("/z/password/email", null, t0)).status);
+    fx.state.captcha = null;
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const r = try fx.get("/z/password/email", null, t0);
+    try testing.expect(!has(r.body, "data-sitekey"));
+    try testing.expectEqualStrings(ui.csp, fixture.cspOf(r));
+    try testing.expectEqual(http.Status.see_other, (try ask(&fx, "me%40example.com", "198.51.100.1", t0)).status);
 }
