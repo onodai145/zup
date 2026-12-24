@@ -84,6 +84,12 @@ pub const Raw = struct {
 
 pub const ParseError = error{ MissingSetting, InvalidSetting, OutOfMemory };
 
+/// `CAPTCHA_SITE_KEY` or `CAPTCHA_SECRET_KEY` set while `CAPTCHA_PROVIDER` says nothing: the captcha stays off,
+/// and whoever wrote the keys most likely thinks it is on.
+pub fn keysWithoutProvider(raw: Raw) bool {
+    return raw.provider == null and (raw.site_key != null or raw.secret_key != null);
+}
+
 const max_key_len = 200;
 const max_url_len = 500;
 
@@ -115,8 +121,13 @@ pub fn parse(arena: Allocator, raw: Raw) ParseError!?Settings {
             break :blk .{ p, raw.site_key, raw.secret_key };
         }
         // uPste's names count only when both are set, and only while CAPTCHA_PROVIDER says nothing.
-        const pub_key = raw.legacy_public orelse return null;
-        const priv_key = raw.legacy_private orelse return null;
+        const both = raw.legacy_public != null and raw.legacy_private != null;
+        if (!both) {
+            if (keysWithoutProvider(raw)) log.warn("captcha: CAPTCHA_SITE_KEY or CAPTCHA_SECRET_KEY is set but CAPTCHA_PROVIDER is not: the captcha is OFF", .{});
+            return null;
+        }
+        const pub_key = raw.legacy_public.?;
+        const priv_key = raw.legacy_private.?;
         break :blk .{ .recaptcha, pub_key, priv_key };
     };
     const site = site_raw orelse return error.MissingSetting;
@@ -457,4 +468,14 @@ test "check: no usable token is refused without asking; a good one is asked abou
     try testing.expectEqual(Verdict.unavailable, c.check(ar, "tok", "203.0.113.5"));
     fake.reply = answer("{\"success\":false}");
     try testing.expectEqual(Verdict.rejected, c.check(ar, "tok", "203.0.113.5"));
+}
+
+test "keys without a provider are told apart from nothing at all (the captcha would stay off without a word)" {
+    try testing.expect(!keysWithoutProvider(.{}));
+    try testing.expect(keysWithoutProvider(.{ .site_key = "a", .secret_key = "b" }));
+    try testing.expect(keysWithoutProvider(.{ .secret_key = "b" }));
+    // a provider (even "none"), or uPste's names, are a choice
+    try testing.expect(!keysWithoutProvider(.{ .provider = "none", .site_key = "a", .secret_key = "b" }));
+    try testing.expect(!keysWithoutProvider(.{ .provider = "turnstile", .site_key = "a", .secret_key = "b" }));
+    try testing.expect(!keysWithoutProvider(.{ .legacy_public = "a", .legacy_private = "b" }));
 }

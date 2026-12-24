@@ -64,6 +64,7 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
   `CAPTCHA_SITE_KEY`(画面に出す公開キー)、`CAPTCHA_SECRET_KEY`(検証に使う秘密キー。ログにも画面にも出さない)。`none` 以外でどちらかがなければ、`MissingSetting` で起動しない。
   `CAPTCHA_VERIFY_URL`(任意。検証の URL の差し替え。テスト用の偽の提供元と、Turnstile の中国向けのエンドポイントのため。`https://` が普通。`http://` は起動時に警告する)。
   旧 uPste の `RECAPTCHA_PUBLIC_KEY` と `RECAPTCHA_PRIVATE_KEY` は、**`CAPTCHA_PROVIDER` が未設定で、両方が設定されているときだけ**、reCAPTCHA v2 のキーとして読む(旧 PHP と `.env` を共有する間、書き換えずに済む。片方が `null` なら無効。旧と同じ)。
+  **`CAPTCHA_PROVIDER` を書かずに、キーだけを設定すると、キャプチャは無効のまま**(起動時に `captcha: CAPTCHA_SITE_KEY or CAPTCHA_SECRET_KEY is set but CAPTCHA_PROVIDER is not: the captcha is OFF` と警告する)。
   キャプチャが出るのは、登録(`/register`)と、パスワードリセットの依頼(`/password/email`)の 2 つのフォームだけ。この 2 つのページは、メールが有効なときだけあるので、**メールなしでキャプチャだけを設定しても、守る対象がない**(起動時に警告する)。ログインには付けない。
   検証は libcurl で、`https` だけ(証明書とホスト名は常に検証。リダイレクトは追わない。`all_proxy` などのプロキシの環境変数は使わない)。接続 3 秒、全体 5 秒、応答は 16 KiB まで。
 - zup は**作業ディレクトリの `.env`** も読む(実環境の変数が優先)。`deploy/zup.service` は `WorkingDirectory=/` を指定するので、
