@@ -33,3 +33,6 @@ header.site .usage { font-size: 0.875rem; }
   .requests td { display: block; border: 0; padding: 0.15rem 0.5rem; }
   .requests td.name { max-width: none; font-weight: 600; }
 }
+
+/* The captcha widget (3b): room between it and the button. Its own size comes from the provider's script. */
+.g-recaptcha, .cf-turnstile, .h-captcha { margin-bottom: var(--pico-spacing, 1rem); }

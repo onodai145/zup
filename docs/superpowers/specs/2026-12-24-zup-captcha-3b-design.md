@@ -180,18 +180,18 @@ zup には、すでに、honeypot、投稿の最短時間、送信元ごとの�
 
 | ファイル | 役割 |
 |---|---|
-| `src/captcha.zig`(新) | 提供元の表、`Settings`、ウィジェットの HTML の部品、`cspFor`、リクエストの本文の組み立て、応答の判定(`parseVerdict`)、`Checker`(検証の関数を受け取る) |
+| `src/captcha.zig`(新) | 提供元の表、`Settings`、ウィジェットの HTML の部品、`Csp`(CSP の許可先)、リクエストの本文の組み立て、応答の判定(`verdictOf`)、`Checker`(検証の関数を受け取る) |
 | `src/captcha/verify_curl.zig`(新) | libcurl での POST(メールの `smtp_curl.zig` と同じ作り) |
 | `src/config.zig` | `captcha: captcha.Settings`、旧の名前の互換、検査 |
-| `src/web/ui.zig` | `Response.captcha`、`headers()` の CSP、`State.captcha: ?*captcha.Checker` |
+| `src/web/ui.zig` | `cspFor`(CSP の組み立て)、`Response.captcha`、`headers()` の CSP、`State.captcha: ?*captcha.Checker` |
 | `src/web/register_pages.zig`、`register_ui.zig`、`password_pages.zig`、`password_ui.zig` | ウィジェット、順序、メッセージ |
 | `src/main.zig` | 起動(`curl_global_init` の共有、`Checker` の組み立て) |
 | `src/web/assets/app.css` | ウィジェットの余白 |
 | `src/captcha_tests.zig`(新)、`scripts/fake-siteverify.py`(新)、`scripts/test-captcha.sh`(新) | `test-captcha` の結合テストと、e2e と共用する偽の提供元 |
 | `scripts/e2e.sh`、`.github/workflows` | e2e の追加、`test-captcha` の実行 |
-| `docs/ops.md`、`docs/docker.md`、`deploy/docker/compose.example.yml`、`deploy/docker/zup.env.example`、`README.md` | 設定、プライバシー、導入 |
+| `docs/ops.md`、`docs/docker.md`、`deploy/docker/zup.env.example`、`README.md` | 設定、プライバシー、導入 |
 
-- **`Checker` の形**: `captcha.Checker{ settings, verify: Verify }`。`Verify` は、`(ctx, url, body, client) → union{ http: {status, body}, unreachable }` の関数。本番は libcurl、単体テストは偽の関数。
+- **`Checker` の形**: `captcha.Checker{ settings, verify: Verify }`。`Verify` は、`{ ctx, run }` で、`run(ctx, arena, url, body)` が `union{ http: {status, body}, failed: 理由 }` を返す。本番は libcurl、単体テストは偽の関数。
 - **`zup-dev`**(C のライブラリを使わない開発用のサーバー)は、キャプチャを使わない(`State.captcha` は、いつも `null`)。スモークの 86 本は、変えない。
 - 新しい C のライブラリはない(libcurl は、2d から)。`build.zig` に、`verify_curl.zig` を、メールのテストと同じ形で試すステップ `test-captcha` を足す。
 

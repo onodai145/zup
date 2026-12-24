@@ -683,9 +683,16 @@ if "$HERE/test-mail.sh" running; then
       # shellcheck disable=SC2086
       curl -s -m 20 -b "$KRV" -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" --data-urlencode "csrf=$KRTK" --data-urlencode "email=$1" $KT "$K/password/email" | sed 's|http://[^/]*||'
     }
+    sleep 1; "$HERE/test-mail.sh" reset # what the registrations above sent is not what is looked for
     check "captcha: a reset request without a token is refused" "422 " "$(cap_reset mailer@example.com -)"
     check "captcha: and with a refused token" "422 " "$(cap_reset mailer@example.com bad)"
+    check "captcha: and while the provider fails it is a 503" "503 " "$(cap_reset mailer@example.com error500)"
+    sleep 1
+    check "captcha: no mail went after the 422s and the 503" "" "$("$HERE/test-mail.sh" latest)"
     check "captcha: a good token goes through" "303 /c/login?msg=reset_sent" "$(cap_reset mailer@example.com good)"
+    MAILJ=""; i=0
+    while [ -z "$MAILJ" ] && [ "$i" -lt 50 ]; do MAILJ=$("$HERE/test-mail.sh" latest); i=$((i + 1)); [ -z "$MAILJ" ] && sleep 0.1; done
+    check "captcha: and the link for the account is mailed" "mailer@example.com" "$(printf '%s' "$MAILJ" | jq -r '.To[0].Address')"
     stop_extra
     kill "$CAPTCHA_PID" 2>/dev/null; CAPTCHA_PID=""
     "$HERE/test-mail.sh" reset

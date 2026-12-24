@@ -978,3 +978,19 @@ test "captcha on, mail off: the page is still not there; captcha off: no widget,
     try testing.expectEqualStrings(ui.csp, fixture.cspOf(r));
     try testing.expectEqual(http.Status.see_other, (try ask(&fx, "me%40example.com", "198.51.100.1", t0)).status);
 }
+
+test "captcha on: setting the new password from a mailed link asks for no captcha (spec 7.2)" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const token = try mailedToken(&fx, &box, t0); // asked before the captcha is on
+    var fc: fixture.FakeCaptcha = .{ .reply = refused_reply };
+    fc.install(&fx);
+    const r = try setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", t0);
+    try testing.expectEqual(http.Status.see_other, r.status);
+    try testing.expect(password.verify(fx.db.passwordOf(7).?, "battery staple"));
+    try testing.expectEqual(@as(usize, 0), fc.calls);
+}
