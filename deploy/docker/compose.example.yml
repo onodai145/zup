@@ -8,6 +8,8 @@ services:
     build:
       context: ../..
     image: zup:local
+    # To use the published image instead of building: delete "build:" above and write
+    #   image: ghcr.io/onodai145/zup:0.1.0   # pin the full version or the digest (docs/release.md)
     init: true # PID 1 would ignore SIGTERM (docker stop would wait 10 s, then SIGKILL)
     restart: unless-stopped
     user: "33:33" # the UID:GID of the PHP container's www-data (check: docker exec <php> id)

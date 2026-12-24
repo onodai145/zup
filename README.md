@@ -52,6 +52,7 @@ DB 層、HTTP 層、本番バイナリの end-to-end のテストは、`docs/ops
 - `docs/ops.md`: ビルドの依存、認証プラグイン、設定、DB ユーザー、ファイルの権限
 - `docs/cutover.md`: 旧 uPste からの切り替え手順(コア段階と、画面を `/` に移す最終の切り替え)
 - `docs/docker.md`: Docker での運用(イメージ、compose の例、Traefik と Cloudflare の前提、未検証の点)
+- `docs/release.md`: イメージの公開(版の上げ方、タグの打ち方、取得と検証、失敗したとき)
 - `deploy/`: `zup.service`(systemd)、`nginx.conf.example`、`zup.env.example`
 - `docs/superpowers/specs/2026-12-18-zup-core-design.md`: 設計(仕様)
 

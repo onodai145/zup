@@ -1,4 +1,5 @@
 const std = @import("std");
+const zon = @import("build.zig.zon");
 
 const Mariadb = struct {
     include_dir: []const u8,
@@ -68,6 +69,10 @@ pub fn build(b: *std.Build) void {
         .lib_dir = b.option([]const u8, "image-libdir", "Directory holding libjpeg, libpng and libgif (default: system)"),
     };
 
+    // The version comes from build.zig.zon, the one place it is written down (spec 2026-12-24, section 4).
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", zon.version);
+
     const worker = b.addExecutable(.{
         .name = "zup-image-worker",
         .root_module = b.createModule(.{
@@ -98,6 +103,7 @@ pub fn build(b: *std.Build) void {
     linkMariadb(b, exe.root_module, mariadb, target, optimize);
     linkCurl(b, exe.root_module, curl, target, optimize);
     linkImage(b, exe.root_module, image, target, optimize);
+    exe.root_module.addOptions("build_options", build_options);
     b.installArtifact(exe);
 
     const dev = b.addExecutable(.{
@@ -174,7 +180,10 @@ pub fn build(b: *std.Build) void {
     const run_worker_tests = b.addRunArtifact(worker_tests);
     b.step("test-image", "Run the image worker and sandbox tests (need libjpeg, libpng and giflib)").dependOn(&run_worker_tests.step);
 
+    tests.root_module.addOptions("build_options", build_options);
     const run_tests = b.addRunArtifact(tests);
+    // version.zig reads build.zig.zon by a path under the project.
+    run_tests.setCwd(b.path("."));
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
 }

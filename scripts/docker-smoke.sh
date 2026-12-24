@@ -52,6 +52,8 @@ view_delta() { # three requests, each with a different X-Forwarded-For
 run_app || exit 1
 check "the container runs as the requested non-root user" "$(id -u)" "$(docker exec "$APP" id -u)"
 check "non-loopback LISTEN is warned about" "1" "$(docker logs "$APP" 2>&1 | grep -c 'non-loopback')"
+ZON_VERSION="$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' "$HERE/../build.zig.zon" | head -n 1)"
+check "version: the start-up log names the version of build.zig.zon" "1" "$(docker logs "$APP" 2>&1 | grep -cxF "info(zup): zup $ZON_VERSION")"
 head -c 300000 /dev/urandom > "$WORK/rand.bin"
 R=$(curl -s -m 10 -w ' %{http_code}' -F key=DKEY -F "file=@$WORK/rand.bin;filename=rand.bin" "$U/api/upload")
 check "upload through the published port" "201" "${R##* }"
