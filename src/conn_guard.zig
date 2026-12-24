@@ -24,6 +24,8 @@ const warn_every_ms: i64 = 60 * 1000;
 const Phase = enum { first, idle, header, body };
 const Waiting = enum { none, read, write };
 
+const Cap = enum { source, total };
+
 pub const Conn = struct {
     node: std.DoublyLinkedList.Node = .{},
     stream: Io.net.Stream,
@@ -53,6 +55,7 @@ pub const Guard = struct {
     warned_source_ms: ?i64 = null,
     shutdown_fn: *const fn (Io, Io.net.Stream) void = osShutdown,
     outq_fn: *const fn (Io.net.Socket.Handle) ?u32 = osOutq,
+    warn_fn: *const fn (*Guard, Cap) void = logCap,
 
     pub fn init(gpa: std.mem.Allocator, limits: Limits) Guard {
         return .{ .gpa = gpa, .limits = limits };
@@ -64,18 +67,26 @@ pub const Guard = struct {
 
     /// Registers a new connection, or returns null when it must be closed at once.
     pub fn admit(self: *Guard, io: Io, now_ms: i64, stream: Io.net.Stream, source: ?throttle.Key) ?*Conn {
+        var source_full = false;
+        var total_full = false;
+        // Declared before the unlock so that it runs after it: a blocked stderr must not stall
+        // every read and write that needs the registry.
+        defer {
+            if (source_full) self.warn_fn(self, .source);
+            if (total_full) self.warn_fn(self, .total);
+        }
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (source) |k| {
             const n = self.per_source.get(k) orelse 0;
             if (self.limits.max_per_source != 0 and n >= self.limits.max_per_source) {
-                if (due(&self.warned_source_ms, now_ms)) log.warn("a source reached MAX_CONNECTIONS_PER_IP ({d}); if it is your reverse proxy, add it to TRUSTED_PROXIES", .{self.limits.max_per_source});
-                return null;
+                source_full = due(&self.warned_source_ms, now_ms);
+                if (!self.evictIdle(io, k)) return null;
             }
         }
         if (self.limits.max_total != 0 and self.count >= self.limits.max_total) {
-            if (due(&self.warned_total_ms, now_ms)) log.warn("MAX_CONNECTIONS ({d}) reached", .{self.limits.max_total});
-            if (!self.evictIdle(io)) return null;
+            total_full = due(&self.warned_total_ms, now_ms);
+            if (!self.evictIdle(io, null)) return null;
         }
         const conn = self.gpa.create(Conn) catch return null;
         conn.* = .{ .stream = stream, .source = source, .phase_start_ms = now_ms, .since_ms = now_ms };
@@ -193,12 +204,17 @@ pub const Guard = struct {
     }
 
     /// Makes room: the longest waiting keep-alive connection with nothing left to send goes.
-    fn evictIdle(self: *Guard, io: Io) bool {
+    /// With `source`, only one of that source's.
+    fn evictIdle(self: *Guard, io: Io, source: ?throttle.Key) bool {
         var best: ?*Conn = null;
         var it = self.list.first;
         while (it) |node| : (it = node.next) {
             const c: *Conn = @fieldParentPtr("node", node);
             if (c.cut or c.phase != .idle or c.waiting != .read) continue;
+            if (source) |k| {
+                const own = c.source orelse continue;
+                if (!std.mem.eql(u8, &own, &k)) continue;
+            }
             if ((self.outq_fn(c.stream.socket.handle) orelse 0) != 0) continue;
             if (best == null or c.since_ms < best.?.since_ms) best = c;
         }
@@ -219,6 +235,13 @@ pub const Guard = struct {
         if (n.* == 0) _ = self.per_source.remove(k);
     }
 };
+
+fn logCap(g: *Guard, cap: Cap) void {
+    switch (cap) {
+        .source => log.warn("a source reached MAX_CONNECTIONS_PER_IP ({d}); if it is your reverse proxy, add it to TRUSTED_PROXIES", .{g.limits.max_per_source}),
+        .total => log.warn("MAX_CONNECTIONS ({d}) reached", .{g.limits.max_total}),
+    }
+}
 
 fn due(last: *?i64, now_ms: i64) bool {
     if (last.*) |at| if (now_ms - at < warn_every_ms) return false;
@@ -476,4 +499,56 @@ test "a full house evicts the longest idle keep-alive connection" {
     g.release(t.io, c);
     g.release(t.io, d);
     try t.expectEqual(@as(u32, 0), g.count);
+}
+
+test "a full source evicts its own idle keep-alive connection, not another's" {
+    var g = testGuard();
+    defer g.deinit();
+    const key: throttle.Key = @splat(7);
+    const other = g.admit(t.io, 0, fakeStream(1), null).?;
+    const a = g.admit(t.io, 0, fakeStream(2), key).?;
+    const b = g.admit(t.io, 0, fakeStream(3), key).?;
+    g.requestDone(t.io, other);
+    g.readBegins(t.io, other, 10); // waits longest of all, but is not of this source
+    g.requestDone(t.io, b);
+    g.readBegins(t.io, b, 20);
+    const c = g.admit(t.io, 60, fakeStream(4), key).?;
+    try t.expectEqual(@as(u32, 0), fake_down[1]);
+    try t.expectEqual(@as(u32, 0), fake_down[2]);
+    try t.expectEqual(@as(u32, 1), fake_down[3]);
+    g.release(t.io, b);
+    g.release(t.io, a);
+    g.release(t.io, c);
+    g.release(t.io, other);
+    try t.expectEqual(@as(u32, 0), g.count);
+    try t.expectEqual(@as(u32, 0), g.per_source.count());
+}
+
+var warned: u32 = 0;
+var warned_unlocked: u32 = 0;
+fn fakeWarn(g: *Guard, _: Cap) void {
+    warned += 1;
+    if (g.mutex.tryLock()) {
+        warned_unlocked += 1;
+        g.mutex.unlock(t.io);
+    }
+}
+
+test "the cap warnings are written outside the registry lock" {
+    warned = 0;
+    warned_unlocked = 0;
+    var g = testGuard();
+    defer g.deinit();
+    g.warn_fn = fakeWarn;
+    const key: throttle.Key = @splat(7);
+    const a = g.admit(t.io, 0, fakeStream(1), key).?;
+    const b = g.admit(t.io, 0, fakeStream(2), key).?;
+    try t.expect(g.admit(t.io, 0, fakeStream(3), key) == null); // the source is full
+    const c = g.admit(t.io, 0, fakeStream(3), null).?;
+    try t.expect(g.admit(t.io, 0, fakeStream(4), null) == null); // all of it is full
+    try t.expectEqual(@as(u32, 2), warned);
+    try t.expectEqual(@as(u32, 2), warned_unlocked);
+    g.release(t.io, a);
+    g.release(t.io, b);
+    g.release(t.io, c);
 }
