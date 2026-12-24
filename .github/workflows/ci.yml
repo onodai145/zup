@@ -40,6 +40,21 @@ jobs:
           scripts/smoke.sh
           scripts/conn_test.py
 
+  # arm64 behaves differently inside the image worker's sandbox, and only real hardware shows it.
+  image-arm64:
+    name: container smoke (arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Start the test MySQL
+        run: scripts/test-db.sh start
+      - name: Container image smoke test
+        run: scripts/docker-smoke.sh
+      - name: Remove the test MySQL
+        if: always()
+        run: scripts/test-db.sh stop
+
   integration:
     name: MySQL integration and end-to-end
     runs-on: ubuntu-latest
