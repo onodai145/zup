@@ -3,7 +3,7 @@
 #   u.example.com  the old application host: uploads still post here, everything else goes to a.example.com
 
 limit_req_zone $binary_remote_addr zone=zup_api:10m rate=5r/s;
-limit_conn_zone $binary_remote_addr zone=zup_conn:10m;   # zup has no connection cap of its own
+limit_conn_zone $binary_remote_addr zone=zup_conn:10m;   # zup caps connections too (MAX_CONNECTIONS)
 
 # Content-Security-Policy: sandbox for everything the browser could run as a document.
 # PDFs, video and audio are left out (Chrome's PDF viewer does not work in a sandbox);

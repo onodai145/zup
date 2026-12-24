@@ -2,6 +2,7 @@ comptime {
     _ = @import("captcha.zig");
     _ = @import("clock.zig");
     _ = @import("config.zig");
+    _ = @import("conn_guard.zig");
     _ = @import("debounce.zig");
     _ = @import("disposition.zig");
     _ = @import("download.zig");
@@ -26,6 +27,7 @@ comptime {
     _ = @import("storage.zig");
     _ = @import("storage_path.zig");
     _ = @import("upload.zig");
+    _ = @import("upload_limit.zig");
     _ = @import("version.zig");
     _ = @import("web/account_pages.zig");
     _ = @import("web/admin_pages.zig");

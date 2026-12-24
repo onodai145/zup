@@ -5,6 +5,7 @@ const std = @import("std");
 const Io = std.Io;
 const http = std.http;
 const clock = @import("clock.zig");
+const conn_guard = @import("conn_guard.zig");
 const Config = @import("config.zig").Config;
 const debounce_mod = @import("debounce.zig");
 const download = @import("download.zig");
@@ -13,8 +14,10 @@ const json = @import("json.zig");
 const multipart = @import("multipart.zig");
 const names = @import("names.zig");
 const proxy = @import("proxy.zig");
+const throttle = @import("web/throttle.zig");
 const ui = @import("web/ui.zig");
 const upload = @import("upload.zig");
+const upload_limit = @import("upload_limit.zig");
 
 const log = std.log.scoped(.zup);
 
@@ -37,6 +40,10 @@ pub fn App(comptime Db: type) type {
         debounce: *debounce_mod.ViewDebounce,
         /// Sessions and login limits of the web UI.
         ui: *ui.State,
+        /// Caps and deadlines of the connections.
+        guard: *conn_guard.Guard,
+        /// Per-source limits of the upload endpoint.
+        uploads: *upload_limit.UploadLimits,
         /// Set once the warning about ignored forwarding headers is out.
         warned_untrusted_forwarding: std.atomic.Value(bool) = .init(false),
 
@@ -45,6 +52,10 @@ pub fn App(comptime Db: type) type {
         pub fn serve(self: *Self, listener: *Io.net.Server) void {
             var group: Io.Group = .init;
             defer group.cancel(self.io);
+            group.concurrent(self.io, watch, .{self}) catch |err| {
+                log.err("cannot start the connection watchdog: {s}", .{@errorName(err)});
+                return;
+            };
             while (true) {
                 const stream = listener.accept(self.io) catch |err| switch (err) {
                     error.Canceled, error.SocketNotListening => return,
@@ -56,29 +67,57 @@ pub fn App(comptime Db: type) type {
                         continue;
                     },
                 };
-                group.concurrent(self.io, connection, .{ self, stream }) catch stream.close(self.io);
+                const now_ms = Io.Timestamp.now(self.io, .awake).toMilliseconds();
+                const conn = self.guard.admit(self.io, now_ms, stream, self.sourceOf(stream.socket.address)) orelse {
+                    stream.close(self.io);
+                    continue;
+                };
+                group.concurrent(self.io, connection, .{ self, stream, conn }) catch {
+                    self.guard.release(self.io, conn);
+                    stream.close(self.io);
+                };
             }
         }
 
-        fn connection(self: *Self, stream: Io.net.Stream) Io.Cancelable!void {
+        fn watch(self: *Self) Io.Cancelable!void {
+            return self.guard.run(self.io);
+        }
+
+        /// The per-source key of a connection, null for a trusted proxy.
+        fn sourceOf(self: *Self, peer: Io.net.IpAddress) ?throttle.Key {
+            if (proxy.peerIsTrusted(self.cfg.trusted_proxies, peer)) return null;
+            var buf: [256]u8 = undefined;
+            var fba = std.heap.FixedBufferAllocator.init(&buf);
+            const text = proxy.clientAddress(fba.allocator(), self.cfg.trusted_proxies, peer, self.cfg.client_ip_header, null) catch proxy.unknown;
+            return throttle.sourceKey(text);
+        }
+
+        fn connection(self: *Self, stream: Io.net.Stream, conn: *conn_guard.Conn) Io.Cancelable!void {
             defer stream.close(self.io);
+            // Before the close (deferred calls run last first): the watchdog must never shut down a reused number.
+            defer self.guard.release(self.io, conn);
             var rbuf: [read_buffer_len]u8 = undefined;
             var wbuf: [write_buffer_len]u8 = undefined;
             const peer: ?Io.net.IpAddress = stream.socket.address;
-            var sr = stream.reader(self.io, &rbuf);
-            var sw = stream.writer(self.io, &wbuf);
-            var server = http.Server.init(&sr.interface, &sw.interface);
+            var sr: conn_guard.Reader = undefined;
+            sr.init(stream, self.io, &rbuf, self.guard, conn);
+            var sw: conn_guard.Writer = undefined;
+            sw.init(stream, self.io, &wbuf, self.guard, conn);
+            var server = http.Server.init(&sr.inner.interface, &sw.inner.interface);
             while (true) {
                 var req = server.receiveHead() catch return;
                 // Read before the body reader is created (it invalidates req.head).
                 const client_keep_alive = req.head.keep_alive;
                 var arena_state = std.heap.ArenaAllocator.init(self.gpa);
                 defer arena_state.deinit();
-                const keep = self.handle(arena_state.allocator(), &req, peer) catch |err| {
-                    log.err("request failed: {s}", .{@errorName(err)});
+                const keep = self.handle(arena_state.allocator(), &req, peer, conn) catch |err| {
+                    if (self.guard.wasCut(self.io, conn)) {
+                        log.debug("request failed on a connection that was cut: {s}", .{@errorName(err)});
+                    } else log.err("request failed: {s}", .{@errorName(err)});
                     return;
                 };
                 if (!keep or !client_keep_alive) return;
+                self.guard.requestDone(self.io, conn);
             }
         }
 
@@ -139,7 +178,7 @@ pub fn App(comptime Db: type) type {
         }
 
         /// Returns whether the connection may be reused.
-        fn handle(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, peer: ?Io.net.IpAddress) !bool {
+        fn handle(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, peer: ?Io.net.IpAddress, conn: *conn_guard.Conn) !bool {
             // std fails every response to a request with an Expect it does not know, which would
             // drop the connection unanswered. Checked here, before any route responds.
             if (req.head.expect) |expect| {
@@ -158,10 +197,10 @@ pub fn App(comptime Db: type) type {
             const host = hostOnly(headers.host);
 
             if (req.head.method == .POST and std.mem.eql(u8, path, "/api/upload")) {
-                return self.handleUpload(arena, req, headers, query);
+                return self.handleUpload(arena, req, headers, query, conn);
             }
             if (ui.matches(self.cfg, path) and std.ascii.eqlIgnoreCase(host, self.cfg.upload_host)) {
-                return self.handleUi(arena, req, headers, path, query);
+                return self.handleUi(arena, req, headers, path, query, conn);
             }
             if ((req.head.method == .GET or req.head.method == .HEAD) and
                 path.len > 1 and path[0] == '/' and std.ascii.eqlIgnoreCase(host, self.cfg.upload_host))
@@ -173,7 +212,7 @@ pub fn App(comptime Db: type) type {
         }
 
         /// The web UI (spec 2a). The POST body is read here, bounded; the decisions are `ui.Ui.handle`'s.
-        fn handleUi(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, headers: Headers, path: []const u8, query: []const u8) !bool {
+        fn handleUi(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, headers: Headers, path: []const u8, query: []const u8, conn: *conn_guard.Conn) !bool {
             const method = req.head.method;
             // Read what is needed from `head` first: creating the body reader invalidates its strings.
             const content_length = req.head.content_length;
@@ -184,6 +223,7 @@ pub fn App(comptime Db: type) type {
             if (method == .POST) {
                 if (content_length) |len| if (len > forms.max_body) return uiRefuse(req, .payload_too_large, "Payload Too Large\n");
                 var buf: [4096]u8 = undefined;
+                self.guard.bodyStarts(self.io, conn, Io.Timestamp.now(self.io, .awake).toMilliseconds());
                 const reader = if (expect_continue) try req.readerExpectContinue(&buf) else req.readerExpectNone(&buf);
                 body = reader.allocRemaining(arena, .limited(forms.max_body)) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -220,8 +260,21 @@ pub fn App(comptime Db: type) type {
             return body_consumed;
         }
 
-        fn handleUpload(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, headers: Headers, query: []const u8) !bool {
+        fn handleUpload(self: *Self, arena: std.mem.Allocator, req: *http.Server.Request, headers: Headers, query: []const u8, conn: *conn_guard.Conn) !bool {
             const json_header = [_]http.Header{.{ .name = "content-type", .value = "application/json" }};
+            const now_ms = Io.Timestamp.now(self.io, .awake).toMilliseconds();
+            const source = switch (self.uploads.begin(self.io, now_ms, headers.client_ip)) {
+                .ok => |key| key,
+                .retry_after => |seconds| {
+                    var buf: [16]u8 = undefined;
+                    const hs = [_]http.Header{ json_header[0], .{ .name = "retry-after", .value = std.fmt.bufPrint(&buf, "{d}", .{seconds}) catch unreachable } };
+                    // keep_alive = false: the body is not read.
+                    try req.respond(try json.errorArray(arena, "Too Many Requests"), .{ .status = .too_many_requests, .extra_headers = &hs, .keep_alive = false });
+                    return false;
+                },
+            };
+            var status: u16 = 400;
+            defer self.uploads.end(self.io, source, status);
             const boundary = if (req.head.content_type) |ct| multipart.boundaryFromContentType(ct) else null;
             if (boundary == null) {
                 // keep_alive = false: respond() would otherwise drain an unbounded body.
@@ -242,6 +295,7 @@ pub fn App(comptime Db: type) type {
             const now = try arena.dupe(u8, clock.formatUtc(&now_buf, @intCast(Io.Timestamp.now(self.io, .real).toSeconds())));
             const request_host = try arena.dupe(u8, headers.host);
 
+            self.guard.bodyStarts(self.io, conn, Io.Timestamp.now(self.io, .awake).toMilliseconds());
             var body_buf: [8 * 1024]u8 = undefined;
             const body_reader = if (req.head.expect != null)
                 try req.readerExpectContinue(&body_buf)
@@ -264,9 +318,12 @@ pub fn App(comptime Db: type) type {
                     log.err("upload failed, database unavailable: {s}", .{@errorName(err)});
                     break :blk upload.Reply{ .status = 503, .body = try json.errorArray(arena, "Service Unavailable") };
                 }
-                log.err("upload failed: {s}", .{@errorName(err)});
+                if (self.guard.wasCut(self.io, conn)) {
+                    log.debug("upload on a connection that was cut: {s}", .{@errorName(err)});
+                } else log.err("upload failed: {s}", .{@errorName(err)});
                 break :blk upload.Reply{ .status = 500, .body = try json.errorArray(arena, "Internal Server Error") };
             };
+            status = reply.status;
             // Never reuse the connection after an upload, success included: the
             // multipart parser stops at the closing boundary and any epilogue or
             // trailing bytes are still unread. std's discardBody does not drain
