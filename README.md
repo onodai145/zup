@@ -18,7 +18,7 @@
 | 3a-1 | JPEG と PNG の EXIF などの付加情報の除去(`STRIP_EXIF`) | 実装済み |
 | 3a-2a | 画像ワーカー(隔離したプロセスで、JPEG、PNG、GIF を 128×128 に縮める)と、閉じ込め(seccomp など)、起動時の自己検査(`THUMBNAILS`、`THUMBNAIL_WORKERS`) | 実装済み |
 | 3a-2b | サムネイルの経路(`/u/uploads/{番号}/thumbnail`、初めて表示されるときに作る)と、一覧のサムネイル | 実装済み |
-| 3b | reCAPTCHA | 未実装 |
+| 3b | キャプチャ(reCAPTCHA v2、Cloudflare Turnstile、hCaptcha から選ぶ。登録とパスワードリセットの依頼。`CAPTCHA_PROVIDER` など) | 実装済み |
 
 第 1 段階では、nginx が `/api/upload` と配信だけを zup に振り分け、残りは旧 PHP に渡します(並行運用)。いつでも nginx の振り分けを戻せば、元の状態になります。第 2 段階の画面は、共存の間は `UI_BASE_PATH=/z` の下に置き、最終の切り替えで、画面の入口(`/`、`/login`、`/register`、`/u`、`/a` など)も zup に移せます(手順と戻し方は `docs/cutover.md` の第 8 節)。
 

@@ -57,12 +57,17 @@ jobs:
         run: mise exec -- zig build test-mail --summary all -Dcurl-include=/usr/include/x86_64-linux-gnu
       - name: Check what the test mail servers received
         run: scripts/test-mail.sh verify
+      - name: Captcha provider call tests (against a fake provider)
+        run: |
+          scripts/test-captcha.sh start
+          mise exec -- zig build test-captcha --summary all -Dcurl-include=/usr/include/x86_64-linux-gnu
       - name: End-to-end test against MySQL
         run: scripts/e2e.sh
       - name: Container image smoke test
         run: scripts/docker-smoke.sh
-      - name: Remove the test MySQL and the test mail servers
+      - name: Remove the test MySQL, the test mail servers and the fake captcha provider
         if: always()
         run: |
           scripts/test-db.sh stop
           scripts/test-mail.sh stop
+          scripts/test-captcha.sh stop

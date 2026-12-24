@@ -5,6 +5,7 @@ const std = @import("std");
 const http = std.http;
 const Allocator = std.mem.Allocator;
 const account_ui = @import("account_ui.zig");
+const captcha = @import("../captcha.zig");
 const clock = @import("../clock.zig");
 const message = @import("../mail/message.zig");
 const model = @import("../model.zig");
@@ -29,6 +30,8 @@ const msg_name_taken = "The name has already been taken.";
 const msg_email_required = "The email field is required.";
 const msg_email_invalid = "The email must be a valid email address.";
 const msg_email_taken = "The email has already been taken.";
+const msg_captcha = "A valid captcha is required.";
+const msg_captcha_unavailable = "The captcha could not be checked. Please try again in a moment.";
 const code_len = 32;
 
 /// The paths of the registration, below the prefix.
@@ -74,9 +77,10 @@ fn formPage(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64) !ui.R
         .visitor => |v| v,
     };
     return .{
-        .body = try pages.form(arena, self.ctx(), .{ .csrf = &v.token, .my_time = try newTime(self, arena, now_ms) }),
+        .body = try pages.form(arena, self.ctx(), .{ .csrf = &v.token, .my_time = try newTime(self, arena, now_ms), .captcha = self.captchaWidget() }),
         .set_cookie = v.set_cookie,
         .set_login_cookie = v.set_login_cookie,
+        .captcha = self.captchaProvider(),
     };
 }
 
@@ -91,7 +95,9 @@ fn again(self: anytype, arena: Allocator, token: []const u8, now_ms: i64, status
             .name = name,
             .email = email,
             .message = .{ .is_error = true, .text = text },
+            .captcha = self.captchaWidget(),
         }),
+        .captcha = self.captchaProvider(),
     };
 }
 
@@ -151,6 +157,16 @@ fn submit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail: *
 
     if (nameProblem(name) orelse emailProblem(email) orelse password.newPasswordProblem(pw, confirmation)) |why|
         return again(self, arena, &v.token, now_ms, .unprocessable_entity, name, email, kept, why);
+    // The captcha comes after what a mistake in the form would cost (a token is used up by one question), and before
+    // anything that tells whether a name or an address is taken, and before bcrypt (3b spec, section 7.1).
+    if (self.state.captcha) |checker| {
+        const token = try forms.field(arena, req.body, captcha.info(checker.settings.provider).field);
+        switch (checker.check(arena, token, req.client_ip)) {
+            .passed => {},
+            .rejected => return again(self, arena, &v.token, now_ms, .unprocessable_entity, name, email, kept, msg_captcha),
+            .unavailable => return again(self, arena, &v.token, now_ms, .service_unavailable, name, email, kept, msg_captcha_unavailable),
+        }
+    }
     // Registration tells that a name or an address is taken: it cannot do otherwise, and the limit
     // above keeps it from being a list of accounts.
     if (try self.db.nameTaken(name)) return again(self, arena, &v.token, now_ms, .unprocessable_entity, name, email, kept, msg_name_taken);
@@ -284,15 +300,21 @@ const Fields = struct {
     pw: []const u8 = "long+enough+pw",
     confirmation: []const u8 = "long+enough+pw",
     honey: []const u8 = "",
+    /// What the provider's script put in the form (null: nothing).
+    token: ?[]const u8 = null,
 };
 
 fn sendWith(fx: *Fx, form: Form, my_time: []const u8, f: Fields, ip: []const u8, now_ms: i64) !ui.Response {
     const path = try std.fmt.allocPrint(fx.arena(), "{s}/register", .{fx.cfg.ui_base_path});
-    const body = try std.fmt.allocPrint(
+    const plain = try std.fmt.allocPrint(
         fx.arena(),
         "csrf={s}&my_time={s}&name={s}&email={s}&password={s}&password_confirmation={s}&my_name={s}",
         .{ form.csrf, my_time, f.name, f.email, f.pw, f.confirmation, f.honey },
     );
+    const body = if (f.token) |t|
+        try std.fmt.allocPrint(fx.arena(), "{s}&{s}={s}", .{ plain, captcha.info(fx.state.captcha.?.settings.provider).field, t })
+    else
+        plain;
     return fx.call(.{ .method = .POST, .path = path, .host = fixture.host, .cookie = form.cookie, .body = body, .client_ip = ip }, now_ms);
 }
 
@@ -356,6 +378,177 @@ test "the form: a signed time, a hidden honeypot, posts below the prefix; a sign
     const put = try fx.call(.{ .method = .PUT, .path = "/z/register", .host = fixture.host, .client_ip = "203.0.113.5" }, t0);
     try testing.expectEqual(http.Status.method_not_allowed, put.status);
     try testing.expectEqualStrings("GET, HEAD, POST", put.allow.?);
+}
+
+const good_reply: captcha.Reply = .{ .http = .{ .status = 200, .body = "{\"success\":true}" } };
+const refused_reply: captcha.Reply = .{ .http = .{ .status = 200, .body = "{\"success\":false,\"error-codes\":[\"invalid-input-response\"]}" } };
+const msg_captcha_text = "A valid captcha is required.";
+const msg_unavailable_text = "The captcha could not be checked. Please try again in a moment.";
+
+test "captcha on: the form has the widget and the provider's script, and its CSP lets the provider in; the login page keeps the usual one" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    var fc: fixture.FakeCaptcha = .{ .provider = .turnstile };
+    fc.install(&fx);
+
+    const r = try fx.get("/z/register", null, t0);
+    try testing.expectEqual(http.Status.ok, r.status);
+    try testing.expect(has(r.body, "<div class=\"cf-turnstile\" data-sitekey=\"SITEKEY\"></div>"));
+    try testing.expect(has(r.body, "<script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\" async defer></script>"));
+    try testing.expect(has(r.body, "<noscript><p>Please turn on JavaScript to solve the captcha.</p></noscript>"));
+    try testing.expect(!has(r.body, "style=") and !has(r.body, "SECRETKEY"));
+    // inside the form, before the button
+    try testing.expect(std.mem.indexOf(u8, r.body, "cf-turnstile").? < std.mem.indexOf(u8, r.body, "<button type=\"submit\">Register</button>").?);
+    try testing.expectEqualStrings(ui.cspFor(.turnstile), fixture.cspOf(r));
+    // the other pages are as they were
+    const login = try fx.get("/z/login", null, t0);
+    try testing.expectEqualStrings(ui.csp, fixture.cspOf(login));
+    try testing.expect(!has(login.body, "data-sitekey"));
+}
+
+test "captcha on: no token, an empty one or a refused one: 422 with the fixed text, nothing made, the form is back with its widget and its time" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    var fc: fixture.FakeCaptcha = .{ .provider = .hcaptcha, .reply = refused_reply };
+    fc.install(&fx);
+    const form = try openForm(&fx, t0);
+    const cases = [_]?[]const u8{ null, "", "bad" };
+    for (cases, 0..) |token, n| {
+        const ip = try std.fmt.allocPrint(fx.arena(), "198.51.100.{d}", .{n + 1});
+        const r = try send(&fx, form, .{ .token = token }, ip, waited);
+        try testing.expectEqual(http.Status.unprocessable_entity, r.status);
+        try testing.expect(has(r.body, msg_captcha_text));
+        try testing.expect(has(r.body, "data-sitekey=\"SITEKEY\"") and has(r.body, "class=\"h-captcha\""));
+        try testing.expect(has(r.body, form.my_time));
+        try testing.expect(has(r.body, "value=\"alice\""));
+        try testing.expect(!has(r.body, "invalid-input-response") and !has(r.body, "SECRETKEY"));
+        try testing.expectEqualStrings(ui.cspFor(.hcaptcha), fixture.cspOf(r));
+        try testing.expect(r.set_cookie == null);
+    }
+    // the provider was asked about the one token that was there
+    try testing.expectEqual(@as(usize, 1), fc.calls);
+    try testing.expectEqual(@as(usize, 1), fx.db.logins.items.len);
+    try testing.expectEqual(@as(usize, 0), try box.sent());
+}
+
+test "captcha on: a provider that cannot be asked is a 503 and nothing is made; the same form goes through once it can" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    var fc: fixture.FakeCaptcha = .{ .reply = .{ .failed = "Timeout was reached" } };
+    fc.install(&fx);
+    const form = try openForm(&fx, t0);
+    const down = try send(&fx, form, .{ .token = "good" }, "198.51.100.1", waited);
+    try testing.expectEqual(http.Status.service_unavailable, down.status);
+    try testing.expect(has(down.body, msg_unavailable_text));
+    try testing.expect(has(down.body, form.my_time) and has(down.body, "data-sitekey=\"SITEKEY\""));
+    try testing.expect(!has(down.body, "Timeout") and !has(down.body, "SECRETKEY"));
+    fc.reply = .{ .http = .{ .status = 500, .body = "oops" } };
+    try testing.expectEqual(http.Status.service_unavailable, (try send(&fx, form, .{ .token = "good" }, "198.51.100.2", waited)).status);
+    try testing.expectEqual(@as(usize, 1), fx.db.logins.items.len);
+    try testing.expectEqual(@as(usize, 0), try box.sent());
+    // it can now: the form that was refused is the one that goes through
+    fc.reply = good_reply;
+    const up = try send(&fx, form, .{ .token = "good" }, "198.51.100.3", waited);
+    try testing.expectEqual(http.Status.see_other, up.status);
+    try testing.expectEqualStrings("/z/login?msg=registered_confirm", up.location.?);
+    try testing.expectEqual(@as(usize, 2), fx.db.logins.items.len);
+}
+
+test "captcha on: a good token goes through; the provider is asked once, with the secret, the token and the address" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    var fc: fixture.FakeCaptcha = .{};
+    fc.install(&fx);
+    const form = try openForm(&fx, t0);
+    const r = try send(&fx, form, .{ .token = "GOODTOKEN" }, "203.0.113.5", waited);
+    try testing.expectEqual(http.Status.see_other, r.status);
+    try testing.expectEqualStrings("/z/login?msg=registered_confirm", r.location.?);
+    try testing.expectEqual(@as(usize, 1), fc.calls);
+    try testing.expectEqualStrings("secret=SECRETKEY&response=GOODTOKEN&remoteip=203.0.113.5", fc.last_body);
+    try testing.expectEqual(@as(usize, 2), fx.db.logins.items.len);
+    // the longest token the checker takes fits a form the server reads (forms.max_body)
+    try testing.expect(captcha.max_token_len + 1024 < forms.max_body);
+    const long: [captcha.max_token_len]u8 = @splat('a');
+    const again_form = try openForm(&fx, t0);
+    const long_post = try send(&fx, again_form, .{ .name = "bob", .email = "bob%40example.com", .token = &long }, "203.0.113.6", waited);
+    try testing.expectEqual(http.Status.see_other, long_post.status);
+}
+
+test "captcha on: the traps and the checks of the form come first, and a taken name is not told before the captcha" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    var fc: fixture.FakeCaptcha = .{};
+    fc.install(&fx);
+    const form = try openForm(&fx, t0);
+    // the honeypot, a form that is too new, a forged time, a mistake in the form: the provider is not asked
+    _ = try sendWith(&fx, form, form.my_time, .{ .honey = "bot", .token = "good" }, "198.51.100.1", waited);
+    _ = try sendWith(&fx, form, form.my_time, .{ .token = "good" }, "198.51.100.2", t0 + 2_000);
+    _ = try sendWith(&fx, form, "forged", .{ .token = "good" }, "198.51.100.3", waited);
+    const mistake = try send(&fx, form, .{ .name = "a+b", .token = "good" }, "198.51.100.4", waited);
+    try testing.expect(has(mistake.body, "The name may only contain letters and numbers."));
+    try testing.expectEqual(@as(usize, 0), fc.calls);
+    // a source over its limit: not asked either
+    for (0..5) |_| _ = try sendWith(&fx, form, form.my_time, .{ .honey = "bot", .token = "good" }, "198.51.100.50", waited);
+    const limited = try send(&fx, form, .{ .token = "good" }, "198.51.100.50", waited);
+    try testing.expectEqual(http.Status.too_many_requests, limited.status);
+    try testing.expectEqual(@as(usize, 0), fc.calls);
+    // a name that is taken, with a refused token: what is said is the captcha
+    fc.reply = refused_reply;
+    const refused = try send(&fx, form, .{ .name = "me", .token = "bad" }, "198.51.100.5", waited);
+    try testing.expectEqual(http.Status.unprocessable_entity, refused.status);
+    try testing.expect(has(refused.body, msg_captcha_text) and !has(refused.body, "already been taken"));
+    try testing.expectEqual(@as(usize, 1), fc.calls);
+    // with a good token, the name is told
+    fc.reply = good_reply;
+    const taken = try send(&fx, form, .{ .name = "me", .token = "good" }, "198.51.100.6", waited);
+    try testing.expect(has(taken.body, "The name has already been taken."));
+    try testing.expectEqual(@as(usize, 2), fc.calls);
+    try testing.expectEqual(@as(usize, 1), fx.db.logins.items.len);
+}
+
+test "captcha on, mail off: the page is still not there" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var fc: fixture.FakeCaptcha = .{};
+    fc.install(&fx);
+    try testing.expectEqual(http.Status.not_found, (try fx.get("/z/register", null, t0)).status);
+    try testing.expectEqual(http.Status.not_found, (try fx.post("/z/register", "name=a", null, t0)).status);
+}
+
+test "captcha off: no widget, the usual policy" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const r = try fx.get("/z/register", null, t0);
+    try testing.expect(!has(r.body, "data-sitekey") and !has(r.body, "noscript"));
+    try testing.expectEqualStrings(ui.csp, fixture.cspOf(r));
+    const form = try openForm(&fx, t0);
+    const posted = try send(&fx, form, .{}, "203.0.113.5", waited);
+    try testing.expectEqual(http.Status.see_other, posted.status);
 }
 
 test "the first account is an admin and signs in at once; no mail" {

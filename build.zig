@@ -147,6 +147,19 @@ pub fn build(b: *std.Build) void {
     run_mail_tests.has_side_effects = true;
     b.step("test-mail", "Run SMTP integration tests (needs scripts/test-mail.sh start)").dependOn(&run_mail_tests.step);
 
+    const captcha_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/captcha_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    linkCurl(b, captcha_tests.root_module, curl, target, optimize);
+    const run_captcha_tests = b.addRunArtifact(captcha_tests);
+    // The fake provider is outside the build graph: without this the run is cached and never repeated.
+    run_captcha_tests.has_side_effects = true;
+    b.step("test-captcha", "Run the captcha provider call tests (needs scripts/test-captcha.sh start)").dependOn(&run_captcha_tests.step);
+
     const worker_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/image/worker_tests.zig"),

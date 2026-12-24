@@ -1,6 +1,7 @@
 //! zup: uPste-compatible file host (core stage). See docs/superpowers/specs.
 const std = @import("std");
 const Io = std.Io;
+const captcha = @import("captcha.zig");
 const config = @import("config.zig");
 const debounce_mod = @import("debounce.zig");
 const listen = @import("listen.zig");
@@ -8,6 +9,7 @@ const mysql = @import("db/mysql.zig");
 const outbox = @import("mail/outbox.zig");
 const server = @import("server.zig");
 const smtp_curl = @import("mail/smtp_curl.zig");
+const verify_curl = @import("captcha/verify_curl.zig");
 const storage = @import("storage.zig");
 const web = @import("web/ui.zig");
 const image_worker = @import("image/worker.zig");
@@ -97,14 +99,28 @@ pub fn main(init: std.process.Init) !void {
         if (queue_ready) mail_queue.deinit();
         if (curl_ready) smtp_curl.globalCleanup();
     }
-    if (cfg.mail != null) {
+    // libcurl is shared by the mail and by the captcha (3b spec, section 6.1).
+    if (cfg.mail != null or cfg.captcha != null) {
         try smtp_curl.globalInit();
         curl_ready = true;
+    }
+    if (cfg.mail != null) {
         smtp = .{ .gpa = init.gpa, .io = io, .settings = &cfg.mail.?, .site_name = cfg.site_name };
         mail_queue = try outbox.Outbox.init(init.gpa, io, smtp.deliverer(), outbox.default_capacity);
         queue_ready = true;
         try mail_queue.start();
         ui_state.mail = &mail_queue;
+    }
+
+    // The captcha of the registration and of the reset request (3b spec, section 6).
+    var captcha_http: verify_curl.Http = .{};
+    var captcha_checker: captcha.Checker = undefined;
+    if (cfg.captcha) |s| {
+        captcha_checker = .{ .settings = s, .verify = captcha_http.verifier() };
+        ui_state.captcha = &captcha_checker;
+        log.info("captcha: on ({s})", .{@tagName(s.provider)});
+        if (captcha.plainHttp(s.verify_url)) log.warn("captcha: CAPTCHA_VERIFY_URL is plain http: for tests only", .{});
+        if (cfg.mail == null) log.warn("captcha: the registration and the reset request pages exist only while mail is on (APP_URL and MAIL_HOST): there is nothing for the captcha to protect", .{});
     }
 
     // The image worker (3a spec, sections 5.1 and 5.4): on only if it does its work under its own sandbox.

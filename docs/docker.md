@@ -42,6 +42,7 @@ docker compose -f deploy/docker/compose.example.yml up -d --build
 | `TRUSTED_PROXIES` | Traefik のネットワークの Subnet(できれば Traefik のコンテナのアドレスだけ) | `docker network inspect traefik_traefik` で確認する。同じネットワークの他のコンテナ(旧 PHP など)も範囲に入るとクライアント IP を偽装できるので、広い範囲(`172.16.0.0/12` など)にしない。ここにない接続元の転送ヘッダは無視される。**値が外れていてもログインは成功する**が、Cookie から `Secure` と `__Host-` が落ち、全員が同じ接続元になる。起動後にログの `not in TRUSTED_PROXIES` を確認する |
 | `CLIENT_IP_HEADER` | 既定(`X-Forwarded-For`)。条件を満たせば `CF-Connecting-IP` | 次の「Cloudflare とクライアント IP」 |
 | `DB_HOST` | MariaDB のアドレス | 旧 PHP の `.env` と同じ |
+| `CAPTCHA_PROVIDER`、`CAPTCHA_SITE_KEY`、`CAPTCHA_SECRET_KEY` | 使うときだけ | 登録とリセットの依頼にキャプチャを付ける(`docs/ops.md` の「キャプチャ」)。コンテナから、提供元へ HTTPS(443)で出られること。イメージは変えない(libcurl は、メールで入っている) |
 
 zup のポートは、ホストに公開しない(`ports:` を書かない)。Traefik とのあいだは Docker ネットワークだけでつなぐ。
 
@@ -190,3 +191,6 @@ traefik.http.routers.zup-ui.priority=100
 | MariaDB 10.8.3 との接続 | 手元の 10.8.3 で確認済み(`mysql_native_password`、`utf8mb3_bin`。DB 結合、e2e、`scripts/docker-smoke.sh`)。本番のサーバーへの接続は未確認 |
 | PHP 7.2 とのパスワードハッシュの互換 | `php:7.2-apache`(7.2.34)と双方向で確認済み |
 | Firefox 162 での画面と配信ファイル | 確認済み。Safari は未検証 |
+| キャプチャ(reCAPTCHA v2、Turnstile、hCaptcha)のウィジェットと検証 | 各提供元の公式のテスト用キーで、headless の Chromium 159 を使い、登録とリセットの依頼を通した(ウィジェットが出る、解ける、検証が通る、CSP の違反なし、400 px の幅に収まる)。Firefox は、ページとウィジェットの表示だけ確認(解く操作と検証は未確認)。**本番のキーと、本物の課題の画面は未確認**。イメージでの起動、ウィジェットの出力、CSP は `scripts/docker-smoke.sh` で確認済み(提供元には送らない) |
+| キャプチャのトークンの長さ | テスト用キーで、reCAPTCHA が約 1700〜1750 文字、Turnstile が 21 文字、hCaptcha が 36 文字(上限 4096 に余裕)。本番のキーでの長さは未確認 |
+| キャプチャの `style-src`(reCAPTCHA、Turnstile) | 足さなくても、テスト用キーでは CSP の違反が出なかった。本物の課題の画面は未確認 |

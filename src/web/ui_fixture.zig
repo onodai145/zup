@@ -4,6 +4,7 @@ const std = @import("std");
 const http = std.http;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
+const captcha = @import("../captcha.zig");
 const Config = @import("../config.zig").Config;
 const FakeDb = @import("../fake_db.zig").FakeDb;
 const outbox = @import("../mail/outbox.zig");
@@ -217,3 +218,37 @@ pub fn wrongToken(a: Allocator, token: []const u8) ![]const u8 {
 pub fn has(hay: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, hay, needle) != null;
 }
+
+/// The policy a response carries.
+pub fn cspOf(r: ui.Response) []const u8 {
+    var buf: [ui.Response.max_headers]http.Header = undefined;
+    for (r.headers(&buf)) |h| if (std.mem.eql(u8, h.name, "content-security-policy")) return h.value;
+    unreachable;
+}
+
+/// A captcha whose provider is a function of the test: `reply` is what the call "came back with".
+/// `install` puts it in the state; the value must stay where it is from then on (the checker points into it).
+pub const FakeCaptcha = struct {
+    reply: captcha.Reply = .{ .http = .{ .status = 200, .body = "{\"success\":true}" } },
+    provider: captcha.Provider = .recaptcha,
+    /// How many times the provider was asked, and the body of the last question.
+    calls: usize = 0,
+    last_body: []const u8 = "",
+    checker: captcha.Checker = undefined,
+
+    pub fn install(self: *FakeCaptcha, fx: *Fx) void {
+        self.checker = .{
+            .settings = .{ .provider = self.provider, .site_key = "SITEKEY", .secret_key = "SECRETKEY", .verify_url = "https://verify.example.com/siteverify" },
+            .verify = .{ .ctx = self, .run = run },
+        };
+        fx.state.captcha = &self.checker;
+    }
+
+    fn run(ctx: *anyopaque, arena: Allocator, url: []const u8, body: []const u8) captcha.Reply {
+        _ = url;
+        const self: *FakeCaptcha = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        self.last_body = arena.dupe(u8, body) catch "";
+        return self.reply;
+    }
+};

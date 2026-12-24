@@ -3,12 +3,15 @@
 const std = @import("std");
 const Html = @import("html.zig").Html;
 const pages = @import("pages.zig");
+const captcha = @import("../captcha.zig");
 
 pub const RequestView = struct {
     csrf: []const u8,
     /// Shown again when the form is refused.
     email: []const u8 = "",
     message: ?pages.Message = null,
+    /// The captcha's widget, when it is on (3b spec, section 5.1).
+    captcha: ?captcha.Widget = null,
 };
 
 pub const SetView = struct {
@@ -47,7 +50,9 @@ pub fn request(arena: std.mem.Allocator, ctx: pages.Ctx, v: RequestView) pages.E
     try h.attr("value", v.csrf);
     try h.raw(">\n<label>Email\n<input type=\"email\" name=\"email\" autocomplete=\"username\" required autofocus");
     try h.attr("value", v.email);
-    try h.raw("></label>\n<button type=\"submit\">Send Reset Link</button>\n</form>\n<p><a");
+    try h.raw("></label>\n");
+    if (v.captcha) |w| try captcha.widgetHtml(&h, w);
+    try h.raw("<button type=\"submit\">Send Reset Link</button>\n</form>\n<p><a");
     try pages.path(&h, ctx, "href", "/login");
     try h.raw(">Back to the login page</a></p>\n</article>\n");
     try pages.end(&h);

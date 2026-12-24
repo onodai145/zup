@@ -3,6 +3,7 @@
 const std = @import("std");
 const Html = @import("html.zig").Html;
 const pages = @import("pages.zig");
+const captcha = @import("../captcha.zig");
 
 pub const FormView = struct {
     csrf: []const u8,
@@ -12,6 +13,8 @@ pub const FormView = struct {
     name: []const u8 = "",
     email: []const u8 = "",
     message: ?pages.Message = null,
+    /// The captcha's widget, when it is on (3b spec, section 5.1).
+    captcha: ?captcha.Widget = null,
 };
 
 pub fn form(arena: std.mem.Allocator, ctx: pages.Ctx, v: FormView) pages.Error![]const u8 {
@@ -34,6 +37,7 @@ pub fn form(arena: std.mem.Allocator, ctx: pages.Ctx, v: FormView) pages.Error![
     // The honeypot: people never see it, and a program that fills in every field does.
     try h.raw("<div class=\"hp\" aria-hidden=\"true\"><label>Leave this field empty\n");
     try h.raw("<input type=\"text\" name=\"my_name\" tabindex=\"-1\" autocomplete=\"off\"></label></div>\n");
+    if (v.captcha) |w| try captcha.widgetHtml(&h, w);
     try h.raw("<button type=\"submit\">Register</button>\n</form>\n<p><a");
     try pages.path(&h, ctx, "href", "/login");
     try h.raw(">Back to the login page</a></p>\n</article>\n");

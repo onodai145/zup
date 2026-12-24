@@ -13,7 +13,8 @@ WORK="$(mktemp -d)"
 ST="$WORK/storage"
 PID=""
 EXTRA_PID=""
-cleanup() { [ -n "$PID" ] && kill "$PID" 2>/dev/null; [ -n "$EXTRA_PID" ] && kill "$EXTRA_PID" 2>/dev/null; rm -rf "$WORK"; }
+CAPTCHA_PID=""
+cleanup() { [ -n "$PID" ] && kill "$PID" 2>/dev/null; [ -n "$EXTRA_PID" ] && kill "$EXTRA_PID" 2>/dev/null; [ -n "$CAPTCHA_PID" ] && kill "$CAPTCHA_PID" 2>/dev/null; rm -rf "$WORK"; }
 trap cleanup EXIT
 sql() { "$HERE/test-db.sh" sql "$1" 2>&1 | grep -v 'Using a password'; }
 md5() { printf '%s' "$1" | md5sum | cut -d' ' -f1; }
@@ -633,6 +634,73 @@ if "$HERE/test-mail.sh" running; then
   sql "DELETE FROM users WHERE name = 'newbie'" >/dev/null
   check "register: without the mail settings the page is not there" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/register")"
 
+  # ---- captcha (3b spec, section 10), against the fake provider ----------------------------------------------
+  if command -v python3 >/dev/null 2>&1; then
+    check "captcha: off by default, the registration page has no widget" "0" "$(printf '%s' "$GPAGE" | grep -c 'data-sitekey')"
+    python3 -I "$HERE/fake-siteverify.py" 18091 >/dev/null 2>&1 &
+    CAPTCHA_PID=$!
+    i=0
+    until curl -s -m 1 -o /dev/null -d 'secret=x&response=x' http://127.0.0.1:18091/siteverify; do
+      i=$((i + 1)); [ "$i" -gt 50 ] && break; sleep 0.1
+    done
+    "$HERE/test-mail.sh" reset
+    start_extra 18090 UI_BASE_PATH=/c APP_URL=https://app.example.com MAIL_HOST=127.0.0.1 MAIL_PORT=11025 MAIL_ENCRYPTION=null MAIL_FROM=noreply@example.com OWNER_EMAIL=owner@example.com REQUIRE_USER_APPROVAL=true REQUIRE_EMAIL_VERIFICATION=true CAPTCHA_PROVIDER=turnstile CAPTCHA_SITE_KEY=e2e-site CAPTCHA_SECRET_KEY=test-secret CAPTCHA_VERIFY_URL=http://127.0.0.1:18091/siteverify
+    K="http://127.0.0.1:18090/c"
+    KV="$WORK/cap-visitor"
+    KPAGE=$(curl -s -m 5 -c "$KV" -D "$WORK/cap-head" -H "$H" "$K/register")
+    KTK=$(printf '%s' "$KPAGE" | token_of)
+    KTIME=$(printf '%s' "$KPAGE" | sed -n 's/.*name="my_time" value="\([^"]*\)".*/\1/p' | head -1)
+    check_contains "captcha: the log says it is on" "captcha: on (turnstile)" "$(cat "$WORK/server-18090.log")"
+    check_contains "captcha: and warns about the plain http URL" "CAPTCHA_VERIFY_URL is plain http" "$(cat "$WORK/server-18090.log")"
+    check_contains "captcha: the registration page has the widget" 'class="cf-turnstile" data-sitekey="e2e-site"' "$KPAGE"
+    check_contains "captcha: and the script of the provider" 'src="https://challenges.cloudflare.com/turnstile/v0/api.js"' "$KPAGE"
+    check_contains "captcha: and the policy of the page lets the provider in" "frame-src https://challenges.cloudflare.com" "$(tr -d '\r' < "$WORK/cap-head")"
+    check "captcha: the login page keeps the usual policy" "0" "$(curl -s -m 5 -D - -o /dev/null -H "$H" "$K/login" | grep -ci 'challenges.cloudflare.com')"
+    sleep 6
+    cap_reg() { # name email token ('-': none)
+      if [ "$3" = "-" ]; then KT=""; else KT="--data-urlencode cf-turnstile-response=$3"; fi
+      # shellcheck disable=SC2086
+      curl -s -m 20 -b "$KV" -o "$WORK/cap-body" -w '%{http_code} %{redirect_url}' -H "$H" \
+        --data-urlencode "csrf=$KTK" --data-urlencode "my_time=$KTIME" --data-urlencode "name=$1" --data-urlencode "email=$2" \
+        --data-urlencode 'password=battery staple' --data-urlencode 'password_confirmation=battery staple' --data-urlencode 'my_name=' $KT \
+        "$K/register" | sed 's|http://[^/]*||'
+    }
+    check "captcha: a post without a token is refused" "422 " "$(cap_reg capnew capnew@example.com -)"
+    check_contains "captcha: with the fixed text" "A valid captcha is required." "$(cat "$WORK/cap-body")"
+    check "captcha: a refused token is refused" "422 " "$(cap_reg capnew capnew@example.com bad)"
+    check "captcha: a provider that fails is a 503" "503 " "$(cap_reg capnew capnew@example.com error500)"
+    check_contains "captcha: and the page says so" "The captcha could not be checked" "$(cat "$WORK/cap-body")"
+    check "captcha: nothing was made" "0" "$(sql "SELECT COUNT(*) FROM users WHERE name = 'capnew'" | tail -1)"
+    check "captcha: a good token goes through" "303 /c/login?msg=registered_confirm" "$(cap_reg capnew capnew@example.com good)"
+    check "captcha: and the account waits, as without a captcha" "0 0" "$(sql "SELECT CONCAT(confirmed, ' ', enabled) FROM users WHERE name = 'capnew'" | tail -1)"
+    sql "DELETE FROM users WHERE name = 'capnew'" >/dev/null
+    KRV="$WORK/cap-reset"
+    KRPAGE=$(curl -s -m 5 -c "$KRV" -H "$H" "$K/password/email")
+    KRTK=$(printf '%s' "$KRPAGE" | token_of)
+    check_contains "captcha: the reset request page has the widget" 'class="cf-turnstile" data-sitekey="e2e-site"' "$KRPAGE"
+    cap_reset() { # email token ('-': none)
+      if [ "$2" = "-" ]; then KT=""; else KT="--data-urlencode cf-turnstile-response=$2"; fi
+      # shellcheck disable=SC2086
+      curl -s -m 20 -b "$KRV" -o /dev/null -w '%{http_code} %{redirect_url}' -H "$H" --data-urlencode "csrf=$KRTK" --data-urlencode "email=$1" $KT "$K/password/email" | sed 's|http://[^/]*||'
+    }
+    sleep 1; "$HERE/test-mail.sh" reset # what the registrations above sent is not what is looked for
+    check "captcha: a reset request without a token is refused" "422 " "$(cap_reset mailer@example.com -)"
+    check "captcha: and with a refused token" "422 " "$(cap_reset mailer@example.com bad)"
+    check "captcha: and while the provider fails it is a 503" "503 " "$(cap_reset mailer@example.com error500)"
+    sleep 1
+    check "captcha: no mail went after the 422s and the 503" "" "$("$HERE/test-mail.sh" latest)"
+    check "captcha: a good token goes through" "303 /c/login?msg=reset_sent" "$(cap_reset mailer@example.com good)"
+    MAILJ=""; i=0
+    while [ -z "$MAILJ" ] && [ "$i" -lt 50 ]; do MAILJ=$("$HERE/test-mail.sh" latest); i=$((i + 1)); [ -z "$MAILJ" ] && sleep 0.1; done
+    check "captcha: and the link for the account is mailed" "mailer@example.com" "$(printf '%s' "$MAILJ" | jq -r '.To[0].Address')"
+    stop_extra
+    kill "$CAPTCHA_PID" 2>/dev/null; CAPTCHA_PID=""
+    "$HERE/test-mail.sh" reset
+    check "captcha: a provider without keys stops the start" "1" "$(env DB_CONNECTION=mysql DB_DATABASE=upste DB_USERNAME=zup STORAGE_PATH="$ST" CAPTCHA_PROVIDER=turnstile "$BIN" 2>&1 | grep -c 'invalid configuration: MissingSetting')"
+    check "captcha: an unknown provider stops the start" "1" "$(env DB_CONNECTION=mysql DB_DATABASE=upste DB_USERNAME=zup STORAGE_PATH="$ST" CAPTCHA_PROVIDER=nope CAPTCHA_SITE_KEY=a CAPTCHA_SECRET_KEY=b "$BIN" 2>&1 | grep -c 'invalid configuration: InvalidSetting')"
+  else
+    echo "skip - captcha: python3 is not installed"
+  fi
   # One of the two settings alone stops the start.
   check "mail: APP_URL without MAIL_HOST is refused" "1" "$(env DB_CONNECTION=mysql DB_DATABASE=upste DB_USERNAME=zup STORAGE_PATH="$ST" APP_URL=https://app.example.com "$BIN" 2>&1 | grep -c 'invalid configuration: MailSettingIncomplete')"
   sql "DELETE FROM users WHERE id = 90" >/dev/null
