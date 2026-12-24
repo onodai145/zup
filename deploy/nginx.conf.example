@@ -1,6 +1,6 @@
-# nginx in front of zup. Two hosts, as in uPste:
-#   u.example.com  the application (zup handles /api/upload; the PHP app keeps the rest until stage 2)
-#   a.example.com  uploaded files, a separate origin on purpose (spec section 10, item 7)
+# nginx in front of zup, replacing uPste's PHP application (docs/cutover.md). Two hosts, as in uPste:
+#   a.example.com  zup: uploaded files and the web UI. It must be the host of UPLOAD_URL (zup answers 404 elsewhere).
+#   u.example.com  the old application host: uploads still post here, everything else goes to a.example.com
 
 limit_req_zone $binary_remote_addr zone=zup_api:10m rate=5r/s;
 limit_conn_zone $binary_remote_addr zone=zup_conn:10m;   # zup has no connection cap of its own
@@ -27,15 +27,14 @@ server {
     http2 on;
     server_name u.example.com;
     # ssl_certificate / ssl_certificate_key ...
-
-    # PER_UPLOAD_LIMIT (20 MB) plus multipart framing.
-    client_max_body_size 21m;
     client_header_timeout 10s;
     client_body_timeout 30s;
 
     location = /api/upload {
         limit_req zone=zup_api burst=20 nodelay;
         limit_conn zup_conn 10;
+        # PER_UPLOAD_LIMIT (20 MB) plus multipart framing.
+        client_max_body_size 21m;
         proxy_pass http://zup;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
@@ -47,9 +46,9 @@ server {
         proxy_read_timeout 60s;
     }
 
-    # Everything else stays with the PHP application. The Web UI of zup (stage 2) is reached at /z while the
-    # PHP pages are in use, and moves to the root at the final cutover (see the end of the files host below).
-    # include your existing uPste php-fpm locations here.
+    location / {
+        return 302 https://a.example.com$request_uri;
+    }
 }
 
 server {
@@ -57,6 +56,8 @@ server {
     http2 on;
     server_name a.example.com;
     # ssl_certificate / ssl_certificate_key ...
+    client_header_timeout 10s;
+    client_body_timeout 30s;
 
     include mime.types;
     # Never let the browser run uploaded markup or scripts: same list as uPste's nginx.conf.example.
@@ -70,66 +71,65 @@ server {
         text/plain xhtml xht mml svgz atom rss kml xspf xsl xslt;
     }
 
-    gzip on;
-    expires modified +1h;
-
-    # nginx keeps only a few headers (Content-Type, Content-Disposition, ...) from an
-    # X-Accel-Redirect response, so the security headers must be set here.
-    add_header X-Content-Type-Options nosniff always;
-    add_header Content-Security-Policy $zup_csp always;
-
     # SENDFILE_METHOD=x-accel: zup answers with X-Accel-Redirect: /uploads/<md5>/<md5>/<name>
     location /uploads/ {
         internal;
         alias /srv/upste/storage/app/uploads/;
+        # Files only: the pages of the web UI are not compressed or cached here.
+        gzip on;
+        expires modified +1h;
+        # nginx keeps only a few headers (Content-Type, Content-Disposition, ...) from an X-Accel-Redirect response,
+        # so the security headers of files are set here. Only here: on the server level, "sandbox" would also land on
+        # the pages of the web UI and stop their forms.
+        add_header X-Content-Type-Options nosniff always;
+        add_header Content-Security-Policy $zup_csp always;
+    }
+
+    location = /robots.txt {
+        return 200 "User-agent: *\nDisallow: /a\nDisallow: /u\n";
     }
 
     location = / {
-        return 302 https://u.example.com;
+        limit_conn zup_conn 30;
+        proxy_pass http://zup;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        # Overwrite, never append: zup trusts the first element.
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    # ---- Final cutover: the Web UI at the root of this host (docs/cutover.md, section 8) ----------------
-    # The UI is served on the host of UPLOAD_URL (zup answers it only there), so in this two-host layout the
-    # login moves to the files host. The protections above (text/plain, nosniff, sandbox) are then required.
-    # Replace the `location = /` above (the redirect) with the first block, and add the other two.
-    #
-    # location = / {
-    #     limit_conn zup_conn 30;
-    #     proxy_pass http://zup;
-    #     proxy_http_version 1.1;
-    #     proxy_set_header Connection "";
-    #     proxy_set_header Host $host;
-    #     proxy_set_header X-Forwarded-For $remote_addr;
-    #     proxy_set_header X-Forwarded-Proto $scheme;
-    # }
-    #
-    # # The pages (they post forms, so `limit_except` of `location /` below must not apply).
-    # location ~ ^/(login|logout|register|password|u|a|assets)(/|$) {
-    #     limit_conn zup_conn 30;
-    #     client_max_body_size 1m;
-    #     proxy_pass http://zup;
-    #     proxy_http_version 1.1;
-    #     proxy_set_header Connection "";
-    #     proxy_set_header Host $host;
-    #     proxy_set_header X-Forwarded-For $remote_addr;
-    #     proxy_set_header X-Forwarded-Proto $scheme;
-    # }
-    #
-    # # The upload form of the account page posts to /api/upload on this host.
-    # location = /api/upload {
-    #     limit_req zone=zup_api burst=20 nodelay;
-    #     limit_conn zup_conn 10;
-    #     client_max_body_size 21m;
-    #     proxy_pass http://zup;
-    #     proxy_http_version 1.1;
-    #     proxy_set_header Connection "";
-    #     proxy_set_header Host $host;
-    #     proxy_set_header X-Forwarded-For $remote_addr;
-    #     proxy_set_header X-Forwarded-Proto $scheme;
-    #     proxy_request_buffering on;
-    #     proxy_read_timeout 60s;
-    # }
+    # The pages of the web UI (they post forms, so the `limit_except` of `location /` must not apply).
+    location ~ ^/(login|logout|register|password|u|a|assets)(/|$) {
+        limit_conn zup_conn 30;
+        proxy_pass http://zup;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        # Overwrite, never append: zup trusts the first element.
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
 
+    # The upload form of the account page and API clients of this host post here.
+    location = /api/upload {
+        limit_req zone=zup_api burst=20 nodelay;
+        limit_conn zup_conn 10;
+        # PER_UPLOAD_LIMIT (20 MB) plus multipart framing.
+        client_max_body_size 21m;
+        proxy_pass http://zup;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        # Overwrite, never append: zup trusts the first element.
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_request_buffering on;   # slow clients are absorbed here, zup only sees complete bodies
+        proxy_read_timeout 60s;
+    }
+
+    # Uploaded files.
     location / {
         limit_conn zup_conn 30;
         limit_except GET HEAD { deny all; }
@@ -137,13 +137,8 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $host;
+        # Overwrite, never append: zup trusts the first element.
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
-    }
-
-    location = /robots.txt {
-        allow all;
-        log_not_found off;
-        access_log off;
     }
 }

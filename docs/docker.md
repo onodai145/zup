@@ -7,8 +7,7 @@
 
 ```
 クライアント → Cloudflare → Traefik → zup(コンテナ。Traefik と同じ Docker ネットワーク)
-                                    └→ 旧 uPste(PHP、Apache のコンテナ。第1段階の並行運用のあいだ)
-zup と旧 PHP は、同じ NFS のエクスポートを同じ中身で見る(zup は `STORAGE_PATH`、PHP は `storage/app`)
+zup は、旧 uPste(PHP)が使っていた NFS のエクスポートを、同じ中身で使う(zup は `STORAGE_PATH`、PHP は `storage/app`)
 DB は別ホストの MariaDB。nginx はないので、zup が `SENDFILE_METHOD=null` でファイルを直接配信する
 ```
 
@@ -46,20 +45,15 @@ docker compose -f deploy/docker/compose.example.yml up -d --build
 
 zup のポートは、ホストに公開しない(`ports:` を書かない)。Traefik とのあいだは Docker ネットワークだけでつなぐ。
 
-## ルーティング(単一ドメイン)
+## ルーティング
 
-URL を変えられないので、旧 PHP と同じドメインで振り分ける。zup が受けるのは次の2つだけ。
+zup は、ホスト全体を受ける(画面、管理画面、API、ファイル配信)。compose の例のルーターは、`Host` の条件だけで `priority=100`。
 
-- `POST /api/upload`
-- 拡張子を含む1階層のパス(`^/[A-Za-z0-9]+\.[A-Za-z0-9.]+$`)。zup が作る名前は必ず拡張子を持つので、`/login` などと衝突しない。
+- 旧 PHP のコンテナの `Host` のルーターが残っていても、zup が優先される。zup を止めると、旧 PHP に戻る(`docs/cutover.md`)。
+- zup は、`UPLOAD_URL` のホスト以外では、`POST /api/upload` のほかは 404 を返す。ルーターのホストと `UPLOAD_URL` を揃える。
+- 旧 PHP の `public/` の静的ファイル(`/favicon.ico`、`/robots.txt`)は、zup は配らない。要る場合は、zup より高い `priority` のルーターで、別に配る。
 
-compose の例は、この条件を zup のルーター(`priority=100`)に書いている。残りは、これまでの PHP のルーターが受ける。
-
-- **拡張子つきの1階層のパスを PHP が返しているもの**(`/robots.txt`、`/favicon.ico` など)は、zup のルーターに取られる。
-  旧 PHP の `public/` を確認し(`ls public | grep '\.'`)、該当するものは、zup より高い `priority` を持つ別のルーターで PHP に振る。
-- 切り替え前に、既存の名前に拡張子のないものがないか確認する(`docs/cutover.md` の事前確認)。
-
-**利用環境の Traefik の版は確認していない。** `PathRegexp`、`priority`、ラベルの書式は、使っている版の公式ドキュメントで確認する。
+**利用環境の Traefik の版は確認していない。** `priority` とラベルの書式は、使っている版の公式ドキュメントで確認する。
 compose の例は、Traefik v3.7 で確認した(範囲は次の節の末尾)。
 
 ## Traefik 側で補うもの(nginx が担っていた守り)
@@ -77,7 +71,9 @@ zup は、タイムアウトと同時接続数の上限を持たない(コア仕
 - ログインのレート制限(接続元ごと。`docs/ops.md` の「Web UI」)。**`TRUSTED_PROXIES` に Traefik のネットワークを正しく指定する**こと。漏れると全員が同じ接続元になる。
 
 **ミドルウェアの名前、オプション、既定値は、Traefik の版で異なる。** 版を確認して、公式ドキュメントから設定する。
-確認済みなのは、`compose.example.yml` のルーターだけ(Traefik v3.7 の Docker プロバイダにラベルを変えずに読ませ、振り分け、zup が付けるヘッダ、`__Host-` の Cookie、偽装した `X-Forwarded-For` でログイン制限を回避できないことを確認した。2026-12-20。他の版、証明書の設定、上のミドルウェアは未検証)。
+確認済みなのは、`compose.example.yml` のルーターだけ。証明書の設定と、上のミドルウェアは未検証。
+- 2026-12-24、Traefik v3.7 の Docker プロバイダ(TLS は自己署名)に、ラベルを変えずに読ませた(ネットワーク名だけ替え、zup と旧 PHP は代わりの応答サーバー)。全経路と `POST /api/upload` が zup に届き、zup を止めると旧 PHP に戻り、起動し直すと zup に戻った。
+- 2026-12-20、実物の zup で、zup が付けるヘッダ、`__Host-` の Cookie、偽装した `X-Forwarded-For` でログイン制限を回避できないことを確認した(当時のルーターの規則で)。
 
 ## Cloudflare とクライアント IP
 
@@ -131,39 +127,12 @@ GRANT UPDATE (remember_token) ON upste.users TO 'zup'@'<Docker ホストのア�
 
 - 既存の `upste` ユーザー(旧 PHP 用)を流用してもつながるが、権限が広いので、専用ユーザーを勧める。
 
-## Web UI の振り分け(2a〜2d。Traefik の書式は版に依存する。v3.7 で確認)
+## Web UI
 
-共存の間は `UI_BASE_PATH=/z`(`docs/ops.md` の「Web UI」)。zup のルーターとは別に、画面用のルーターを足す(`deploy/docker/compose.example.yml` に例):
+画面は `/` にある(`UI_BASE_PATH` は空)。画面とファイルは同じホストになるので、`docs/ops.md` の「Web UI」の守りを必ず入れる。
 
-```
-traefik.http.routers.zup-ui.rule=Host(`files.example.com`) && (PathPrefix(`/z/`) || Path(`/z`))
-traefik.http.routers.zup-ui.priority=100
-```
-
-- 画面の `/z/...` は、2階層以上のパス(と、拡張子を持たない `/z`)なので、ファイルの URL(拡張子を含む1階層)とは衝突しない。
 - セッションの Cookie は `Path=/` で、ファイルの URL にも付く(所有者の閲覧を数えないため)。
-- 画面は、ファイルと同じホストにある。配信ファイルを画面と同じオリジンで実行されないように、`docs/ops.md` の「Web UI」の守りを必ず入れる。
-- ログインの制限は、zup が持つ(接続元ごとと、メールと接続元の組ごと。`docs/ops.md`)。Cloudflare の背後では、`CLIENT_IP_HEADER` の設定がないと接続元がエッジの IP になる(下の「Cloudflare とクライアント IP」)。Cloudflare のレート制限(ルール)の併用は任意(**未検証**)。
-
-### 最終の切り替え(`UI_BASE_PATH` を空にした後。手順は `docs/cutover.md` の第 8 節)
-
-画面の入口を `/` に移すときは、`zup-ui` の規則を、次に替える(`/z` の経路は外す):
-
-```
-traefik.http.routers.zup-ui.rule=Host(`files.example.com`) && PathRegexp(`^/((login|logout|register|u|a)(/.*)?|password/.*|assets/.*)?$$`)
-traefik.http.routers.zup-ui.priority=100
-```
-
-- `$$` は、compose のラベルでの `$`(コンテナには `$` が入る。`docker inspect` で確かめた。`docker compose config` の出力は `$$` のままで、確認にならない)。
-- zup に振るのは、`/`、`/login`、`/logout`、`/register…`、`/password/…`、`/u…`、`/a…`、`/assets/…`。`/loginx`、`/about`、`/api/other` のような近い名前は、旧 PHP に残る。ファイルの URL(拡張子を持つ1階層)と、`POST /api/upload` は、これまでの `zup` ルーターのまま。
-- **確かめたこと(2026-12-23)**: Traefik v3.7 のファイルプロバイダで、この規則(ホストは `files.localhost`)と、上の `zup` ルーターの規則、優先度 1 の「それ以外は PHP」のルーターを置き、`/`、`/login`、`/logout`、`/register`、`/register/verify/…`、`/password/…`、`/assets/…`、`/u…`、`/a…`、`/file.png`、`POST /api/upload` が zup に、`/loginx`、`/user`、`/about`、`/administrator`、`/ab`、`/api/other`、`/uploads/x`、`/noext`、`/z/login`、`/passwordx` が PHP に届いた。
-  **未検証**: Docker プロバイダでこのラベルを読ませること(ラベルの値が `$` になることは確かめた)、利用環境の Traefik の版、TLS を通した経路。
-
-## Redis(旧 PHP のキャッシュ)
-
-旧 PHP は、`uploads_size:{id}` などの集計を `Cache::rememberForever` で持つ。zup はこれを無効化できない。
-アップロードだけでなく、zup の画面での削除も、旧 PHP の件数と使用量には反映されない(容量の上限がある場合、削除した分も使用中と数えられる)。管理画面の BAN と、ユーザーの削除も、旧 PHP が持つユーザー数と、ユーザーごとの件数には反映されない。
-並行運用のあいだ、旧 PHP の `CACHE_DRIVER` を `array` にするか、Redis のそのキーを消す(`docs/cutover.md` の第2節)。
+- ログインの制限は、zup が持つ(`docs/ops.md`)。Cloudflare の背後では、`CLIENT_IP_HEADER` の設定がないと接続元がエッジの IP になる(上の「Cloudflare とクライアント IP」)。Cloudflare のレート制限(ルール)の併用は任意(**未検証**)。
 
 ## NFS
 
@@ -188,9 +157,8 @@ compose の例では、`build:` の代わりに `image:` を書く(例の中の�
 | 非 root・読み取り専用・`cap_drop: ALL`・`init` での動作、アップロードと配信、`docker stop` の速さ | 検証済み(同上) |
 | 信頼リストによる転送ヘッダの扱い | 単体テストと `scripts/e2e.sh` で検証済み |
 | linux/arm64 | 未検証 |
-| Traefik での振り分けと優先度 | v3.7 の Docker プロバイダで、compose の例を確認済み。利用環境の版は未確認 |
+| Traefik での振り分けと優先度、zup を止めて旧 PHP に戻ること | v3.7 の Docker プロバイダで、compose の例を確認済み。利用環境の版と、本物の証明書は未確認 |
 | Traefik のミドルウェア | 未検証 |
-| 最終の切り替えの規則 | v3.7 のファイルプロバイダで、振り分けを確認済み。Docker プロバイダのラベルと TLS は未検証 |
 | `CF-Connecting-IP` の上書き | ドキュメントに明記なし。実機で未確認 |
 | NFS 上の `rename`、`mtime`、UID | 実機で未確認 |
 | Docker の NAT 越しの MariaDB から見た接続元 | 実機で未確認 |

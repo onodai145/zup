@@ -27,22 +27,14 @@ services:
     labels:
       - traefik.enable=true
       - traefik.docker.network=traefik_traefik
-      # Single domain: zup takes the upload API and one-segment names with an extension; PHP keeps the rest.
-      - traefik.http.routers.zup.rule=Host(`files.example.com`) && ((Method(`POST`) && Path(`/api/upload`)) || PathRegexp(`^/[A-Za-z0-9]+\.[A-Za-z0-9.]+$$`))
+      # zup takes the whole host. The priority is above a plain Host rule, so while the old PHP container still has its
+      # router, starting zup moves the traffic here and stopping zup gives it back (docs/cutover.md).
+      - traefik.http.routers.zup.rule=Host(`files.example.com`)
       - traefik.http.routers.zup.priority=100
       - traefik.http.routers.zup.entrypoints=websecure
       - traefik.http.routers.zup.tls=true
       - traefik.http.routers.zup.service=zup
       - traefik.http.services.zup.loadbalancer.server.port=8080
-      # Web UI (2a), while UI_BASE_PATH=/z: /z/... and /z go to zup, everything else of the UI stays with PHP.
-      - traefik.http.routers.zup-ui.rule=Host(`files.example.com`) && (PathPrefix(`/z/`) || Path(`/z`))
-      - traefik.http.routers.zup-ui.priority=100
-      - traefik.http.routers.zup-ui.entrypoints=websecure
-      - traefik.http.routers.zup-ui.tls=true
-      - traefik.http.routers.zup-ui.service=zup
-      # Final cutover (docs/cutover.md, section 8; UI_BASE_PATH empty): replace the zup-ui rule above with
-      #   Host(`files.example.com`) && PathRegexp(`^/((login|logout|register|u|a)(/.*)?|password/.*|assets/.*)?$$`)
-      # (`$$` is how compose writes a `$`). Everything else, such as /loginx or /about, stays with PHP.
 
 networks:
   traefik:
