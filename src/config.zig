@@ -6,6 +6,7 @@ const names = @import("names.zig");
 const proxy = @import("proxy.zig");
 const mail_message = @import("mail/message.zig");
 const mail_settings = @import("mail/settings.zig");
+const captcha = @import("captcha.zig");
 
 pub const Sendfile = enum { none, x_accel, x_sendfile };
 
@@ -60,6 +61,8 @@ pub const Config = struct {
     app_url: []const u8 = "",
     /// The mail server (spec 2d, section 3); null when `APP_URL` and `MAIL_HOST` are both unset: mail is off.
     mail: ?mail_settings.Settings = null,
+    /// The captcha of the registration and of the reset request (3b spec, section 3); null: off.
+    captcha: ?captcha.Settings = null,
 };
 
 pub const Error = error{ MissingSetting, InvalidSetting, UnsupportedDb, MailSettingIncomplete, OutOfMemory };
@@ -132,6 +135,14 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
     };
     const irc_channel = try parseOptionalText(arena, lookup.get("IRC_CHANNEL"), 100);
     const irc_server = try parseOptionalText(arena, lookup.get("IRC_SERVER"), 255);
+    const captcha_settings = try captcha.parse(arena, .{
+        .provider = setValue(lookup.get("CAPTCHA_PROVIDER")),
+        .site_key = setValue(lookup.get("CAPTCHA_SITE_KEY")),
+        .secret_key = setValue(lookup.get("CAPTCHA_SECRET_KEY")),
+        .verify_url = setValue(lookup.get("CAPTCHA_VERIFY_URL")),
+        .legacy_public = setValue(lookup.get("RECAPTCHA_PUBLIC_KEY")),
+        .legacy_private = setValue(lookup.get("RECAPTCHA_PRIVATE_KEY")),
+    });
 
     return .{
         .db_host = try arena.dupe(u8, lookup.get("DB_HOST") orelse "localhost"),
@@ -167,6 +178,7 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
         .irc_server = irc_server,
         .app_url = mail.app_url,
         .mail = mail.settings,
+        .captcha = captcha_settings,
     };
 }
 
@@ -457,6 +469,38 @@ test "UI settings: defaults, and bounds" {
     try std.testing.expectError(error.InvalidSetting, loadWith(arena, "SESSION_LIFETIME=0\n"));
     try std.testing.expectError(error.InvalidSetting, loadWith(arena, "SESSION_LIFETIME=1441\n"));
     try std.testing.expectError(error.InvalidSetting, loadWith(arena, "SITE_NAME=\n"));
+}
+
+test "captcha settings: off by default, the three providers, uPste's key names, a mistake stops the start" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expect((try loadWith(arena, "")).captcha == null);
+    // empty and Laravel's spellings of nothing count as unset
+    try std.testing.expect((try loadWith(arena, "CAPTCHA_PROVIDER=null\nCAPTCHA_SITE_KEY=\n")).captcha == null);
+    try std.testing.expect((try loadWith(arena, "CAPTCHA_PROVIDER=none\nCAPTCHA_SITE_KEY=a\nCAPTCHA_SECRET_KEY=b\n")).captcha == null);
+
+    const t = (try loadWith(arena, "CAPTCHA_PROVIDER=Turnstile\nCAPTCHA_SITE_KEY=site\nCAPTCHA_SECRET_KEY=secret\n")).captcha.?;
+    try std.testing.expectEqual(captcha.Provider.turnstile, t.provider);
+    try std.testing.expectEqualStrings("site", t.site_key);
+    try std.testing.expectEqualStrings("secret", t.secret_key);
+    try std.testing.expectEqualStrings("https://challenges.cloudflare.com/turnstile/v0/siteverify", t.verify_url);
+    const u = (try loadWith(arena, "CAPTCHA_PROVIDER=hcaptcha\nCAPTCHA_SITE_KEY=a\nCAPTCHA_SECRET_KEY=b\nCAPTCHA_VERIFY_URL=http://127.0.0.1:11080/siteverify\n")).captcha.?;
+    try std.testing.expectEqualStrings("http://127.0.0.1:11080/siteverify", u.verify_url);
+
+    // uPste's names: both, and only while CAPTCHA_PROVIDER says nothing
+    const old = (try loadWith(arena, "RECAPTCHA_PUBLIC_KEY=pub\nRECAPTCHA_PRIVATE_KEY=priv\n")).captcha.?;
+    try std.testing.expectEqual(captcha.Provider.recaptcha, old.provider);
+    try std.testing.expectEqualStrings("pub", old.site_key);
+    try std.testing.expectEqualStrings("priv", old.secret_key);
+    // "Set either to null to disable recaptcha" (uPste's .env.example)
+    try std.testing.expect((try loadWith(arena, "RECAPTCHA_PUBLIC_KEY=pub\nRECAPTCHA_PRIVATE_KEY=null\n")).captcha == null);
+    try std.testing.expect((try loadWith(arena, "RECAPTCHA_PUBLIC_KEY=pub\n")).captcha == null);
+
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "CAPTCHA_PROVIDER=captcha\nCAPTCHA_SITE_KEY=a\nCAPTCHA_SECRET_KEY=b\n"));
+    try std.testing.expectError(error.MissingSetting, loadWith(arena, "CAPTCHA_PROVIDER=hcaptcha\nCAPTCHA_SITE_KEY=a\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "CAPTCHA_PROVIDER=hcaptcha\nCAPTCHA_SITE_KEY=a\nCAPTCHA_SECRET_KEY=b\nCAPTCHA_VERIFY_URL=ftp://x\n"));
 }
 
 test "mail settings: off by default, on with APP_URL and MAIL_HOST together" {
