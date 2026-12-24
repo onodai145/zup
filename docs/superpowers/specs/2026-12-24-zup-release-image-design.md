@@ -92,7 +92,7 @@
    - 実装のときの変更: `actions/attest-sbom` は非推奨になっていたので、どちらも `actions/attest` にした。storage record は作らない(組織のリポジトリだけの機能で、権限が増える)。
 5. 自分で検証する: `gh attestation verify oci://ghcr.io/onodai145/zup@<digest> --repo onodai145/zup`。両方のアーキテクチャが index に入っていること(`imagetools inspect`)。
 6. 版のタグを付ける(`imagetools create -t 0.1.0 -t 0.1 -t latest ghcr.io/…@<digest>`。`latest` と `MAJOR.MINOR` は、第 5 節の規則のとき)。これが、公開の瞬間。
-7. GitHub Release を作る(`gh release create v0.1.0 --generate-notes`。プレリリースなら `--prerelease`。ノートの末尾に、イメージの取得と検証のコマンドを書く)。
+7. GitHub Release を作る(`gh release create v0.1.0 --generate-notes`。プレリリースなら `--prerelease`。Release の "Latest" は、イメージの `latest` を付けるときだけ `--latest`、それ以外は `--latest=false`。ノートの末尾に、イメージの取得と検証のコマンドを書く)。
 - ラベル(OCI 標準)は、`docker/metadata-action` で作り、`image` ジョブのビルドで付ける: `org.opencontainers.image.source`(リポジトリ)、`revision`(コミット)、`version`、`created`、`licenses`(`AGPL-3.0-only` か `-or-later` かは、`LICENSE` と、各ファイルの表記を見て、計画で決める)。
 - 権限: このジョブだけ `packages: write`、`attestations: write`、`id-token: write`、`contents: write`。
 
@@ -108,7 +108,7 @@
 - 起動は、タグの push だけ。`pull_request_target` と、`workflow_dispatch` は使わない。シークレットは `GITHUB_TOKEN` だけ(追加の登録は要らない)。
 - `permissions` の既定は `contents: read`。書き込み権限は、第 6 節と第 7 節のジョブにだけ与える。
 - 第三者のアクションは、`ci.yml` と同じく、コミットの SHA で固定し、コメントに版を書く。使うもの: `actions/checkout`、`docker/setup-buildx-action`、`docker/login-action`、`docker/build-push-action`、`docker/metadata-action`、`actions/upload-artifact`、`actions/download-artifact`、`actions/attest`、`anchore/sbom-action`、`jdx/mise-action`(`ci.yml` が使っているもの)。SHA は、実装のときに、各リポジトリのタグから、`gh api` で引く(推測で書かない)。
-- `concurrency: release-${{ github.ref }}`(キャンセルしない)。
+- `concurrency: release`(全タグで 1 つ。キャンセルしない)。タグごとに分けると、別の版の公開が並行して、`latest` を取り合う(実装後のレビューで変更)。
 - タグの保護(**あなたの側の作業。おすすめ**): `v*` のタグに ruleset をかけ、作成できる人を絞る。書き込み権限を持つ人が、勝手に公開できないようにする。
 - ghcr.io のタグは、上書きできる。だから、本番は digest(`@sha256:…`)か、完全な版(`0.1.0`)で固定することを、文書に書く。`0.1` と `latest` は、動くタグ。
 - イメージの中身(非 root、読み取り専用のルート、`cap_drop`、`init`)は、`docker-smoke.sh` が、これまでどおり確かめる。

@@ -29,6 +29,8 @@ gh attestation verify oci://ghcr.io/onodai145/zup:0.1.0 --repo onodai145/zup
 3. GitHub の Actions の `release` を見る。`check` → `tests` → `image (amd64)` と `image (arm64)` → `publish` の順に進む。
 4. 終わると、GitHub Release ができ、イメージに版のタグが付く。
 
+**タグは 1 本ずつ push する**。公開は、タグが違っても、1 つずつ順に動く。実行中のほかに待てる実行は 1 本だけで、3 本目を push すると、待っていた実行は取り消される。
+
 タグの規則: `v` + `MAJOR.MINOR.PATCH`(プレリリースは `-rc.1` のように、`.` 区切りの英数字)。`v1.2`、`1.2.3`、`v1.2.3+build` は断る。タグのコミットは、`main` の履歴にあること。`.version` とタグが違うと、止まる。同じ版のタグがレジストリにあっても止まる(公開した版は書き換えない)。
 
 ## 失敗したとき
@@ -43,7 +45,7 @@ gh attestation verify oci://ghcr.io/onodai145/zup:0.1.0 --repo onodai145/zup
   `image` が push した、タグのない digest がレジストリに残ることがある。害はなく、手では消さなくてよい。
 - `publish` の、版のタグを付けるより前で失敗: 版のタグは付いていない。同じ実行を、GitHub の画面から再実行してよい(仮のタグ `sha-<コミット>` を上書きするだけ)。
 - 版のタグを付けたあとで失敗(Release の作成など): 再実行は「同じ版がある」で止まる。足りないものだけを手で直す。
-  - Release がなければ: `gh release create v0.1.0 --verify-tag --generate-notes`(プレリリースなら `--prerelease`)。
+  - Release がなければ: `gh release create v0.1.0 --verify-tag --generate-notes`(プレリリースなら `--prerelease`。そのイメージに `latest` が付いていなければ `--latest=false`)。
   - イメージに問題があれば: 版のタグを、パッケージの画面で消し、**新しい版**で出し直す。公開した版は、書き換えない。
 - 公開した版に問題が見つかったとき: その版は消さず、直した次の版を出す。`latest` は、次の安定版で動く。
 
