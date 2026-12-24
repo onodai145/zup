@@ -575,6 +575,18 @@ pub fn Ui(comptime Db: type) type {
             };
         }
 
+        /// The widget of the captcha for a page that carries it; null while the captcha is off (3b spec, section 5.1).
+        pub fn captchaWidget(self: Self) ?captcha.Widget {
+            const checker = self.state.captcha orelse return null;
+            return checker.widget();
+        }
+
+        /// What the policy of such a page is made from (3b spec, section 5.2).
+        pub fn captchaProvider(self: Self) ?captcha.Provider {
+            const checker = self.state.captcha orelse return null;
+            return checker.settings.provider;
+        }
+
         pub fn ctx(self: Self) pages.Ctx {
             return .{ .site_name = self.cfg.site_name, .base = self.cfg.ui_base_path };
         }
