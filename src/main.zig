@@ -11,6 +11,7 @@ const server = @import("server.zig");
 const smtp_curl = @import("mail/smtp_curl.zig");
 const verify_curl = @import("captcha/verify_curl.zig");
 const storage = @import("storage.zig");
+const build_version = @import("version.zig");
 const web = @import("web/ui.zig");
 const image_worker = @import("image/worker.zig");
 const image_runner = @import("image/runner.zig");
@@ -38,6 +39,7 @@ pub fn main(init: std.process.Init) !void {
     }
     const io = init.io;
     const arena = init.arena.allocator();
+    log.info("zup {s}", .{build_version.string});
 
     var settings: Settings = .{};
     var env_it = init.environ_map.iterator();
