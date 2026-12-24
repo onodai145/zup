@@ -1,6 +1,6 @@
 # 旧 uPste(PHP)から zup(コア段階)への切り替え
 
-コア段階の zup は `POST /api/upload` と配信だけを受け持つ。Web UI(管理画面を含む)とログインは旧 PHP のまま動かす(並行運用)。zup の画面を使い始めるときは、`docs/ops.md` の「Web UI」を読む。
+コア段階の zup は `POST /api/upload` と配信だけを受け持つ。切り替えの最初は、Web UI(管理画面を含む)とログインを旧 PHP のまま動かす(並行運用)。zup の画面(第 2 段階の 2a〜2d、第 3 段階のサムネイルとキャプチャ)は、`UI_BASE_PATH=/z` の下で使い始められる。使い始めるときは、`docs/ops.md` の「Web UI」を読む。
 画面の入口(`/`、`/login`、`/register`、`/password/…`、`/u/…`、`/a/…`)を旧 PHP から zup に移す最終の切り替えは、第 8 節に書く(それまでは、zup の画面は `UI_BASE_PATH=/z` の下に置く)。
 スキーマを変えないので、いつでも nginx の振り分けを戻すだけで元の状態になる。
 
@@ -121,7 +121,7 @@ zup の画面で削除した分も、旧 PHP の集計には反映されない�
 
 - 容量超過の文言は、定義済みの `You have reached the per-user storage quota of N.` を返す(旧 PHP はキー文字列そのものを返していた)。
 - コア段階では、所有者本人の閲覧も `views` に数える(セッションがないため)。
-- JPEG と PNG の EXIF などの付加情報の除去は、zup のアップロードが行う(`STRIP_EXIF`。旧 PHP と同じ名前と既定)。旧 PHP は画像を作り直して除去したが、zup は画像を作り直さず、付加情報の領域だけを落とす(画質は変わらず、向き(Orientation)だけは残す)。構造を読めない JPEG と PNG は 400 で断る(旧 PHP は 500)。サムネイルの作成は、第 3a-2 段階まで行わない。この間にアップロードされた画像は、サムネイルが作られない。
+- JPEG と PNG の EXIF などの付加情報の除去は、zup のアップロードが行う(`STRIP_EXIF`。旧 PHP と同じ名前と既定)。旧 PHP は画像を作り直して除去したが、zup は画像を作り直さず、付加情報の領域だけを落とす(画質は変わらず、向き(Orientation)だけは残す)。構造を読めない JPEG と PNG は 400 で断る(旧 PHP は 500)。サムネイルは、一覧で初めて表示されるときに、隔離した画像ワーカーが作る(`THUMBNAILS`。`docs/ops.md`)。旧 PHP が作った JPEG と PNG のサムネイルは、そのまま使う。作れない画像(`webp` など)は、元の画像へ 302 する。
 - 拡張子は英数字のみ(1〜10 文字)を受け付け、それ以外は `txt` になる。
 - `multipart/form-data` でない(boundary がない)`POST /api/upload` は、400(`You didn't supply a file to upload.`)を返して接続を閉じる。旧 PHP はキーの検査が先で、キーがなければ 401 を返していた。
 - 空の `key=` は `invalid_api_key`(401)になる。旧 PHP は `missing_api_key` だった。
@@ -138,6 +138,7 @@ zup の画面で削除した分も、旧 PHP の集計には反映されない�
 - 登録とメール(2d): 承認待ちの人と BAN 中の人には、ログインさせてから断るのではなく、セッションを作らない。確認のリンクは GET だけで、2 回目は 404。
 - 登録とメール(2d): 名前は ASCII の英数字だけ(旧は Unicode の文字と数字。既存のユーザーの名前は、そのまま使える。制限は新しい登録だけ)。新しく決めるパスワードは 8 文字以上、72 バイト以下(旧は 6 文字以上)。
 - 登録とメール(2d): 登録の画面に、honeypot、5 秒以上の入力時間、接続元ごとに 1 分 5 回の上限がある(旧にはない)。
+- キャプチャ(3b): 旧は reCAPTCHA v2 だけ。zup は、reCAPTCHA v2、Cloudflare Turnstile、hCaptcha から `CAPTCHA_PROVIDER` で選ぶ。旧の `RECAPTCHA_PUBLIC_KEY` と `RECAPTCHA_PRIVATE_KEY` は、`CAPTCHA_PROVIDER` が未設定で、両方が設定されていれば、そのまま reCAPTCHA v2 のキーとして読む(旧 PHP と `.env` を共有している間は、書き換えなくてよい)。付ける場所は旧と同じ登録とパスワードリセットの依頼で、文言も `A valid captcha is required.`。違うのは、提供元に届かない、遅い、想定外の応答のときに、**通さずに 503** を返すこと(提供元が止まると、登録とリセットの依頼ができなくなる)。登録とリセットの依頼のページは、zup ではメールが有効なときだけある。
 - パスワードのリセット(2d): アカウントがあってもなくても、同じ画面と文面を返す(旧は「見つからない」と返す)。トークンは SHA-256 のハッシュで保存する(旧は生の値。旧 PHP が出したトークンは zup では使えず、逆も同じ。有効期間は 60 分)。
 - 承認と却下(2d): 却下は、申請中の人だけを削除する(旧 PHP は、相手が申請中かも番号 1 かも確かめずに削除した)。
 
@@ -157,14 +158,14 @@ nginx の振り分けを旧 PHP のみに戻して reload する。zup が作っ
 - メールが旧 PHP から zup に移る。旧 PHP のメールは `Host` からリンクを作る弱点がある(第 6 節)。zup は `APP_URL` だけで作る。**この弱点は、旧 PHP が画面を受け持つ間は残り、zup に移すと、PHP からは出なくなる。**
 - コードとトークン: PHP が出した確認コードは zup でも使える(列の形が同じ)。パスワードのリセットのトークンは PHP と zup で互換がなく、切り替えの時点で未使用のものは使えなくなる(有効期間 60 分。もう一度申請する)。
 - `/z/…` の URL は、切り替え後は zup が受け持たない(経路を外す)。旧 PHP に届いても、経路がないので 404 になるはず(**未確認**)。ブックマークや、`/z` で出したメールのリンクは切れる。
-- 旧 PHP が作っていたサムネイルの経路(`/u/uploads/{番号}/thumbnail`)は、zup では 404。zup の一覧は、元の画像を縮小して表示する(サムネイルの作成は第 3a-2 段階)。
+- サムネイルの経路(`/u/uploads/{番号}/thumbnail`)は、zup が受け持つ(ログインした本人の画像だけ。初めて表示されるときに作り、作れない画像は元の画像へ 302。`docs/ops.md`)。旧 PHP が作った JPEG と PNG のサムネイルは、同じ場所にあるので、そのまま使われる。
 - 旧 PHP に残るもの: 名前にドットがないファイルの配信。旧 PHP は、戻せるように、動かしたままにする。
 
 ### 8.2 切り替えの前に確かめること
 
 1. **2d が `/z` の下で動いている**: 実際のメールで、パスワードのリセット(自分宛)と、登録 → 確認のメール → (承認が要るなら)承認 → ログインを、一度通す。ログに `mail: … failed` がない。
 2. **DB の権限**: `docs/ops.md` の「DB ユーザー」の 2d の `GRANT`(`password_resets`、`users` の `INSERT` と `UPDATE`。`INSERT` に `id` が入っている)が実行済みで、`SHOW GRANTS FOR 'zup'@'…';` に出る。`password_resets` の列は、第 1 節の問い合わせで確かめ済み。
-3. **設定が旧 PHP と揃っている**: `PASSWORD_HASH_ROUNDS`(違うと、片方でログインするたびに、もう片方がハッシュを書き直す)、`REQUIRE_USER_APPROVAL`、`REQUIRE_EMAIL_VERIFICATION`(旧 PHP の `.env` の値と同じにする)。`OWNER_EMAIL`(新規登録の通知の宛先)と、`IRC_CHANNEL` / `IRC_SERVER`(却下のメールの連絡先)も確かめる。
+3. **設定が旧 PHP と揃っている**: `PASSWORD_HASH_ROUNDS`(違うと、片方でログインするたびに、もう片方がハッシュを書き直す)、`REQUIRE_USER_APPROVAL`、`REQUIRE_EMAIL_VERIFICATION`(旧 PHP の `.env` の値と同じにする)。`OWNER_EMAIL`(新規登録の通知の宛先)と、`IRC_CHANNEL` / `IRC_SERVER`(却下のメールの連絡先)も確かめる。旧 PHP でキャプチャを使っているなら、`RECAPTCHA_PUBLIC_KEY` と `RECAPTCHA_PRIVATE_KEY`(または `CAPTCHA_*`)が zup の環境にもあり、zup から提供元へ HTTPS(443)で出られること、キーに登録したドメインに zup の画面のホストが含まれること(提供元の管理画面で確かめる。ホストが旧 PHP と同じなら、変更は要らない)も確かめる。
 4. **`TRUSTED_PROXIES`** が前段のプロキシを指し、起動ログに `not in TRUSTED_PROXIES` の警告がない(漏れると、ログインの制限が全員を同じ接続元として数える)。
 5. **配信ファイルが画面と同じオリジンで動かない守り**(`text/plain` への固定、`nosniff`、`Content-Security-Policy: sandbox`。nginx の `x-accel` では、`deploy/nginx.conf.example` の `add_header`)。画面は、配信と同じホストに出る(`docs/ops.md` の「Web UI」)。
 6. 申請中の人の数を控える(切り替え後の画面と見比べる): `SELECT COUNT(*) FROM users WHERE enabled = 0 AND banned = 0;`
@@ -198,6 +199,7 @@ curl -s -o /dev/null -w '%{http_code}\n' https://files.example.com/z/login      
 - 応答が zup のものであって、旧 PHP の画面ではない(zup のログインの画面には、`Forgot Password · Register` のリンクが出る。`/register` は、メールが有効なときだけ)。
 - ブラウザで: ログインして、アカウントのトップ、アップロード、一覧と削除、(管理者で)ユーザーの一覧と申請の一覧(`Requests (N)` が第 8.2 節の 6 の数と合う)が出る。
 - メール: パスワードのリセットを自分宛に申請し、届いたリンクが `APP_URL` の直下(`https://files.example.com/password/reset/…`)で、開ける。
+- キャプチャを有効にしているなら、登録とパスワードリセットの依頼のページにウィジェットが出て、解いて通せる。
 - 既存のファイルの配信と `POST /api/upload`(第 5 節)が、これまでどおり。
 - 旧 PHP の画面に届く経路が残っていないこと(例: `/login` の応答が旧 PHP のものでない)。
 
@@ -210,5 +212,5 @@ curl -s -o /dev/null -w '%{http_code}\n' https://files.example.com/z/login      
 
 ### 8.6 切り替えのあと
 
-- 旧 PHP を止めるのは、サムネイルの経路と、名前にドットがないファイルの配信が不要と確かめてからにする(止めるのは、この文書の範囲外)。
+- 旧 PHP を止めるのは、名前にドットがないファイルの配信が不要と確かめてからにする(止めるのは、この文書の範囲外)。
 - 第 2 節の旧 PHP の `CACHE_DRIVER` の設定は、旧 PHP の画面を使わなくなれば、意味がなくなる。
