@@ -47,6 +47,17 @@ pub const Config = struct {
     session_lifetime_min: u32 = 120,
     /// Sign-in posts one source may send in a minute (`LOGIN_RATE_LIMIT`, spec 2a, section 6).
     login_rate_limit: u32 = 20,
+    /// Connection guard (spec 2026-12-24-zup-connection-guard), seconds.
+    header_timeout: u32 = 10,
+    keepalive_timeout: u32 = 120,
+    io_timeout: u32 = 30,
+    body_timeout: u32 = 600,
+    /// Concurrent connections, in all and per untrusted source; 0: no limit.
+    max_connections: u32 = 256,
+    max_connections_per_ip: u32 = 32,
+    /// `POST /api/upload` per source and minute, all requests and refused keys; 0: no limit.
+    upload_rate_limit: u32 = 60,
+    upload_failure_limit: u32 = 10,
     site_name: []const u8 = "uPste",
     owner_name: []const u8 = "Me",
     owner_email: []const u8 = "me@example.com",
@@ -121,6 +132,14 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
     const password_hash_rounds = try parseBounded(u6, lookup.get("PASSWORD_HASH_ROUNDS"), 10, 4, 31);
     const session_lifetime_min = try parseBounded(u32, lookup.get("SESSION_LIFETIME"), 120, 1, 1440);
     const login_rate_limit = try parseBounded(u32, lookup.get("LOGIN_RATE_LIMIT"), 20, 1, 10000);
+    const header_timeout = try parseBounded(u32, lookup.get("HEADER_TIMEOUT"), 10, 1, 86400);
+    const keepalive_timeout = try parseBounded(u32, lookup.get("KEEPALIVE_TIMEOUT"), 120, 1, 86400);
+    const io_timeout = try parseBounded(u32, lookup.get("IO_TIMEOUT"), 30, 1, 86400);
+    const body_timeout = try parseBounded(u32, lookup.get("BODY_TIMEOUT"), 600, 1, 86400);
+    const max_connections = try parseBounded(u32, lookup.get("MAX_CONNECTIONS"), 256, 0, 65535);
+    const max_connections_per_ip = try parseBounded(u32, lookup.get("MAX_CONNECTIONS_PER_IP"), 32, 0, 65535);
+    const upload_rate_limit = try parseBounded(u32, lookup.get("UPLOAD_RATE_LIMIT"), 60, 0, 10000);
+    const upload_failure_limit = try parseBounded(u32, lookup.get("UPLOAD_FAILURE_LIMIT"), 10, 0, 10000);
     const site_name = try parseText(arena, lookup.get("SITE_NAME"), "uPste", 1, 100);
     const owner_name = try parseText(arena, lookup.get("OWNER_NAME"), "Me", 1, 255);
     const owner_email = try parseText(arena, lookup.get("OWNER_EMAIL"), "me@example.com", 1, 255);
@@ -170,6 +189,14 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
         .password_hash_rounds = password_hash_rounds,
         .session_lifetime_min = session_lifetime_min,
         .login_rate_limit = login_rate_limit,
+        .header_timeout = header_timeout,
+        .keepalive_timeout = keepalive_timeout,
+        .io_timeout = io_timeout,
+        .body_timeout = body_timeout,
+        .max_connections = max_connections,
+        .max_connections_per_ip = max_connections_per_ip,
+        .upload_rate_limit = upload_rate_limit,
+        .upload_failure_limit = upload_failure_limit,
         .site_name = site_name,
         .owner_name = owner_name,
         .owner_email = owner_email,
@@ -816,5 +843,35 @@ test "THUMBNAILS and THUMBNAIL_WORKERS: on and 2 by default, a flag and 1 to 8, 
         } else {
             try std.testing.expectError(error.InvalidSetting, load(arena, MapLookup{ .map = &map }));
         }
+    }
+}
+
+test "connection guard settings: defaults and bounds" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const d = try loadWith(arena, "");
+    try std.testing.expectEqual(@as(u32, 10), d.header_timeout);
+    try std.testing.expectEqual(@as(u32, 120), d.keepalive_timeout);
+    try std.testing.expectEqual(@as(u32, 30), d.io_timeout);
+    try std.testing.expectEqual(@as(u32, 600), d.body_timeout);
+    try std.testing.expectEqual(@as(u32, 256), d.max_connections);
+    try std.testing.expectEqual(@as(u32, 32), d.max_connections_per_ip);
+    try std.testing.expectEqual(@as(u32, 60), d.upload_rate_limit);
+    try std.testing.expectEqual(@as(u32, 10), d.upload_failure_limit);
+
+    const c = try loadWith(arena, "HEADER_TIMEOUT=1\nKEEPALIVE_TIMEOUT=86400\nMAX_CONNECTIONS=0\nUPLOAD_RATE_LIMIT=0\n");
+    try std.testing.expectEqual(@as(u32, 1), c.header_timeout);
+    try std.testing.expectEqual(@as(u32, 86400), c.keepalive_timeout);
+    try std.testing.expectEqual(@as(u32, 0), c.max_connections);
+    try std.testing.expectEqual(@as(u32, 0), c.upload_rate_limit);
+
+    for ([_][]const u8{
+        "HEADER_TIMEOUT=0\n",        "KEEPALIVE_TIMEOUT=0\n",        "IO_TIMEOUT=86401\n",
+        "BODY_TIMEOUT=x\n",          "MAX_CONNECTIONS=65536\n",      "MAX_CONNECTIONS_PER_IP=-1\n",
+        "UPLOAD_RATE_LIMIT=10001\n", "UPLOAD_FAILURE_LIMIT=10001\n",
+    }) |bad| {
+        try std.testing.expectError(error.InvalidSetting, loadWith(arena, bad));
     }
 }
