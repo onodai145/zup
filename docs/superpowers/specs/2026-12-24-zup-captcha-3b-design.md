@@ -85,7 +85,7 @@ zup には、すでに、honeypot、投稿の最短時間、送信元ごとの�
 <script src="https://www.google.com/recaptcha/api.js" async defer></script>
 ```
 
-(クラスと URL は、提供元の表のとおり。)提供元のスクリプトは、ウィジェットを描き、トークンを、フォームの隠しのフィールドとして足す。**インラインのスクリプトも、`style` の属性も使わない**(CSP が禁じる)。サイトキーは、`attr` でエスケープして出す。
+(クラスと URL は、提供元の表のとおり。)提供元のスクリプトは、ウィジェットを描き、トークンを、フォームの隠しのフィールドとして足す。**インラインのスクリプトも、`style` の属性も使わない**(CSP が禁じる)。サイトキーは、`attr` でエスケープして出す。JavaScript が無効なときは、ウィジェットが出ず、トークンも付かないので、`<noscript>` で、JavaScript が要ることを伝える。
 
 エラーでフォームを出し直すとき(422、429、503)も、ウィジェットを出す。トークンは 1 回しか使えない(第6節)ので、出し直したフォームは、解き直しになる。
 
@@ -187,7 +187,7 @@ zup には、すでに、honeypot、投稿の最短時間、送信元ごとの�
 | `src/web/register_pages.zig`、`register_ui.zig`、`password_pages.zig`、`password_ui.zig` | ウィジェット、順序、メッセージ |
 | `src/main.zig` | 起動(`curl_global_init` の共有、`Checker` の組み立て) |
 | `src/web/assets/app.css` | ウィジェットの余白 |
-| `scripts/fake-siteverify.py`(新) | e2e 用の偽の検証サーバー |
+| `src/captcha_tests.zig`(新)、`scripts/fake-siteverify.py`(新)、`scripts/test-captcha.sh`(新) | `test-captcha` の結合テストと、e2e と共用する偽の提供元 |
 | `scripts/e2e.sh`、`.github/workflows` | e2e の追加、`test-captcha` の実行 |
 | `docs/ops.md`、`docs/docker.md`、`deploy/docker/compose.example.yml`、`deploy/docker/zup.env.example`、`README.md` | 設定、プライバシー、導入 |
 
@@ -211,7 +211,7 @@ zup には、すでに、honeypot、投稿の最短時間、送信元ごとの�
   - リクエストの本文: エンコード、hCaptcha の `sitekey`、`secret` の位置。
   - 応答の判定: `success: true` だけが通る。`false`、欠け、型違い、JSON でない、空、巨大、`error-codes` の整形(ログ用)。
   - 登録とリセットの依頼(偽の検証関数): 順序(honeypot、最短時間、形式の検査が、キャプチャより先。重複の検索と bcrypt が、あと)。通る、通らない(422)、届かない(503)。トークンなしは、検証関数を呼ばない。無効なら、いままでのテストが、そのまま通る。エラーの出し直しにも、ウィジェットと CSP がある。`Response.captcha` が null のとき、CSP が変わらない。
-- **`test-captcha`**: テストの中で、127.0.0.1 の偽の HTTP サーバー(別のスレッド)を起こし、`verify_curl` が、本文を正しく送り、応答を受け取り、時間切れと、接続拒否と、巨大な応答と、リダイレクトを、判定できること。
+- **`test-captcha`**: `scripts/test-captcha.sh start` が、127.0.0.1 の偽の提供元(`scripts/fake-siteverify.py`。e2e と共用)を起こし、`verify_curl` が、本文を正しく送り、応答を受け取り、時間切れと、接続拒否と、巨大な応答と、リダイレクトを、判定できること。
 - **e2e**: `scripts/fake-siteverify.py`(トークンが `good` なら成功、それ以外は失敗)を使い、実バイナリで、登録とリセットの依頼を、成功、失敗(422)、届かない(503)で確かめる。キャプチャが無効のときは、2d のテストが、そのまま通る。
 - **ブラウザ(Chromium と Firefox、400px を含む)**: 各提供元の**公式のテスト用キー**(常に通る)で、実際のウィジェットが出て、解けて、登録のフォームが送れること。CSP の違反とコンソールのエラーがないこと。reCAPTCHA と Turnstile の `style-src` を、ここで確かめる(第5.2 節)。hCaptcha は `localhost` と `127.0.0.1` を受け付けないので、別のホスト名(`files.localhost` など)で確かめる。**提供元へ、実際に通信する**(ブラウザの確認は、実行前に許可を取る)。
 - **Docker**: イメージで、キャプチャを有効にして起動し、ログに `captcha: on` が出て、登録のページに、ウィジェットと CSP が出ること(検証の通信は、スモークでは行わない)。
