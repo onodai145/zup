@@ -7,8 +7,8 @@
   - Debian / Ubuntu: `libmariadb-dev`(ビルド用)と `libmariadb3`(実行用。プラグインを含む)。この構成で検証済み。
   - Arch 系: `mariadb-libs`。ヘッダとプラグインの場所は未検証。次で確認する。
     `pacman -Ql mariadb-libs | grep -E 'mysql\.h|caching_sha2_password'`
-- libcurl(SMTP の送信。メールを使わなくても、ビルドと実行に要る)
-  - Debian / Ubuntu: `libcurl4-openssl-dev`(ビルド用)と `libcurl4`(実行用)。メールの TLS の検証は、システムの CA(`ca-certificates`)を使う。CI と Docker のイメージで確かめている。
+- libcurl(SMTP の送信と、キャプチャの検証。どちらも使わなくても、ビルドと実行に要る)
+  - Debian / Ubuntu: `libcurl4-openssl-dev`(ビルド用)と `libcurl4`(実行用)。メールとキャプチャの TLS の検証は、システムの CA(`ca-certificates`)を使う。CI と Docker のイメージで確かめている。
   - ヘッダ `curl/curl.h` は、コンパイラの標準の場所から探す。Debian と Ubuntu は、`/usr/include/<アーキテクチャ>-linux-gnu/curl/` に置くので、`-Dcurl-include=/usr/include/x86_64-linux-gnu`(arm64 は `aarch64-linux-gnu`)を付ける(Dockerfile と CI は付けている)。別の場所なら `-Dcurl-include=<ディレクトリ>` と `-Dcurl-libdir=<ディレクトリ>`。
 - libjpeg(libjpeg-turbo)、libpng、giflib(サムネイルの画像ワーカー。サムネイルを使わなくても、ビルドと実行に要る)
   - Debian / Ubuntu: `libjpeg-dev`、`libpng-dev`、`libgif-dev`(ビルド用)と、`libjpeg62-turbo`(Debian bookworm)、`libpng16-16`、`libgif7`(実行用)。
@@ -108,7 +108,7 @@ GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'12
 既存の環境で、Web UI を使い始めるときは、`-- Web UI` の `GRANT` をすべて足す。2b の分を忘れると、アップロードの一覧、設定、API キーの再発行が、2c の分を忘れると、管理画面の BAN と削除がエラーになる(アップロードと配信には影響しない)。
 2d-3 の分を忘れると、登録が 500 になる(`INSERT` の分)、確認のリンクと承認が 500 になる(`UPDATE` の分)。2d の `password_resets` の分を忘れると、リセットの依頼は、どのアドレスにも同じ応答を返すのにメールが届かない(ログに `password reset: the token for user <番号> was not stored`)。`remember_token` の分だけを忘れると、新しいパスワードの保存が 500 になる(パスワードは変わらない)。
 
-## Web UI(第2段階の 2a〜2d)
+## Web UI(第2段階の 2a〜2d。サムネイルとキャプチャの画面は第3段階)
 
 設計: `docs/superpowers/specs/2026-12-18-zup-web-ui-2a-design.md`、`docs/superpowers/specs/2026-12-20-zup-web-ui-2b-design.md`、`docs/superpowers/specs/2026-12-20-zup-web-ui-2c-design.md`、`docs/superpowers/specs/2026-12-21-zup-web-ui-2d-design.md`。
 
@@ -218,15 +218,19 @@ zup が起動時に、1時間より古いものを削除する。JPEG と PNG �
 mise install
 # DB 層と本番バイナリのビルドには、いずれも -Dmariadb-include / -Dmariadb-libdir が要る場合がある(上の節)。
 zig build test                       # 単体テスト(DB 不要)
+zig build test-image                 # 画像ワーカー(実際の画像ライブラリと seccomp。Debian と Ubuntu では -Dimage-include=… を付ける)
 zig build dev-build && scripts/smoke.sh     # HTTP 層(メモリ上の偽 DB)
 scripts/test-mail.sh start           # 使い捨ての Mailpit(docker)3 台。SMTP の結合テストの受け手
 zig build test-mail                  # SMTP の結合テスト(平文、STARTTLS、暗黙の TLS、認証、検証の失敗)
 scripts/test-mail.sh verify          # 受け手に何が届いたか(届いてはならないものが届いていないか)。reset のあとに test-mail を 1 回だけ実行してから
+scripts/test-captcha.sh start        # キャプチャの提供元の偽物(scripts/fake-siteverify.py。python3 が要る)
+zig build test-captcha               # 提供元の呼び出し(libcurl)の結合テスト。タイムアウトの確認で 5 秒かかる
 scripts/test-db.sh start             # 使い捨ての MySQL(docker)
 zig build test-db                    # DB 層
 zig build --release=safe && scripts/e2e.sh   # 本番と同じ ReleaseSafe のバイナリ + 実 MySQL
 scripts/test-db.sh stop
 scripts/test-mail.sh stop
+scripts/test-captcha.sh stop
 ```
 
 `ZUP_TEST_MYSQL_IMAGE=mariadb:11.4 scripts/test-db.sh start` のように、ほかのサーバーでも試せる。
