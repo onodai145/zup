@@ -76,6 +76,27 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
     nginx の上限のほうが小さいと、nginx の 413(HTML)になる。
 - unit は `LimitNOFILE=65536` を指定している。同時接続が多いと fd が尽きて `accept` が失敗する(zup は 100 ms 待って再試行する)ので、この値を下げない。
 
+## 接続の守り
+
+設計: `docs/superpowers/specs/2026-12-24-zup-connection-guard-design.md`。HTTPS は終端しないので、前段のリバースプロキシは引き続き必要。
+
+| 環境変数 | 既定 | 範囲 | 意味 |
+|---|---|---|---|
+| `HEADER_TIMEOUT` | 10 秒 | 1〜86400 | ヘッダを受け取り終えるまでの合計 |
+| `KEEPALIVE_TIMEOUT` | 120 秒 | 1〜86400 | 次のリクエストを待つ時間。プロキシ側の放置期限(nginx 60 秒、Traefik 90 秒)より短くしない |
+| `IO_TIMEOUT` | 30 秒 | 1〜86400 | 本文の受信と応答の送信が、まったく進まない時間 |
+| `BODY_TIMEOUT` | 600 秒 | 1〜86400 | 本文の受信の合計 |
+| `MAX_CONNECTIONS` | 256 | 0〜65535(0 は無制限) | 同時接続の全体の上限 |
+| `MAX_CONNECTIONS_PER_IP` | 32 | 0〜65535(0 は無制限) | `TRUSTED_PROXIES` にない相手の、1 接続元あたりの上限(IPv6 は /64) |
+| `UPLOAD_RATE_LIMIT` | 60 | 0〜10000(0 は無制限) | 1 接続元が 1 分に送れる `POST /api/upload` の回数 |
+| `UPLOAD_FAILURE_LIMIT` | 10 | 0〜10000(0 は無制限) | 同じく、401 になった回数。超えると正しいキーでも 429 |
+
+- 期限はソケットを待っている間だけ働く。DB への問い合わせやサムネイルの作成は数えない。精度は約 1 秒。時間切れは応答を返さずに閉じ、`debug` でログに残す。
+- ダウンロードの合計時間に上限はない。受け取る側が、おおよそ毎秒 2 KB 以上で読んでいれば切れない(送信待ちの量の変化で判定する)。
+- 接続数が全体の上限に達すると、次のリクエストを待っているだけの接続を古いものから閉じて、新しい接続を受ける。上限に当たると `warn` を出す(1 分に 1 回まで)。
+- **リバースプロキシが `TRUSTED_PROXIES` にないと、32 本で頭打ちになる**(プロキシ側の 502 になる)。ログの `a source reached MAX_CONNECTIONS_PER_IP` を確認する。
+- アップロードの回数は、`TRUSTED_PROXIES` を通したクライアント IP ごとに、メモリで数える(再起動で消える)。失敗の分は始めるときに数えて成功したら戻すので、1 接続元が同時に進められるアップロードは `UPLOAD_FAILURE_LIMIT` 件まで。Cloudflare の背後で `CLIENT_IP_HEADER` を設定していないと、同じエッジを通る人がまとめて数えられる。
+
 ## DB ユーザー
 
 zup を別のホスト(Docker のコンテナを含む)から接続させるときは、下の `'zup'@'127.0.0.1'` を、MariaDB から見た接続元のアドレスに読み替える(`docs/docker.md`)。

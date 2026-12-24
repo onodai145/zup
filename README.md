@@ -20,7 +20,7 @@
 - 単一のバイナリ。DB は MariaDB Connector/C(libmariadb)の prepared statement だけで触ります。
 - 旧 uPste と同名の環境変数(`DB_*`、`UPLOAD_URL`、`UPLOAD_SLUG_LENGTH` など)で設定します。
 - 配信は、`x-accel`、`x-sendfile`、または zup 自身のストリーム配信から選べます。マークアップ、SVG、JS などは `text/plain` に固定します。
-- 公開はリバースプロキシ(nginx、Docker では Traefik)の背後に限る前提です。TLS、リクエストの大きさ、遅いクライアント対策はプロキシが受け持ちます。zup は、既定ではループバックでしか待ち受けません(`LISTEN`、`docs/docker.md`)。
+- 公開はリバースプロキシ(nginx、Docker では Traefik)の背後に限る前提です。TLS はプロキシが受け持ちます。遅いクライアントへのタイムアウト、同時接続数の上限、アップロードの回数制限は、zup 自身も持ちます(`docs/ops.md` の「接続の守り」)。zup は、既定ではループバックでしか待ち受けません(`LISTEN`、`docs/docker.md`)。
 - Web UI は、外部のスクリプトや CDN を使いません(Pico CSS を埋め込んでいます。キャプチャを有効にした場合だけ、登録とパスワードリセットの依頼のページが提供元のスクリプトを読み込みます)。セッションはメモリ上で、再起動すると全員がログインし直します(`docs/ops.md` の「Web UI」)。
 
 ## 旧 uPste からの切り替え
@@ -70,7 +70,7 @@ Debian と Ubuntu では、ヘッダの場所の指定が要ります(`docs/ops.
 
 ## セキュリティ
 
-- **zup を、リバースプロキシなしで、インターネットに直接公開しないでください。** タイムアウトや接続数の上限は、プロキシに任せています。
+- **zup を、リバースプロキシなしで、インターネットに直接公開しないでください。** zup は HTTPS を終端しません。
 - 配信ホストは、アプリ本体と別のドメインにすることを推奨します。配信レスポンスには、zup が `X-Content-Type-Options: nosniff` と `Content-Security-Policy: sandbox` を付けます(sandbox は PDF・動画・音声を除く)。
 
 ## 未検証の点

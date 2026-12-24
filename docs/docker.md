@@ -56,16 +56,15 @@ zup は、ホスト全体を受ける(画面、管理画面、API、ファイル
 **利用環境の Traefik の版は確認していない。** `priority` とラベルの書式は、使っている版の公式ドキュメントで確認する。
 compose の例は、Traefik v3.7 で確認した(範囲は次の節の末尾)。
 
-## Traefik 側で補うもの(nginx が担っていた守り)
+## Traefik の前段で足りるもの、足せるもの
 
-zup は、タイムアウトと同時接続数の上限を持たない(コア仕様 第10節)。nginx がなくなるので、Traefik 側で補う。
+zup は、遅いクライアントへのタイムアウト、同時接続数の上限、アップロードの回数制限を自分で持つ(`docs/ops.md` の「接続の守り」)。
+次は、Traefik 側で足せる追加の守りで、必須ではない(**未検証**)。
 
-- エントリポイントの読み取り・書き込みのタイムアウト(スロークライアント対策)。
-- リクエスト本文のバッファリング(`buffering` ミドルウェア)と、本文の上限(`PER_UPLOAD_LIMIT` に合わせる)。
-- 同時接続数の制限(`inFlightReq`)。
-- `/api/upload` のレート制限(`rateLimit`)。
+- リクエスト本文のバッファリング(`buffering` ミドルウェア)。遅いアップロードを Traefik で受け切ってから zup に渡せる。
+- エントリポイントのタイムアウト、`inFlightReq`、`rateLimit`。
 
-次の2つは **zup が行うので、Traefik の設定は要らない**。
+次の2つも **zup が行うので、Traefik の設定は要らない**。
 
 - 配信レスポンスの `Content-Security-Policy: sandbox`(PDF・動画・音声を除く)。zup は、あわせて HTML、SVG、JS などを `text/plain` に固定し、`X-Content-Type-Options: nosniff` を付ける。
 - ログインのレート制限(接続元ごと。`docs/ops.md` の「Web UI」)。**`TRUSTED_PROXIES` に Traefik のネットワークを正しく指定する**こと。漏れると全員が同じ接続元になる。
