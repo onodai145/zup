@@ -138,6 +138,7 @@
 
 ### 5.2 閉じ込め(ワーカーの側。起動したら、最初に、入力を読む前に)
 
+0. 同梱の JPEG を 1 枚処理して、libjpeg の初期化を済ませる。arm64 の libjpeg-turbo は、最初の使用で `/proc/cpuinfo` を開くため、閉じ込めの後では `SIGSYS` で殺される(2026-12-24、最初のリリースの CI で判明)。自分のデータだけを扱い、入力はまだ読まない。
 1. `close_range(3, 最大)`: 親から渡ってしまった fd を閉じる(libmariadb の DB のソケットは `CLOEXEC` がなく、子に fd 3 として渡ることを実測した)。
 2. `prctl(PR_SET_NO_NEW_PRIVS, 1)`。
 3. `setrlimit`: `RLIMIT_AS` 768 MiB、`RLIMIT_CPU` 10 秒、`RLIMIT_NOFILE` 8、`RLIMIT_CORE` 0、プロセスとスレッドの数は、`RLIMIT_NPROC` ではなく、seccomp で `clone` と `fork` を禁止して止める。

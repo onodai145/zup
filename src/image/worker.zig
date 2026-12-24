@@ -27,10 +27,18 @@ fn readInput(a: std.mem.Allocator) []u8 {
     die(.too_large);
 }
 
-/// Confines the process first, then does the one job. Never returns.
+/// libjpeg-turbo looks for the CPU's SIMD support on its first use, and on arm64 it does that by opening
+/// /proc/cpuinfo, which the sandbox does not allow. One picture of our own goes through it before the sandbox
+/// is entered; the answer is remembered for the thread. The filter stays as narrow as it is.
+fn warmUp(a: std.mem.Allocator) void {
+    _ = codec.thumbnail(a, .jpeg, @embedFile("testdata/selftest.jpg"), &out_buf);
+}
+
+/// Confines the process before it reads anything, then does the one job. Never returns.
 pub fn run() noreturn {
-    sandbox.enter();
     const a = std.heap.page_allocator;
+    warmUp(a);
+    sandbox.enter();
     const input = readInput(a);
     const kind = codec.Kind.detect(input) orelse die(.bad_image);
     const len = codec.thumbnail(a, kind, input, &out_buf);
