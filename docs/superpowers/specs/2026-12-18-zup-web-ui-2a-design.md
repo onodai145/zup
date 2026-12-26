@@ -178,6 +178,7 @@ CSRF トークンと `Origin` の検査(上と同じ)を通ったら、セッシ
 ようこそ表示(`SITE_NAME`、ユーザー名)、API キー(読み取り専用の入力欄)、アップロード上限(`PER_UPLOAD_LIMIT`)、サポート連絡先(`OWNER_NAME`、`OWNER_EMAIL`)、旧 uPste と同じ警告文、アップローダ(ファイルの選択とドロップ、進捗、結果の URL 一覧)。
 
 - アップローダは、`upload.js`(自前、外部ファイル)が、同じオリジンの `POST /api/upload`(`UI_BASE_PATH` の下ではない)に、API キーつきの multipart で送る。API キーは、インラインの `<script>` ではなく、HTML の `data-` 属性に入れて、`upload.js` が読む(CSP でインラインスクリプトを禁止するため)。
+- (2026-12-26 追記)選ばれたファイルは 1 件ずつ送る。進行中のアップロードは `UPLOAD_FAILURE_LIMIT` に数えられるので、一度に送ると、その数を超えた分が 429 になる。
 - JavaScript が無効のときは、`<noscript>` の素のフォームが `/api/upload` に直接送る。応答は JSON がそのまま表示される(簡素な縮退。2b 以降で見直す)。
 
 ## 10. レスポンスのヘッダ(画面のみ)

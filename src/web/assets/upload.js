@@ -53,12 +53,7 @@
     fail(row, 'Upload failed (HTTP ' + xhr.status + ').');
   }
 
-  function send(file) {
-    var row = addRow(file);
-    if (maxBytes > 0 && file.size > maxBytes) {
-      fail(row, 'This file exceeds the max upload size.');
-      return;
-    }
+  function send(file, row, done) {
     var form = new FormData();
     form.append('key', keyField.value);
     form.append('file', file, file.name);
@@ -69,11 +64,32 @@
     };
     xhr.onload = function () { showResult(row, xhr); };
     xhr.onerror = function () { fail(row, 'The upload could not be sent.'); };
+    xhr.onloadend = done;
     xhr.send(form);
   }
 
+  // One upload at a time. The server counts an upload that is under way against UPLOAD_FAILURE_LIMIT until it has
+  // seen that the key is good, so files sent all at once would be refused past that number.
+  var queue = [];
+  var sending = false;
+
+  function sendNext() {
+    if (sending || queue.length === 0) return;
+    var next = queue.shift();
+    sending = true;
+    send(next.file, next.row, function () {
+      sending = false;
+      sendNext();
+    });
+  }
+
   function sendAll(files) {
-    for (var i = 0; i < files.length; i++) send(files[i]);
+    for (var i = 0; i < files.length; i++) {
+      var row = addRow(files[i]);
+      if (maxBytes > 0 && files[i].size > maxBytes) fail(row, 'This file exceeds the max upload size.');
+      else queue.push({ file: files[i], row: row });
+    }
+    sendNext();
   }
 
   drop.addEventListener('click', function () { input.click(); });
