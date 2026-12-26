@@ -456,8 +456,11 @@ test "reset request: a mail the full queue dropped costs the address nothing" {
     defer box.deinit();
     var gate: Io.Semaphore = .{};
     box.rec.gate = &gate;
-    // Fill the queue while the worker is held at the gate.
-    var filled: usize = 0;
+    // Fill the queue while the worker is held at the gate. It must hold the first mail before the
+    // rest go in: taking one later would leave room for one of the three below.
+    try testing.expect(box.queue.tryEnqueue(.{ .kind = .new_user, .user_id = null, .to = "filler@example.com", .subject = "filler", .body = "" }));
+    try box.rec.waitStarted(1);
+    var filled: usize = 1;
     while (box.queue.tryEnqueue(.{ .kind = .new_user, .user_id = null, .to = "filler@example.com", .subject = "filler", .body = "" })) filled += 1;
     // Three requests, the answer as ever, and none of the mails went.
     for (0..3) |i| {
