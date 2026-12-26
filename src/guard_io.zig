@@ -129,8 +129,11 @@ pub const GuardIo = struct {
     /// runs on this Io, with the registry locked: it must not go back into the guard.
     fn netShutdown(userdata: ?*anyopaque, handle: Io.net.Socket.Handle, how: Io.net.ShutdownHow) Io.net.ShutdownError!void {
         const self = from(userdata);
-        if (how == .send) if (self.connOf(handle)) |conn| self.guard.?.hangsUp(self.base(), conn);
-        return self.base_vtable.netShutdown(userdata, handle, how);
+        try self.base_vtable.netShutdown(userdata, handle, how);
+        if (how != .send) return;
+        const conn = self.connOf(handle) orelse return;
+        // Past the quota of waiting closes, say the peer has left: dusty then closes at once.
+        if (!self.guard.?.mayLinger(self.base(), conn)) return error.SocketUnconnected;
     }
 
     fn netClose(userdata: ?*anyopaque, sockets: []const Io.net.Socket) void {
@@ -304,8 +307,8 @@ test "claim: a peer behind a trusted proxy is counted by its address, a direct p
     }
 }
 
-test "shutting the send side marks the connection as only waiting to be closed" {
-    var guard = testGuard();
+test "a send side shut past the quota is shut, and reported as the peer being gone" {
+    var guard = testGuard(); // eight connections: one may wait to be closed
     defer guard.deinit();
     var guard_io: GuardIo = .init(testing.allocator, .{});
     defer guard_io.deinit();
@@ -315,15 +318,24 @@ test "shutting the send side marks the connection as only waiting to be closed" 
     const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
     var listener = try address.listen(io, .{});
     defer listener.deinit(io);
-    var client = try listener.socket.address.connect(io, .{ .mode = .stream });
-    defer client.close(io);
-    var accepted = try listener.accept(io);
-    defer accepted.close(io);
-    const conn = guard_io.connOf(accepted.socket.handle).?;
-    try accepted.shutdown(io, .recv);
-    try testing.expect(!conn.hung_up);
-    try accepted.shutdown(io, .send);
-    try testing.expect(conn.hung_up);
+    var clients: [2]Io.net.Stream = undefined;
+    var accepted: [2]Io.net.Stream = undefined;
+    for (&clients, &accepted) |*client, *a| {
+        client.* = try listener.socket.address.connect(io, .{ .mode = .stream });
+        a.* = try listener.accept(io);
+    }
+    defer for (&clients, &accepted) |*client, *a| {
+        a.close(io);
+        client.close(io);
+    };
+
+    try accepted[1].shutdown(io, .recv); // not a hang-up: it takes no place
+    try accepted[0].shutdown(io, .send);
+    // dusty takes this error for a peer that has left, and closes without its wait of a second.
+    try testing.expectError(error.SocketUnconnected, accepted[1].shutdown(io, .send));
+    var read_buffer: [4]u8 = undefined;
+    var reader = clients[1].reader(io, &read_buffer);
+    try testing.expectError(error.EndOfStream, reader.interface.takeByte());
 }
 
 test "the watchdog cuts a connection through the server's Io without coming back into the guard" {

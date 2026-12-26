@@ -254,15 +254,20 @@ def clients():
                 s.close()
 
 
+def threads(pid):
+    with open("/proc/%d/status" % pid) as f:
+        return next(int(l.split()[1]) for l in f if l.startswith("Threads:"))
+
+
 def refused_flood():
     """Refused requests whose body is still coming wait a second to be closed: they must not fill the server."""
     me, other = "203.0.113.9", "198.51.100.7"
     for label, path, held in (("429", "/login", 2), ("404", "/nothing.txt", 0)):
-        with Server("TRUSTED_PROXIES=127.0.0.0/8", "MAX_REQUESTS_PER_IP=2", "MAX_CONNECTIONS=16"):
+        with Server("TRUSTED_PROXIES=127.0.0.0/8", "MAX_REQUESTS_PER_IP=2", "MAX_CONNECTIONS=16") as srv:
             keep = [slow_post(me) for _ in range(held)]
             time.sleep(0.3)
             flood = []
-            for _ in range(40):
+            for _ in range(300):
                 try:
                     s = conn()
                     flood.append(s)
@@ -270,12 +275,16 @@ def refused_flood():
                                "Content-Length: 100\r\n\r\nx" % (path, me)).encode())
                 except OSError:
                     pass
+                time.sleep(0.005)  # spaced out, so each is accepted and refused before the next arrives
             time.sleep(0.2)
             try:
                 status = as_client(other)[0]
             except OSError as e:
                 status = str(e)
             check("another client is served while %s refusals wait to be closed" % label, status == 200, status)
+            # A refused connection keeps its task until it is closed: the tasks must not outgrow the cap.
+            n = threads(srv.p.pid)
+            check("%s refusals do not pile up tasks" % label, n < 60, n)
             for s in keep + flood:
                 s.close()
 
