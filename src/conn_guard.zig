@@ -214,9 +214,10 @@ pub const Guard = struct {
     }
 
     /// Whether the connection still serves its request: being received or answered, or the answer not yet taken.
+    /// It is over only when the next read has begun: the handler returns before the answer is written.
     fn inFlight(self: *Guard, c: *Conn) bool {
         if (c.cut) return false;
-        if (c.phase != .idle or c.waiting == .write) return true;
+        if (c.phase != .idle or c.waiting != .read) return true;
         return (self.outq_fn(c.stream.socket.handle) orelse 0) != 0;
     }
 
@@ -596,6 +597,18 @@ test "claim: a request already buffered behind the last one counts while it is h
     defer g.release(t.io, b);
     g.requestDone(t.io, a); // pipelined: the next request comes out of the buffer, with no read of the socket
     try t.expect(g.claim(t.io, 0, a, client_a));
+    try t.expect(!g.claim(t.io, 0, b, client_a));
+}
+
+test "claim: the handler has returned and the answer is not written yet: still counted" {
+    var g = clientGuard(1);
+    defer g.deinit();
+    const a = accept(&g, 1);
+    defer g.release(t.io, a);
+    const b = accept(&g, 2);
+    defer g.release(t.io, b);
+    try t.expect(g.claim(t.io, 0, a, client_a));
+    g.requestDone(t.io, a); // the answer goes out only after the handler returns
     try t.expect(!g.claim(t.io, 0, b, client_a));
 }
 
