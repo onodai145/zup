@@ -576,6 +576,8 @@ test "claim: an answer being written or not yet taken counts, a connection only 
     fake_outq[1] = 0;
     g.readBegins(t.io, a, 0);
     try t.expect(g.claim(t.io, 0, b, client_a)); // only kept open
+    fake_outq[1] = 10;
+    try t.expect(!g.claim(t.io, 0, b, client_a)); // the next read has begun, the answer is not yet taken
 }
 
 test "claim: a reused connection drops the last request's client, and claiming again does not count itself" {

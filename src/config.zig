@@ -872,6 +872,11 @@ test "connection guard settings: defaults and bounds" {
     try std.testing.expectEqual(@as(u32, 0), c.max_connections);
     try std.testing.expectEqual(@as(u32, 0), c.upload_rate_limit);
 
+    for ([_]u32{ 0, 65535 }) |n| {
+        const text = try std.fmt.allocPrint(arena, "MAX_REQUESTS_PER_IP={d}\n", .{n});
+        try std.testing.expectEqual(n, (try loadWith(arena, text)).max_requests_per_ip);
+    }
+
     for ([_][]const u8{
         "HEADER_TIMEOUT=0\n",        "KEEPALIVE_TIMEOUT=0\n",        "IO_TIMEOUT=86401\n",
         "BODY_TIMEOUT=x\n",          "MAX_CONNECTIONS=65536\n",      "MAX_CONNECTIONS_PER_IP=-1\n",

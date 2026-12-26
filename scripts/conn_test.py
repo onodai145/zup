@@ -254,6 +254,27 @@ def clients():
                 s.close()
 
 
+def unnamed_clients():
+    """A proxy that sends no client address makes everyone one client: the log has to say so."""
+    for label, line, warnings in (("without", "", 1), ("with", "X-Forwarded-For: 203.0.113.9\r\n", 0)):
+        with Server("TRUSTED_PROXIES=127.0.0.0/8", "MAX_REQUESTS_PER_IP=1") as srv:
+            held = conn()
+            held.sendall(("POST /login HTTP/1.1\r\nHost: files.localhost\r\n" + line
+                          + "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 100\r\n\r\nemail=a").encode())
+            time.sleep(0.5)
+            codes = []
+            for _ in range(2):
+                s = conn()
+                get(s, "/login", line)
+                codes.append(read_response(s)[0])
+                s.close()
+            time.sleep(0.2)
+            n = srv.output().count("no client address in X-Forwarded-For")
+            check("refusals %s a client address: %d warning about it" % (label, warnings),
+                  codes == [429, 429] and n == warnings, (codes, n))
+            held.close()
+
+
 def threads(pid):
     with open("/proc/%d/status" % pid) as f:
         return next(int(l.split()[1]) for l in f if l.startswith("Threads:"))
@@ -591,5 +612,6 @@ caps()
 limits()
 clients()
 refused_flood()
+unnamed_clients()
 print(f"{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
