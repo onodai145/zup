@@ -421,7 +421,7 @@ test "resources, script and FAQ" {
     const me = fixture.cookiePair(signed_in.set_cookie.?);
 
     const res = try fx.get("/z/u/resources", me, t0);
-    try testing.expect(has(res.body, "key=&#39;APIKEY7&#39;"));
+    try testing.expect(has(res.body, "key=&#x27;APIKEY7&#x27;"));
     try testing.expect(has(res.body, "href=\"/z/u/resources/scripts/bash\""));
     try testing.expect(has(res.body, "pstepw"));
 

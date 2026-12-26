@@ -1,0 +1,31 @@
+//! The registration page. The Zig side is web/register_pages.zig.
+const pages = @import("../pages.zig");
+const register_pages = @import("../register_pages.zig");
+const layout = @import("layout.zig");
+const captcha = @import("captcha.zig");
+
+pub templ Form(shell: pages.Shell, v: register_pages.FormView) {
+    @layout.Layout(shell) {
+        <article>
+            <h1>Register</h1>
+            if (v.message) |m| {
+                @layout.Notice(m)
+            }
+            <form method="post" action="{shell.ctx.base}/register">
+                <input type="hidden" name="csrf" value={v.csrf} />
+                <input type="hidden" name="my_time" value={v.my_time} />
+                <label>Name{" "}<input type="text" name="name" autocomplete="username" required maxlength="255" pattern='[A-Za-z0-9]+' autofocus value={v.name} /></label>
+                <label>Email{" "}<input type="email" name="email" autocomplete="email" required maxlength="255" value={v.email} /></label>
+                <label>Password{" "}<input type="password" name="password" autocomplete="new-password" required minlength="8" /></label>
+                <label>Confirm Password{" "}<input type="password" name="password_confirmation" autocomplete="new-password" required /></label>
+                <!-- The honeypot: people never see it, and a program that fills in every field does. -->
+                <div class="hp" aria-hidden="true"><label>Leave this field empty{" "}<input type="text" name="my_name" tabindex="-1" autocomplete="off" /></label></div>
+                if (v.captcha) |w| {
+                    @captcha.Widget(w)
+                }
+                <button type="submit">Register</button>
+            </form>
+            <p><a href="{shell.ctx.base}/login">Back to the login page</a></p>
+        </article>
+    }
+}
