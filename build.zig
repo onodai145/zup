@@ -83,11 +83,14 @@ pub fn build(b: *std.Build) void {
     const zt_module = zt_dep.module("zt");
     const templates = zt.addTemplates(b, zt_dep, &.{
         b.path("src/web/views/account.zt"),
+        b.path("src/web/views/admin.zt"),
         b.path("src/web/views/captcha.zt"),
         b.path("src/web/views/layout.zt"),
         b.path("src/web/views/pages.zt"),
         b.path("src/web/views/password.zt"),
         b.path("src/web/views/register.zt"),
+        b.path("src/web/views/requests.zt"),
+        b.path("src/web/views/uploads.zt"),
     });
 
     const worker = b.addExecutable(.{

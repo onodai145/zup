@@ -1,0 +1,79 @@
+//! The admin pages. The Zig side is web/admin_pages.zig.
+const pages = @import("../pages.zig");
+const admin_pages = @import("../admin_pages.zig");
+const uploads_pages = @import("../uploads_pages.zig");
+const layout = @import("layout.zig");
+const uploads = @import("uploads.zig");
+
+pub templ Users(shell: pages.Shell, v: admin_pages.UsersView) {
+    @layout.Layout(shell) {
+        <h1>Users</h1>
+        if (v.message) |m| {
+            @layout.Notice(m)
+        }
+        <div class="overflow-auto">
+            <table class="users">
+                <thead><tr><th>Name</th><th>Email</th><th>Registered</th><th>Uploads</th><th>Status</th><th></th></tr></thead>
+                <tbody>
+                    for (v.rows) |r| {
+                        @UserLine(shell.ctx, v.signed.csrf, r)
+                    }
+                </tbody>
+            </table>
+        </div>
+        @uploads.Pagination(shell.ctx, "/a/users", v.page, v.last_page)
+    }
+}
+
+templ UserLine(ctx: pages.Ctx, csrf: []const u8, r: admin_pages.UserRow) {
+    <tr>
+        <td class="name"><a href="{ctx.base}/a/users/{r.id}/uploads">{r.name}</a></td>
+        <td>{r.email}</td>
+        <td>{r.registered}</td>
+        <td>{r.usage}</td>
+        <td>{if (r.admin) "Admin " else ""}{if (r.banned) "Banned" else ""}</td>
+        <td>
+            if (r.manageable) {
+                <form method="post" action="{ctx.base}/a/users/{r.id}/{admin_pages.banAction(r.banned)}"><input type="hidden" name="csrf" value={csrf} /><button type="submit" class="secondary">{if (r.banned) "Unban" else "Ban"}</button></form>
+                {" "}<a role="button" class="contrast" href="{ctx.base}/a/users/{r.id}/delete">Delete</a>
+            }
+        </td>
+    </tr>
+}
+
+pub templ ConfirmUser(shell: pages.Shell, v: admin_pages.ConfirmUserView, action: []const u8) {
+    @layout.Layout(shell) {
+        <article>
+            <h1>Delete user</h1>
+            <p>Delete <strong>{v.name}</strong> ({v.email}) with all uploads: {v.usage}? This cannot be undone.</p>
+            @uploads.ConfirmForm(shell.ctx, action, v.signed.csrf, uploads_pages.Back{ .path = "/a/users", .label = "Back to Users" })
+        </article>
+    }
+}
+
+pub templ UserUploads(shell: pages.Shell, v: admin_pages.UserUploadsView) {
+    @layout.Layout(shell) {
+        <h1>Uploads of {v.name}</h1>
+        <p>Total: {v.usage} &middot; <a href="{shell.ctx.base}/a/users">Back to Users</a></p>
+        if (v.message) |m| {
+            @layout.Notice(m)
+        }
+        if (v.table.rows.len == 0) {
+            <p>No uploads found.</p>
+        } else {
+            @uploads.Table(shell.ctx, v.table)
+        }
+        @uploads.Pagination(shell.ctx, v.table.delete_under, v.page, v.last_page)
+    }
+}
+
+/// `under`: the path of the owner's upload list; the form posts to `action`.
+pub templ ConfirmUpload(shell: pages.Shell, v: admin_pages.ConfirmUploadView, action: []const u8, under: []const u8) {
+    @layout.Layout(shell) {
+        <article>
+            <h1>Delete upload</h1>
+            <p>Delete <strong>{v.original_name}</strong> ({v.name}) of {v.owner}? This cannot be undone.</p>
+            @uploads.ConfirmForm(shell.ctx, action, v.signed.csrf, uploads_pages.Back{ .path = under, .label = "Back to the list" })
+        </article>
+    }
+}

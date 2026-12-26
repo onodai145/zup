@@ -1,8 +1,8 @@
-//! The admin pages (2c spec, section 5).
+//! The admin pages (2c spec, section 5). The markup is in views/admin.zt.
 const std = @import("std");
 const pages = @import("pages.zig");
 const uploads_pages = @import("uploads_pages.zig");
-const Html = @import("html.zig").Html;
+const views = @import("views/admin.zig");
 
 pub const UserRow = struct {
     id: u64,
@@ -25,51 +25,17 @@ pub const UsersView = struct {
     last_page: u64,
 };
 
-fn userPath(h: *Html, id: u64, rest: []const u8) pages.Error![]const u8 {
-    return std.fmt.allocPrint(h.arena, "/a/users/{d}{s}", .{ id, rest });
+fn userPath(arena: std.mem.Allocator, id: u64, rest: []const u8) pages.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "/a/users/{d}{s}", .{ id, rest });
 }
 
-fn userRow(h: *Html, ctx: pages.Ctx, csrf: []const u8, r: UserRow) pages.Error!void {
-    try h.raw("<tr><td class=\"name\"><a");
-    try pages.path(h, ctx, "href", try userPath(h, r.id, "/uploads"));
-    try h.raw(">");
-    try h.text(r.name);
-    try h.raw("</a></td><td>");
-    try h.text(r.email);
-    try h.raw("</td><td>");
-    try h.text(r.registered);
-    try h.raw("</td><td>");
-    try h.text(r.usage);
-    try h.raw("</td><td>");
-    if (r.admin) try h.raw("Admin ");
-    if (r.banned) try h.raw("Banned");
-    try h.raw("</td><td>");
-    if (r.manageable) {
-        try h.raw("<form method=\"post\"");
-        try pages.path(h, ctx, "action", try userPath(h, r.id, if (r.banned) "/unban" else "/ban"));
-        try h.raw("><input type=\"hidden\" name=\"csrf\"");
-        try h.attr("value", csrf);
-        try h.raw("><button type=\"submit\" class=\"secondary\">");
-        try h.raw(if (r.banned) "Unban" else "Ban");
-        try h.raw("</button></form> <a role=\"button\" class=\"contrast\"");
-        try pages.path(h, ctx, "href", try userPath(h, r.id, "/delete"));
-        try h.raw(">Delete</a>");
-    }
-    try h.raw("</td></tr>\n");
+/// The last segment of the ban button's address.
+pub fn banAction(banned: bool) []const u8 {
+    return if (banned) "unban" else "ban";
 }
 
 pub fn users(arena: std.mem.Allocator, ctx: pages.Ctx, v: UsersView) pages.Error![]const u8 {
-    var h = Html.init(arena);
-    try pages.begin(&h, ctx, "Users", v.signed);
-    try h.raw("<h1>Users</h1>\n");
-    if (v.message) |m| try pages.notice(&h, m);
-    try h.raw("<div class=\"overflow-auto\"><table class=\"users\">\n");
-    try h.raw("<thead><tr><th>Name</th><th>Email</th><th>Registered</th><th>Uploads</th><th>Status</th><th></th></tr></thead>\n<tbody>\n");
-    for (v.rows) |r| try userRow(&h, ctx, v.signed.csrf, r);
-    try h.raw("</tbody>\n</table></div>\n");
-    try uploads_pages.pagination(&h, ctx, "/a/users", v.page, v.last_page);
-    try pages.end(&h);
-    return h.finish();
+    return pages.render(arena, views.Users, .{ try pages.shell(arena, ctx, "Users", v.signed), v });
 }
 
 pub const ConfirmUserView = struct {
@@ -81,19 +47,7 @@ pub const ConfirmUserView = struct {
 };
 
 pub fn confirmDeleteUser(arena: std.mem.Allocator, ctx: pages.Ctx, v: ConfirmUserView) pages.Error![]const u8 {
-    var h = Html.init(arena);
-    try pages.begin(&h, ctx, "Delete user", v.signed);
-    try h.raw("<article>\n<h1>Delete user</h1>\n<p>Delete <strong>");
-    try h.text(v.name);
-    try h.raw("</strong> (");
-    try h.text(v.email);
-    try h.raw(") with all uploads: ");
-    try h.text(v.usage);
-    try h.raw("? This cannot be undone.</p>\n");
-    try uploads_pages.confirmForm(&h, ctx, try userPath(&h, v.id, "/delete"), v.signed.csrf, .{ .path = "/a/users", .label = "Back to Users" });
-    try h.raw("</article>\n");
-    try pages.end(&h);
-    return h.finish();
+    return pages.render(arena, views.ConfirmUser, .{ try pages.shell(arena, ctx, "Delete user", v.signed), v, try userPath(arena, v.id, "/delete") });
 }
 
 pub const UserUploadsView = struct {
@@ -108,24 +62,7 @@ pub const UserUploadsView = struct {
 };
 
 pub fn userUploads(arena: std.mem.Allocator, ctx: pages.Ctx, v: UserUploadsView) pages.Error![]const u8 {
-    var h = Html.init(arena);
-    try pages.begin(&h, ctx, "User uploads", v.signed);
-    try h.raw("<h1>Uploads of ");
-    try h.text(v.name);
-    try h.raw("</h1>\n<p>Total: ");
-    try h.text(v.usage);
-    try h.raw(" &middot; <a");
-    try pages.path(&h, ctx, "href", "/a/users");
-    try h.raw(">Back to Users</a></p>\n");
-    if (v.message) |m| try pages.notice(&h, m);
-    if (v.table.rows.len == 0) {
-        try h.raw("<p>No uploads found.</p>\n");
-    } else {
-        try uploads_pages.table(&h, ctx, v.table);
-    }
-    try uploads_pages.pagination(&h, ctx, v.table.delete_under, v.page, v.last_page);
-    try pages.end(&h);
-    return h.finish();
+    return pages.render(arena, views.UserUploads, .{ try pages.shell(arena, ctx, "User uploads", v.signed), v });
 }
 
 pub const ConfirmUploadView = struct {
@@ -139,20 +76,9 @@ pub const ConfirmUploadView = struct {
 };
 
 pub fn confirmDeleteUpload(arena: std.mem.Allocator, ctx: pages.Ctx, v: ConfirmUploadView) pages.Error![]const u8 {
-    var h = Html.init(arena);
-    try pages.begin(&h, ctx, "Delete upload", v.signed);
-    try h.raw("<article>\n<h1>Delete upload</h1>\n<p>Delete <strong>");
-    try h.text(v.original_name);
-    try h.raw("</strong> (");
-    try h.text(v.name);
-    try h.raw(") of ");
-    try h.text(v.owner);
-    try h.raw("? This cannot be undone.</p>\n");
-    const under = try userPath(&h, v.id, "/uploads");
-    try uploads_pages.confirmForm(&h, ctx, try std.fmt.allocPrint(arena, "{s}/{s}/delete", .{ under, v.name }), v.signed.csrf, .{ .path = under, .label = "Back to the list" });
-    try h.raw("</article>\n");
-    try pages.end(&h);
-    return h.finish();
+    const under = try userPath(arena, v.id, "/uploads");
+    const action = try std.fmt.allocPrint(arena, "{s}/{s}/delete", .{ under, v.name });
+    return pages.render(arena, views.ConfirmUpload, .{ try pages.shell(arena, ctx, "Delete upload", v.signed), v, action, under });
 }
 
 // ---- tests -----------------------------------------------------------------------------------
@@ -180,6 +106,7 @@ test "users: names and addresses are text, buttons only where allowed" {
     try testing.expect(has(page, "u@example.com&quot;") and !has(page, "mailto:"));
     try testing.expect(has(page, "href=\"/z/a/users/8/uploads\""));
     try testing.expect(has(page, "action=\"/z/a/users/8/ban\"") and has(page, "href=\"/z/a/users/8/delete\""));
+    try testing.expect(has(page, "</form> <a role=\"button\" class=\"contrast\"")); // the two buttons stand apart
     try testing.expect(has(page, "action=\"/z/a/users/9/unban\"") and !has(page, "/a/users/9/ban\""));
     try testing.expect(!has(page, "/a/users/1/ban") and !has(page, "/a/users/1/delete"));
     try testing.expect(has(page, "href=\"/z/a/users?page=2\""));

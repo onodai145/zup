@@ -1,0 +1,110 @@
+//! The upload list and the deletion confirmations. The Zig side is web/uploads_pages.zig; `Table`, `Pagination` and
+//! `ConfirmForm` are used by the admin and request pages too.
+const names = @import("../../names.zig");
+const pages = @import("../pages.zig");
+const uploads_pages = @import("../uploads_pages.zig");
+const layout = @import("layout.zig");
+
+pub templ Table(ctx: pages.Ctx, v: uploads_pages.TableView) {
+    <div class="overflow-auto">
+        <table class="uploads">
+            <thead><tr><th>Preview</th><th>Name</th><th>Size</th><th>Views</th><th>Uploaded</th><th></th></tr></thead>
+            <tbody>
+                <!-- A name outside the allowlist (a row the server would not serve either) gets no link, no picture and
+                     no button. -->
+                for (v.rows) |r| {
+                    @Line(ctx, v, r, names.isValidName(r.name))
+                }
+            </tbody>
+        </table>
+    </div>
+}
+
+templ Line(ctx: pages.Ctx, v: uploads_pages.TableView, r: uploads_pages.Row, usable: bool) {
+    <tr>
+        <td>
+            if (usable and v.served and uploads_pages.isImage(r.name)) {
+                <a href="{v.upload_url}{r.name}">
+                    <!-- From this origin, whatever UPLOAD_URL says: the CSP allows images from 'self' only. -->
+                    if (v.thumbnails) {
+                        <img loading="lazy" alt="" src="{ctx.base}/u/uploads/{r.id}/thumbnail" />
+                    } else {
+                        <img loading="lazy" alt="" src="/{r.name}" />
+                    }
+                </a>
+            }
+        </td>
+        <td class="name">
+            if (usable and v.served) {
+                <a href="{v.upload_url}{r.name}">{r.original_name}</a>
+            } else {
+                {r.original_name}
+            }
+        </td>
+        <td>{r.size}</td>
+        <td>{r.views}</td>
+        <td>{r.uploaded}</td>
+        <td>
+            if (usable and v.can_delete) {
+                <form method="post" action="{ctx.base}{v.delete_under}/{r.name}/delete"><input type="hidden" name="csrf" value={v.csrf} /><button type="submit" class="secondary">Delete</button></form>
+            }
+        </td>
+    </tr>
+}
+
+/// Nothing when there is one page.
+pub templ Pagination(ctx: pages.Ctx, under: []const u8, page: u64, last_page: u64) {
+    if (last_page > 1) {
+        <p class="pagination">
+            if (page > 1) {
+                <a href="{ctx.base}{under}?page={page - 1}">Previous</a>
+            }
+            <span>Page {page} of {last_page}</span>
+            if (page < last_page) {
+                <a href="{ctx.base}{under}?page={page + 1}">Next</a>
+            }
+        </p>
+    }
+}
+
+/// The form that does it, and the way back.
+pub templ ConfirmForm(ctx: pages.Ctx, action: []const u8, csrf: []const u8, back: uploads_pages.Back) {
+    <form method="post" action="{ctx.base}{action}"><input type="hidden" name="csrf" value={csrf} /><button type="submit" class="contrast">Delete</button></form>
+    <p><a href="{ctx.base}{back.path}">{back.label}</a></p>
+}
+
+pub templ List(shell: pages.Shell, v: uploads_pages.ListView) {
+    @layout.Layout(shell) {
+        <h1>My Uploads</h1>
+        if (v.message) |m| {
+            @layout.Notice(m)
+        }
+        if (v.rows.len == 0) {
+            <p>No uploads found.</p>
+        } else {
+            <p><a role="button" class="secondary outline" href="{shell.ctx.base}/u/uploads/delete">Delete all uploads</a></p>
+            @Table(shell.ctx, uploads_pages.TableView{ .csrf = v.signed.csrf, .upload_url = v.upload_url, .rows = v.rows, .thumbnails = true })
+        }
+        @Pagination(shell.ctx, "/u/uploads", v.page, v.last_page)
+    }
+}
+
+pub templ ConfirmDelete(shell: pages.Shell, v: uploads_pages.ConfirmView, action: []const u8) {
+    @layout.Layout(shell) {
+        <article>
+            <h1>Delete upload</h1>
+            <p>Delete <strong>{v.original_name}</strong> ({v.name})? This cannot be undone.</p>
+            @ConfirmForm(shell.ctx, action, v.signed.csrf, uploads_pages.to_my_uploads)
+        </article>
+    }
+}
+
+pub templ ConfirmDeleteAll(shell: pages.Shell, signed: pages.Signed) {
+    @layout.Layout(shell) {
+        <article>
+            <h1>Delete all uploads</h1>
+            <p>Delete all {signed.upload_count} uploads? This cannot be undone.</p>
+            @ConfirmForm(shell.ctx, "/u/uploads/delete", signed.csrf, uploads_pages.to_my_uploads)
+        </article>
+    }
+}
