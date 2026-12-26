@@ -271,6 +271,9 @@ def http():
         data = ask(b"GET http://other.localhost/login HTTP/1.1\r\n" + host + close)
         check("an absolute-form target naming another host is not served as ours", data.startswith(b"HTTP/1.1 404 "), data[:200])
 
+        data = ask(b"PROPFIND /nothing.txt HTTP/1.1\r\n" + host + b"\r\n")
+        check("a method zup does not know is a 400", data.startswith(b"HTTP/1.1 400 "), data[:200])
+
         # `?key=` is how some clients send the API key: it must be in no log line.
         secret = "s3cr3tK3yInTheQuery"
         ask(f"GET /nothing.txt?key={secret} HTTP/1.1\r\n".encode() + host + close)
@@ -324,6 +327,13 @@ def bounds():
         login = b"POST /login HTTP/1.1\r\n" + host + b"Content-Type: application/x-www-form-urlencoded\r\n"
         data = ask(login + chunked + chunks(b"email=" + b"a" * 100_000))
         check("a chunked form over the limit is a 413", data.startswith(b"HTTP/1.1 413 "), data[:200])
+
+        s = conn()
+        s.sendall(login + b"Content-Length: 100\r\n\r\nemail=a")
+        s.shutdown(socket.SHUT_WR)
+        data = recv_all(s)
+        s.close()
+        check("a form cut short is a 400, not acted on", data.startswith(b"HTTP/1.1 400 "), data[:200])
 
         s = conn()
         s.sendall(login + b"Content-Length: 100\r\n\r\n")

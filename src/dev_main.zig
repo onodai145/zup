@@ -11,11 +11,17 @@ const password = @import("web/password.zig");
 const proxy = @import("proxy.zig");
 const server = @import("server.zig");
 const conn_guard = @import("conn_guard.zig");
+const GuardIo = @import("guard_io.zig").GuardIo;
 const upload_limit = @import("upload_limit.zig");
 const web = @import("web/ui.zig");
 
+/// dusty's debug lines hold the request's URL, and with it `?key=` (web framework spec, section 5).
+pub const std_options: std.Options = .{ .log_scope_levels = &.{.{ .scope = .dusty, .level = .info }} };
+
 pub fn main(init: std.process.Init) !void {
-    const io = init.io;
+    var guard_io: GuardIo = .init(init.gpa, .{ .argv0 = .init(init.minimal.args), .environ = init.minimal.environ });
+    defer guard_io.deinit();
+    const io = guard_io.io();
     var args = init.minimal.args.iterate();
     _ = args.next();
     const storage_dir = args.next() orelse return error.UsageStorageDirRequired;
@@ -84,12 +90,11 @@ pub fn main(init: std.process.Init) !void {
         .max_per_source = cfg.max_connections_per_ip,
     });
     defer guard.deinit();
+    guard_io.watch(&guard, cfg.trusted_proxies, cfg.client_ip_header);
     var uploads = upload_limit.UploadLimits.init(init.gpa, cfg.upload_rate_limit, cfg.upload_failure_limit);
     defer uploads.deinit();
-    var app: server.App(FakeDb) = .{ .gpa = init.gpa, .io = io, .cfg = &cfg, .db = &db, .root = root, .debounce = &debounce, .ui = &ui_state, .guard = &guard, .uploads = &uploads };
+    var app: server.App(FakeDb) = .{ .gpa = init.gpa, .io = io, .cfg = &cfg, .db = &db, .root = root, .debounce = &debounce, .ui = &ui_state, .guard_io = &guard_io, .uploads = &uploads };
     const addr = try Io.net.IpAddress.parse(cfg.listen_host, cfg.listen_port);
-    var listener = try addr.listen(io, .{ .reuse_address = true });
-    defer listener.deinit(io);
-    std.log.info("dev server on {s}:{d}, key=devkey, UI login dev@example.com / devpass", .{ cfg.listen_host, cfg.listen_port });
-    app.serve(&listener);
+    const announce = try std.fmt.allocPrint(init.arena.allocator(), "dev server on {s}:{d}, key=devkey, UI login dev@example.com / devpass", .{ cfg.listen_host, cfg.listen_port });
+    try app.serve(addr, announce);
 }
