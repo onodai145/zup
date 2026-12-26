@@ -195,20 +195,30 @@ pub fn App(comptime Db: type) type {
             const path = if (q) |i| target[0..i] else target;
             const query = if (q) |i| target[i + 1 ..] else "";
             const host = hostOnly(headers.host);
+            const on_ui = ui.matches(self.cfg, path) and std.ascii.eqlIgnoreCase(host, self.cfg.upload_host);
+
+            // Only a form post to the web UI is read to its end and kept (an upload reads its own and always closes).
+            // Before it keeps a connection std.http.Server discards what is left of a body, and panics when that body
+            // ends early (issue #28). So any other request with a body is answered and closed: nothing of the body is
+            // discarded, and none of it is read as the next request.
+            const declares_body = req.head.transfer_encoding != .none or (req.head.content_length orelse 0) != 0;
+            const unread_body = declares_body and !(on_ui and req.head.method == .POST);
+            if (unread_body) req.head.keep_alive = false;
 
             if (req.head.method == .POST and std.mem.eql(u8, path, "/api/upload")) {
                 return self.handleUpload(arena, req, headers, query, conn);
             }
-            if (ui.matches(self.cfg, path) and std.ascii.eqlIgnoreCase(host, self.cfg.upload_host)) {
-                return self.handleUi(arena, req, headers, path, query, conn);
-            }
-            if ((req.head.method == .GET or req.head.method == .HEAD) and
-                path.len > 1 and path[0] == '/' and std.ascii.eqlIgnoreCase(host, self.cfg.upload_host))
-            {
-                return self.handleDownload(arena, req, headers, path[1..]);
-            }
-            try req.respond("Not Found\n", .{ .status = .not_found });
-            return true;
+            const keep = route: {
+                if (on_ui) break :route try self.handleUi(arena, req, headers, path, query, conn);
+                if ((req.head.method == .GET or req.head.method == .HEAD) and
+                    path.len > 1 and path[0] == '/' and std.ascii.eqlIgnoreCase(host, self.cfg.upload_host))
+                {
+                    break :route try self.handleDownload(arena, req, headers, path[1..]);
+                }
+                try req.respond("Not Found\n", .{ .status = .not_found });
+                break :route true;
+            };
+            return keep and !unread_body;
         }
 
         /// The web UI (spec 2a). The POST body is read here, bounded; the decisions are `ui.Ui.handle`'s.

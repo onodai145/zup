@@ -156,6 +156,66 @@ def limits():
         check("after two bad keys even a good one waits", codes == [401, 401] and status == 429, (codes, status))
 
 
+def exchange(request, shut=True, upload_first=False):
+    """What comes back for `request` from a server of its own, and whether that server is still running.
+    `shut` closes the sending side, so a declared body ends early."""
+    with Server() as srv:
+        if upload_first:
+            name = upload(b"hello")[2].decode().split('"url":"')[1].split('"')[0].rsplit("/", 1)[1]
+            request = request.replace(b"NAME", name.encode())
+        s = conn()
+        s.sendall(request)
+        if shut:
+            s.shutdown(socket.SHUT_WR)
+        data = b""
+        s.settimeout(1.5)
+        try:
+            while True:
+                more = s.recv(65536)
+                if not more:
+                    break
+                data += more
+        except OSError:
+            pass
+        s.close()
+        time.sleep(0.2)
+        return data, srv.p.poll() is None
+
+
+def unread_bodies():
+    """Bodies zup does not read (issue #28): answered at once, then the connection is closed."""
+    host = b"Host: files.localhost\r\n"
+    ten = b"Content-Length: 10\r\n\r\n"
+
+    def closes(label, request, status, **kw):
+        data, running = exchange(request, **kw)
+        ok = (running and data.startswith(b"HTTP/1.1 %d " % status) and data.count(b"HTTP/1.1 ") == 1
+              and b"\r\nconnection: close\r\n" in data)
+        check(label, ok, (running, data[:200]))
+
+    for method in (b"GET", b"HEAD", b"PUT", b"POST"):
+        closes("%s of an unknown file with a body cut short" % method.decode(),
+               method + b" /nothing.txt HTTP/1.1\r\n" + host + ten, 404)
+    closes("GET of a stored file with a body cut short", b"GET /NAME HTTP/1.1\r\n" + host + ten, 200, upload_first=True)
+    closes("a client that never sends the body is answered at once",
+           b"GET /nothing.txt HTTP/1.1\r\n" + host + ten, 404, shut=False)
+    closes("POST to a UI path on another host, body cut short",
+           b"POST /login HTTP/1.1\r\nHost: other.localhost\r\n" + ten, 404)
+    inner = b"GET /nothing.txt HTTP/1.1\r\n" + host + b"\r\n"
+    closes("an unread body is not taken for the next request",
+           b"GET /nothing.txt HTTP/1.1\r\n" + host + b"Content-Length: %d\r\n\r\n" % len(inner) + inner, 404,
+           shut=False)
+
+    for label, rest in (("Content-Length", ten), ("chunked", b"Transfer-Encoding: chunked\r\n\r\n5\r\nab"),
+                        ("chunked without its end", b"Transfer-Encoding: chunked\r\n\r\n0\r\n")):
+        data, running = exchange(b"POST /login HTTP/1.1\r\n" + host + rest)
+        check("a form post cut short leaves the server running (%s)" % label, running, data[:200])
+
+    empty = b"POST /nothing.txt HTTP/1.1\r\n" + host + b"Content-Length: 0\r\n\r\n"
+    data, running = exchange(empty + empty, shut=False)
+    check("an empty body keeps the connection", running and data.count(b"HTTP/1.1 404 ") == 2, (running, data[:300]))
+
+
 def timeouts():
     with Server(*TIMES, "PER_UPLOAD_LIMIT=20") as srv:
         took = closed_within(conn(), 8)
@@ -276,6 +336,7 @@ def caps():
             s.close()
 
 
+unread_bodies()
 timeouts()
 caps()
 limits()
