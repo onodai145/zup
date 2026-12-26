@@ -59,7 +59,10 @@ pub fn App(comptime Db: type) type {
                 .max_connections = null,
                 // max_body_size 0: a body a handler did not read is never discarded to keep the
                 // connection, it is closed (issue #28). The body readers are not limited by it.
-                .request = .{ .decompress = false, .max_header_count = max_header_count, .max_body_size = 0 },
+                // keep_buffers_between_requests off: a connection waiting for its next request gives
+                // its buffers back, so they grow with the requests being served, not with the
+                // connections held open (dusty never shrinks the pool they come from).
+                .request = .{ .decompress = false, .max_header_count = max_header_count, .max_body_size = 0, .keep_buffers_between_requests = false },
             }, self);
             defer server.deinit();
             // Every method and every path: the routing is `route`.

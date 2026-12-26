@@ -77,6 +77,7 @@ dusty の設定:
 | `request.max_header_count` | 100 | 既定の 64 は、今(個数の上限なし)より厳しい |
 | `request.buffer_size` | 16 KiB(既定) | 今のヘッダの上限と同じ |
 | `request.max_body_size` | 0 | ハンドラが読まなかった本文を、接続を保つために読み捨てない(閉じる。Issue #28)。`req.reader` で読む本文は、この上限を受けない |
+| `request.keep_buffers_between_requests` | `false` | 次のリクエストを待つ接続は、読み書きのバッファを返す。保持される量が、開いている接続数ではなく、同時に処理している数で決まる(dusty のプールは縮まない) |
 
 ### 4.2 サーバー側の経路
 
