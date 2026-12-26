@@ -3,5 +3,11 @@
     .version = "0.1.1",
     .minimum_zig_version = "0.17.1",
     .paths = .{""},
+    .dependencies = .{
+        .dusty = .{
+            .url = "git+https://github.com/lalinsky/dusty?ref=v0.6.0#102b0c76eee2ed9c0ea3fff199473a7d731eb258",
+            .hash = "dusty-0.6.0-Qdw7RhVxJgA6uMKSP4-Ll-7uj8fkY7BJQ9VcRFMAFVk0",
+        },
+    },
     .fingerprint = 0xa46ac81bf2e3ad2f,
 }

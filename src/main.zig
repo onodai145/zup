@@ -9,6 +9,7 @@ const mysql = @import("db/mysql.zig");
 const outbox = @import("mail/outbox.zig");
 const server = @import("server.zig");
 const conn_guard = @import("conn_guard.zig");
+const GuardIo = @import("guard_io.zig").GuardIo;
 const upload_limit = @import("upload_limit.zig");
 const smtp_curl = @import("mail/smtp_curl.zig");
 const verify_curl = @import("captcha/verify_curl.zig");
@@ -21,6 +22,9 @@ const image_selftest = @import("image/selftest.zig");
 const image_thumbnails = @import("image/thumbnails.zig");
 
 const log = std.log.scoped(.zup);
+
+/// dusty's debug lines hold the request's URL, and with it `?key=` (web framework spec, section 5).
+pub const std_options: std.Options = .{ .log_scope_levels = &.{.{ .scope = .dusty, .level = .info }} };
 
 /// Environment variables plus `.env` from the working directory (if any).
 /// Real environment variables win over the file, as in Laravel.
@@ -39,7 +43,10 @@ pub fn main(init: std.process.Init) !void {
         _ = args.next();
         if (args.next()) |a| if (std.mem.eql(u8, a, "image-worker")) image_worker.run();
     }
-    const io = init.io;
+    // The whole process runs on one `Io`, which puts the connection guard under the server's sockets.
+    var guard_io: GuardIo = .init(init.gpa, .{ .argv0 = .init(init.minimal.args), .environ = init.minimal.environ });
+    defer guard_io.deinit();
+    const io = guard_io.io();
     const arena = init.arena.allocator();
     log.info("zup {s}", .{build_version.string});
 
@@ -160,11 +167,10 @@ pub fn main(init: std.process.Init) !void {
         .max_per_source = cfg.max_connections_per_ip,
     });
     defer guard.deinit();
+    guard_io.watch(&guard, cfg.trusted_proxies, cfg.client_ip_header);
     var uploads = upload_limit.UploadLimits.init(init.gpa, cfg.upload_rate_limit, cfg.upload_failure_limit);
     defer uploads.deinit();
-    var app: server.App(mysql.Db) = .{ .gpa = init.gpa, .io = io, .cfg = &cfg, .db = &db, .root = root, .debounce = &debounce, .ui = &ui_state, .guard = &guard, .uploads = &uploads };
-    var listener = try addr.listen(io, .{ .reuse_address = true });
-    defer listener.deinit(io);
-    log.info("listening on {s}:{d}, uploads at {s}, web UI at {s}/", .{ cfg.listen_host, cfg.listen_port, cfg.upload_url, cfg.ui_base_path });
-    app.serve(&listener);
+    var app: server.App(mysql.Db) = .{ .gpa = init.gpa, .io = io, .cfg = &cfg, .db = &db, .root = root, .debounce = &debounce, .ui = &ui_state, .guard_io = &guard_io, .uploads = &uploads };
+    const announce = try std.fmt.allocPrint(arena, "listening on {s}:{d}, uploads at {s}, web UI at {s}/", .{ cfg.listen_host, cfg.listen_port, cfg.upload_url, cfg.ui_base_path });
+    try app.serve(addr, announce);
 }

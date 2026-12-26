@@ -7,6 +7,7 @@ comptime {
     _ = @import("disposition.zig");
     _ = @import("download.zig");
     _ = @import("format.zig");
+    _ = @import("guard_io.zig");
     _ = @import("image/orient.zig");
     _ = @import("image/runner.zig");
     _ = @import("image/sandbox.zig");

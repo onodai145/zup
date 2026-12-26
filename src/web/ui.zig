@@ -24,6 +24,7 @@ const session = @import("session.zig");
 const throttle = @import("throttle.zig");
 const tz = @import("tz.zig");
 const thumbnails = @import("../image/thumbnails.zig");
+const dusty = @import("dusty");
 const uploads_ui = @import("uploads_ui.zig");
 
 const log = std.log.scoped(.ui);
@@ -169,8 +170,26 @@ pub const Response = struct {
 /// A signed-in request on its way to a page under `/u`.
 pub const Viewer = struct { user: model.LoginUser, csrf: []const u8 };
 
-/// The pages under `/u` (2b spec, section 3) and `/a` (2c spec, section 3).
-const Route = union(enum) {
+/// Who may see a page. `.admin` answers 404 to everyone else.
+const Access = enum { public, login, admin };
+
+/// The methods a page takes; `.get` includes HEAD. `.own`: the handler decides.
+const Methods = enum { get, post, both, own };
+
+/// What has to be switched on for the page to exist (2d spec, section 3).
+const Needs = enum { nothing, mail, requests };
+
+/// What answers a path: `Ui.answer` has one arm per value.
+const Page = enum {
+    home,
+    login,
+    logout,
+    asset,
+    register,
+    register_verify,
+    password_email,
+    password_reset,
+    password_link,
     home_alias,
     resources,
     script,
@@ -179,45 +198,63 @@ const Route = union(enum) {
     reset_key,
     uploads,
     delete_all,
-    /// The name as it came in the path; the handler checks it.
-    delete_one: []const u8,
-    /// `/u/uploads/{id}/thumbnail`
-    thumbnail: u64,
+    delete_one,
+    thumbnail,
     admin_home,
     admin_users,
     admin_requests,
-    admin_accept: u64,
-    admin_reject: u64,
-    admin_ban: u64,
-    admin_unban: u64,
-    admin_uploads: u64,
-    admin_user_delete: u64,
-    admin_upload_delete: struct { id: u64, name: []const u8 },
+    admin_accept,
+    admin_reject,
+    admin_ban,
+    admin_unban,
+    admin_uploads,
+    admin_user_delete,
+    admin_upload_delete,
+};
 
-    const Methods = enum { get, post, both };
+const Row = struct {
+    /// Below `UI_BASE_PATH`, as dusty's router writes it. `:id` takes digits only.
+    path: []const u8,
+    page: Page,
+    access: Access = .login,
+    methods: Methods = .get,
+    needs: Needs = .nothing,
+    /// The path also matches with its last part left empty: a link cut off after the last `/` is
+    /// answered as a bad link is.
+    empty_value: bool = false,
+};
 
-    fn methods(self: Route) Methods {
-        return switch (self) {
-            .home_alias, .uploads, .thumbnail, .resources, .script, .faq, .admin_home, .admin_users, .admin_uploads, .admin_requests => .get,
-            .delete_all, .delete_one, .preferences, .admin_user_delete, .admin_upload_delete, .admin_reject => .both,
-            .reset_key, .admin_ban, .admin_unban, .admin_accept => .post,
-        };
-    }
-
-    fn adminOnly(self: Route) bool {
-        return switch (self) {
-            .admin_home, .admin_users, .admin_ban, .admin_unban, .admin_uploads, .admin_user_delete, .admin_upload_delete, .admin_requests, .admin_accept, .admin_reject => true,
-            .home_alias, .resources, .script, .faq, .preferences, .reset_key, .uploads, .thumbnail, .delete_all, .delete_one => false,
-        };
-    }
-
-    /// These exist only while mail is on and approval is required (2d spec, section 3).
-    fn needsRequests(self: Route) bool {
-        return switch (self) {
-            .admin_requests, .admin_accept, .admin_reject => true,
-            else => false,
-        };
-    }
+/// Every path of the UI (2a to 3b specs).
+const table = [_]Row{
+    .{ .path = "/", .page = .home },
+    .{ .path = "/login", .page = .login, .access = .public, .methods = .both },
+    .{ .path = "/logout", .page = .logout, .access = .public, .methods = .post },
+    .{ .path = "/assets/*path", .page = .asset, .access = .public },
+    .{ .path = "/register", .page = .register, .access = .public, .methods = .own, .needs = .mail },
+    .{ .path = "/register/verify/:code", .page = .register_verify, .access = .public, .methods = .own, .needs = .mail, .empty_value = true },
+    .{ .path = "/password/email", .page = .password_email, .access = .public, .methods = .own, .needs = .mail },
+    .{ .path = "/password/reset", .page = .password_reset, .access = .public, .methods = .own, .needs = .mail },
+    .{ .path = "/password/reset/:token", .page = .password_link, .access = .public, .methods = .own, .needs = .mail, .empty_value = true },
+    .{ .path = "/u", .page = .home_alias },
+    .{ .path = "/u/resources", .page = .resources },
+    .{ .path = "/u/resources/scripts/bash", .page = .script },
+    .{ .path = "/u/faq", .page = .faq },
+    .{ .path = "/u/preferences", .page = .preferences, .methods = .both },
+    .{ .path = "/u/resetkey", .page = .reset_key, .methods = .post },
+    .{ .path = "/u/uploads", .page = .uploads },
+    .{ .path = "/u/uploads/delete", .page = .delete_all, .methods = .both },
+    .{ .path = "/u/uploads/:id/thumbnail", .page = .thumbnail },
+    .{ .path = "/u/uploads/:name/delete", .page = .delete_one, .methods = .both },
+    .{ .path = "/a", .page = .admin_home, .access = .admin },
+    .{ .path = "/a/users", .page = .admin_users, .access = .admin },
+    .{ .path = "/a/users/requests", .page = .admin_requests, .access = .admin, .needs = .requests },
+    .{ .path = "/a/users/:id/accept", .page = .admin_accept, .access = .admin, .methods = .post, .needs = .requests },
+    .{ .path = "/a/users/:id/reject", .page = .admin_reject, .access = .admin, .methods = .both, .needs = .requests },
+    .{ .path = "/a/users/:id/ban", .page = .admin_ban, .access = .admin, .methods = .post },
+    .{ .path = "/a/users/:id/unban", .page = .admin_unban, .access = .admin, .methods = .post },
+    .{ .path = "/a/users/:id/uploads", .page = .admin_uploads, .access = .admin },
+    .{ .path = "/a/users/:id/delete", .page = .admin_user_delete, .access = .admin, .methods = .both },
+    .{ .path = "/a/users/:id/uploads/:name/delete", .page = .admin_upload_delete, .access = .admin, .methods = .both },
 };
 
 /// `{id}`: digits only.
@@ -227,58 +264,75 @@ fn accountId(s: []const u8) ?u64 {
     return std.fmt.parseInt(u64, s, 10) catch null;
 }
 
-/// What follows `/a/users/`.
-fn adminUserRoute(rest: []const u8) ?Route {
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
-    const id = accountId(rest[0..slash]) orelse return null;
-    const action = rest[slash + 1 ..];
-    if (std.mem.eql(u8, action, "ban")) return .{ .admin_ban = id };
-    if (std.mem.eql(u8, action, "unban")) return .{ .admin_unban = id };
-    if (std.mem.eql(u8, action, "delete")) return .{ .admin_user_delete = id };
-    if (std.mem.eql(u8, action, "uploads")) return .{ .admin_uploads = id };
-    if (std.mem.eql(u8, action, "accept")) return .{ .admin_accept = id };
-    if (std.mem.eql(u8, action, "reject")) return .{ .admin_reject = id };
-    const uploads = "uploads/";
-    if (std.mem.startsWith(u8, action, uploads)) {
-        // `uploads/delete` is not a name: the tail is matched on its own.
-        const tail = action[uploads.len..];
-        if (std.mem.endsWith(u8, tail, "/delete")) {
-            const name = tail[0 .. tail.len - "/delete".len];
-            if (name.len > 0 and std.mem.indexOfScalar(u8, name, '/') == null) {
-                return .{ .admin_upload_delete = .{ .id = id, .name = name } };
-            }
-        }
-    }
-    return null;
-}
+/// The table in dusty's router, used to match a path and nothing else: there is no server or socket behind it.
+const Routes = struct {
+    router: dusty.Router(void),
 
-fn route(rel: []const u8) ?Route {
-    if (std.mem.eql(u8, rel, "/u")) return .home_alias;
-    if (std.mem.eql(u8, rel, "/u/resources")) return .resources;
-    if (std.mem.eql(u8, rel, "/u/resources/scripts/bash")) return .script;
-    if (std.mem.eql(u8, rel, "/u/faq")) return .faq;
-    if (std.mem.eql(u8, rel, "/u/preferences")) return .preferences;
-    if (std.mem.eql(u8, rel, "/u/resetkey")) return .reset_key;
-    const uploads = "/u/uploads";
-    if (std.mem.eql(u8, rel, uploads)) return .uploads;
-    if (std.mem.startsWith(u8, rel, uploads ++ "/")) {
-        const rest = rel[uploads.len + 1 ..];
-        if (std.mem.eql(u8, rest, "delete")) return .delete_all;
-        if (std.mem.endsWith(u8, rest, "/thumbnail")) {
-            if (accountId(rest[0 .. rest.len - "/thumbnail".len])) |id| return .{ .thumbnail = id };
-        }
-        if (std.mem.endsWith(u8, rest, "/delete")) {
-            const name = rest[0 .. rest.len - "/delete".len];
-            if (name.len > 0 and std.mem.indexOfScalar(u8, name, '/') == null) return .{ .delete_one = name };
-        }
+    const Found = struct {
+        row: Row,
+        /// The `:name`, `:code`, `:token` or `*path` part, as written; "" where there is none.
+        value: []const u8 = "",
+        /// The `:id` part; 0 where there is none.
+        id: u64 = 0,
+    };
+
+    fn none(_: *dusty.Request, _: *dusty.Response) !void {}
+
+    fn init(gpa: Allocator) Routes {
+        var router = dusty.Router(void).init(gpa);
+        inline for (table) |row| router.any(row.path, none);
+        return .{ .router = router };
     }
-    if (std.mem.eql(u8, rel, "/a")) return .admin_home;
-    const users = "/a/users";
-    if (std.mem.eql(u8, rel, users)) return .admin_users;
-    if (std.mem.eql(u8, rel, users ++ "/requests")) return .admin_requests;
-    if (std.mem.startsWith(u8, rel, users ++ "/")) return adminUserRoute(rel[users.len + 1 ..]);
-    return null;
-}
+
+    fn deinit(self: *Routes) void {
+        self.router.deinit();
+    }
+
+    /// The row of a path below the prefix, or null. The path is taken as written: dusty alone would
+    /// also give `//login`, `/login/` and `/%6Cogin` to `/login`.
+    fn match(self: *const Routes, arena: Allocator, rel: []const u8) Allocator.Error!?Found {
+        for (table) |row| {
+            if (!row.empty_value) continue;
+            const stem = row.path[0 .. std.mem.lastIndexOfScalar(u8, row.path, '/').? + 1];
+            if (std.mem.eql(u8, rel, stem)) return .{ .row = row };
+        }
+        if (std.mem.indexOf(u8, rel, "//") != null or std.mem.indexOfScalar(u8, rel, '%') != null) return null;
+        if (rel.len > 1 and rel[rel.len - 1] == '/') return null;
+
+        // `splitTarget` and `findHandler` need no parser and no transport, so neither is made. An
+        // upgrade of dusty that reads one of them crashes the UI's tests, which all route through here.
+        var request: dusty.Request = .{ .method = .get, .url = rel, .arena = arena, .parser = undefined, .transport = undefined };
+        request.splitTarget() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        const hit = (self.router.findHandler(&request) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        }) orelse return null;
+        for (table) |row| {
+            if (!std.mem.eql(u8, row.path, hit.info.path)) continue;
+            var found: Found = .{ .row = row };
+            found.value = request.params.get("name") orelse request.params.get("code") orelse
+                request.params.get("token") orelse request.params.get("path") orelse "";
+            if (request.params.get("id")) |id| found.id = accountId(id) orelse return null;
+            return found;
+        }
+        return null;
+    }
+};
+
+/// What a matched request is answered from.
+const Call = struct {
+    arena: Allocator,
+    req: Request,
+    now_ms: i64,
+    page: Page,
+    value: []const u8,
+    id: u64,
+    /// Set for every page that is not public.
+    viewer: ?Viewer = null,
+};
 
 /// What the UI keeps in memory. Created once at startup.
 pub const State = struct {
@@ -320,6 +374,7 @@ pub const State = struct {
     /// The captcha of the registration and of the reset request (3b spec); null when it is off. main.zig sets it.
     captcha: ?*const captcha.Checker = null,
     io: Io,
+    routes: Routes,
 
     pub fn init(gpa: Allocator, io: Io, cfg: *const Config) !State {
         var login_key: csrf.LoginKey = undefined;
@@ -331,6 +386,7 @@ pub const State = struct {
         const zones = try tz.Zones.load(gpa, io, zone_dir);
         if (zones.names.len <= 1) log.warn("no time zone list in {s}: only UTC can be chosen", .{tz.zoneinfo_dir});
         return .{
+            .routes = .init(gpa),
             .login_key = login_key,
             .sessions = session.Store.init(gpa, @as(i64, cfg.session_lifetime_min) * 60 * 1000),
             .throttle = throttle.Limiter.init(gpa),
@@ -352,6 +408,7 @@ pub const State = struct {
     }
 
     pub fn deinit(self: *State) void {
+        self.routes.deinit();
         self.sessions.deinit();
         self.throttle.deinit();
         self.sources.deinit();
@@ -457,93 +514,94 @@ pub fn Ui(comptime Db: type) type {
 
         /// Errors are the database's (and out-of-memory): the caller turns them into a 503 / 500.
         pub fn handle(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
-            const rel = relative(self.cfg.ui_base_path, req.path) orelse return self.problem(arena, .not_found, "Not Found", "There is nothing here.");
+            const rel = relative(self.cfg.ui_base_path, req.path) orelse return self.notFound(arena);
             if (rel.len == 0) return self.redirect(arena, .moved_permanently, "/");
-            if (std.mem.eql(u8, rel, "/")) {
-                if (req.method != .GET and req.method != .HEAD) return methodNotAllowed("GET, HEAD");
-                return self.accountPage(arena, req, now_ms);
-            }
-            if (std.mem.eql(u8, rel, "/login")) return switch (req.method) {
-                .GET, .HEAD => self.loginForm(arena, req, now_ms),
-                .POST => self.loginSubmit(arena, req, now_ms),
-                else => methodNotAllowed("GET, HEAD, POST"),
+            const found = (try self.state.routes.match(arena, rel)) orelse return self.notFound(arena);
+            const row = found.row;
+            const exists = switch (row.needs) {
+                .nothing => true,
+                // Off until `APP_URL` and `MAIL_HOST` are both set (2d spec, section 3).
+                .mail => self.state.mail != null,
+                .requests => self.requestsOn(),
             };
-            if (std.mem.eql(u8, rel, "/logout")) {
-                if (req.method != .POST) return methodNotAllowed("POST");
-                return self.logout(arena, req, now_ms);
-            }
-            if (std.mem.startsWith(u8, rel, "/assets/")) {
-                if (req.method != .GET and req.method != .HEAD) return methodNotAllowed("GET, HEAD");
-                return self.asset(arena, req, rel["/assets/".len..]);
-            }
-            if (register_ui.route(rel)) |page| {
-                // Off until `APP_URL` and `MAIL_HOST` are both set (2d spec, section 3).
-                const mail = self.state.mail orelse return self.notFound(arena);
-                return register_ui.handle(self, arena, req, now_ms, page, mail);
-            }
-            if (password_ui.route(rel)) |page| {
-                // Off until `APP_URL` and `MAIL_HOST` are both set (2d spec, section 3).
-                const mail = self.state.mail orelse return self.notFound(arena);
-                return password_ui.handle(self, arena, req, now_ms, page, mail);
-            }
-            if (route(rel)) |r| {
-                if (r.needsRequests() and !self.requestsOn()) return self.notFound(arena);
-                return self.signedRoute(arena, req, r, now_ms);
-            }
-            return self.notFound(arena);
+            if (!exists) return self.notFound(arena);
+            const call: Call = .{ .arena = arena, .req = req, .now_ms = now_ms, .page = row.page, .value = found.value, .id = found.id };
+            if (row.access != .public) return self.signedRoute(row, call);
+            if (methodRefusal(row.methods, req.method)) |no| return no;
+            return self.answer(call);
         }
 
-        fn methodRefusal(r: Route, method: http.Method) ?Response {
+        fn methodRefusal(methods: Methods, method: http.Method) ?Response {
             const get = method == .GET or method == .HEAD;
             const post = method == .POST;
-            switch (r.methods()) {
+            switch (methods) {
                 .get => if (!get) return methodNotAllowed("GET, HEAD"),
                 .post => if (!post) return methodNotAllowed("POST"),
                 .both => if (!get and !post) return methodNotAllowed("GET, HEAD, POST"),
+                .own => {},
             }
             return null;
         }
 
-        /// The pages under `/u` and `/a`: every one needs a session, and every POST the Origin and
-        /// the token.
-        fn signedRoute(self: Self, arena: Allocator, req: Request, r: Route, now_ms: i64) !Response {
-            const post = req.method == .POST;
+        /// The pages that need a session: every POST to one also needs the Origin and the token.
+        fn signedRoute(self: Self, row: Row, call: Call) !Response {
+            const arena = call.arena;
+            const req = call.req;
+            const admin = row.access == .admin;
             // The pages under /a answer 404 to anyone who is not an admin, whatever the method, so
             // for them the method is looked at after the session (2c spec, section 3).
-            if (!r.adminOnly()) if (methodRefusal(r, req.method)) |no| return no;
-            const a = try self.authenticate(arena, req, now_ms);
+            if (!admin) if (methodRefusal(row.methods, req.method)) |no| return no;
+            const a = try self.authenticate(arena, req, call.now_ms);
             const user = a.user orelse return self.toLogin(arena, a, req.secure);
-            if (r.adminOnly()) {
+            if (admin) {
                 if (!user.isPrivileged()) return self.notFound(arena);
-                if (methodRefusal(r, req.method)) |no| return no;
+                if (methodRefusal(row.methods, req.method)) |no| return no;
             }
             const s = a.session.?;
-            if (post) {
+            if (req.method == .POST) {
                 if (!csrf.originOk(req.origin, req.host)) return self.forbidden(arena, .{}, req.secure);
                 if (!csrf.tokenMatches(&s.csrf, try forms.field(arena, req.body, "csrf"))) return self.forbidden(arena, .{}, req.secure);
             }
-            const viewer: Viewer = .{ .user = user, .csrf = try arena.dupe(u8, &s.csrf) };
-            return switch (r) {
+            var signed_call = call;
+            signed_call.viewer = .{ .user = user, .csrf = try arena.dupe(u8, &s.csrf) };
+            return self.answer(signed_call);
+        }
+
+        fn answer(self: Self, c: Call) !Response {
+            const arena = c.arena;
+            const req = c.req;
+            const now_ms = c.now_ms;
+            return switch (c.page) {
+                .login => if (req.method == .POST) self.loginSubmit(arena, req, now_ms) else self.loginForm(arena, req, now_ms),
+                .logout => self.logout(arena, req, now_ms),
+                .asset => self.asset(arena, req, c.value),
+                // `.needs = .mail` on these five rows: the queue is there.
+                .register => register_ui.handle(self, arena, req, now_ms, .form, self.state.mail.?),
+                .register_verify => register_ui.handle(self, arena, req, now_ms, .{ .verify = c.value }, self.state.mail.?),
+                .password_email => password_ui.handle(self, arena, req, now_ms, .request, self.state.mail.?),
+                .password_reset => password_ui.handle(self, arena, req, now_ms, .set, self.state.mail.?),
+                .password_link => password_ui.handle(self, arena, req, now_ms, .{ .link = c.value }, self.state.mail.?),
+                .home => self.accountPage(arena, req, c.viewer.?),
                 .home_alias => self.redirect(arena, .see_other, "/"),
-                .reset_key => account_ui.resetKey(self, arena, viewer, now_ms),
-                .preferences => account_ui.preferences(self, arena, req, viewer, now_ms),
-                .resources => account_ui.resources(self, arena, viewer),
+                .reset_key => account_ui.resetKey(self, arena, c.viewer.?, now_ms),
+                .preferences => account_ui.preferences(self, arena, req, c.viewer.?, now_ms),
+                .resources => account_ui.resources(self, arena, c.viewer.?),
                 .script => account_ui.script(self, arena),
-                .faq => account_ui.faq(self, arena, viewer),
-                .uploads => uploads_ui.list(self, arena, req, viewer),
-                .delete_all => uploads_ui.deleteAll(self, arena, req, viewer),
-                .delete_one => |name| uploads_ui.deleteOne(self, arena, req, viewer, name),
-                .thumbnail => |id| uploads_ui.thumbnail(self, arena, viewer, id),
+                .faq => account_ui.faq(self, arena, c.viewer.?),
+                .uploads => uploads_ui.list(self, arena, req, c.viewer.?),
+                .delete_all => uploads_ui.deleteAll(self, arena, req, c.viewer.?),
+                .delete_one => uploads_ui.deleteOne(self, arena, req, c.viewer.?, c.value),
+                .thumbnail => uploads_ui.thumbnail(self, arena, c.viewer.?, c.id),
                 .admin_home => self.redirect(arena, .see_other, if (self.requestsOn()) "/a/users/requests" else "/a/users"),
-                .admin_requests => requests_ui.list(self, arena, req, viewer),
-                .admin_accept => |id| requests_ui.accept(self, arena, viewer, id, now_ms),
-                .admin_reject => |id| requests_ui.reject(self, arena, req, viewer, id),
-                .admin_users => admin_ui.users(self, arena, req, viewer),
-                .admin_ban => |id| admin_ui.setBanned(self, arena, viewer, id, true, now_ms),
-                .admin_unban => |id| admin_ui.setBanned(self, arena, viewer, id, false, now_ms),
-                .admin_uploads => |id| admin_ui.uploads(self, arena, req, viewer, id),
-                .admin_upload_delete => |p| admin_ui.deleteUpload(self, arena, req, viewer, p.id, p.name),
-                .admin_user_delete => |id| admin_ui.deleteUser(self, arena, req, viewer, id, now_ms),
+                .admin_requests => requests_ui.list(self, arena, req, c.viewer.?),
+                .admin_accept => requests_ui.accept(self, arena, c.viewer.?, c.id, now_ms),
+                .admin_reject => requests_ui.reject(self, arena, req, c.viewer.?, c.id),
+                .admin_users => admin_ui.users(self, arena, req, c.viewer.?),
+                .admin_ban => admin_ui.setBanned(self, arena, c.viewer.?, c.id, true, now_ms),
+                .admin_unban => admin_ui.setBanned(self, arena, c.viewer.?, c.id, false, now_ms),
+                .admin_uploads => admin_ui.uploads(self, arena, req, c.viewer.?, c.id),
+                .admin_upload_delete => admin_ui.deleteUpload(self, arena, req, c.viewer.?, c.id, c.value),
+                .admin_user_delete => admin_ui.deleteUser(self, arena, req, c.viewer.?, c.id, now_ms),
             };
         }
 
@@ -648,11 +706,8 @@ pub fn Ui(comptime Db: type) type {
             return r;
         }
 
-        fn accountPage(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
-            const a = try self.authenticate(arena, req, now_ms);
-            const user = a.user orelse return self.toLogin(arena, a, req.secure);
-            const s = a.session.?;
-            const viewer: Viewer = .{ .user = user, .csrf = try arena.dupe(u8, &s.csrf) };
+        fn accountPage(self: Self, arena: Allocator, req: Request, viewer: Viewer) !Response {
+            const user = viewer.user;
             return .{ .body = try pages.account(arena, self.ctx(), .{
                 .signed = try self.signed(viewer),
                 .user_name = user.name,
@@ -1765,4 +1820,38 @@ test "the captcha is off in a new state" {
     try fx.setup("");
     defer fx.deinit();
     try testing.expect(fx.state.captcha == null);
+}
+
+test "every row of the table is what dusty's router finds for its path" {
+    var routes = Routes.init(testing.allocator);
+    defer routes.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (table) |row| {
+        var sample: []const u8 = row.path;
+        inline for (.{ ":id", ":name", ":code", ":token", "*path" }) |part| {
+            sample = try std.mem.replaceOwned(u8, arena, sample, part, "7");
+        }
+        const found = (try routes.match(arena, sample)).?;
+        try testing.expectEqual(row.page, found.row.page);
+        if (std.mem.indexOf(u8, row.path, ":id") != null) try testing.expectEqual(@as(u64, 7), found.id);
+    }
+    for ([_][]const u8{ "/password/reset/", "/register/verify/" }) |path| {
+        const found = (try routes.match(arena, path)).?;
+        try testing.expect(found.row.empty_value);
+        try testing.expectEqualStrings("", found.value);
+    }
+    try testing.expectEqualStrings("a.png", (try routes.match(arena, "/u/uploads/a.png/delete")).?.value);
+    try testing.expect(try routes.match(arena, "/u/uploads/x/thumbnail") == null);
+    try testing.expect(try routes.match(arena, "/a/users/requests/ban") == null);
+}
+
+test "paths are taken as written: a doubled or trailing slash, or a percent sign, is not found" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    for ([_][]const u8{ "//login", "/login/", "/%6Cogin", "/u/uploads/", "/u//uploads", "/u/uploads/a%2Fb/delete", "/assets//pico.min.css" }) |path| {
+        try testing.expectEqual(http.Status.not_found, (try fx.get(path, null, t0)).status);
+    }
 }

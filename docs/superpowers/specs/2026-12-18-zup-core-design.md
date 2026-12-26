@@ -78,7 +78,7 @@ deploy/               nginx.conf.example, zup.service, zup.env.example
 docs/                 ops.md, cutover.md, superpowers/(specs, plans)
 ```
 
-- **HTTP 層の方針(2026-12-18 検証済み)**: Zig 0.17.1 の `std.http.Server` を `std.Io.net` の上でそのまま使う。ヘッダの上限は読み取りバッファ(16 KiB)で決まり、超えると接続を閉じる。ボディは `Content-Length` の事前チェックと `Reader.limited` で `PER_UPLOAD_LIMIT` + 64 KiB に制限する。**アプリ側には読み取りタイムアウトがない**ので、低速なクライアントは nginx(`proxy_request_buffering on`、`client_header_timeout`、`client_body_timeout`)で吸収する前提とする(`deploy/nginx.conf.example`)。
+- **HTTP 層の方針(2026-12-18 検証済み)**: Zig 0.17.1 の `std.http.Server` を `std.Io.net` の上でそのまま使う。ヘッダの上限は読み取りバッファ(16 KiB)で決まり、超えると接続を閉じる。ボディは `Content-Length` の事前チェックと `Reader.limited` で `PER_UPLOAD_LIMIT` + 64 KiB に制限する。**アプリ側には読み取りタイムアウトがない**ので、低速なクライアントは nginx(`proxy_request_buffering on`、`client_header_timeout`、`client_body_timeout`)で吸収する前提とする(`deploy/nginx.conf.example`)。 **2026-12-26 改訂: HTTP サーバーは dusty に置き換えた(`2026-12-26-zup-web-framework-design.md`)。上の `std.http.Server` の記述は、当時のもの。**
 - 画像処理は第3段階で追加する。その際に別プロセスへ切り離せるよう、最初から独立したモジュールにする。
 
 ## 5. 設定

@@ -2,6 +2,7 @@
 .github
 .zig-cache
 zig-out
+zig-pkg
 docs
 deploy
 scripts

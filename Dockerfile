@@ -43,6 +43,8 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends libmariadb3 libcurl4 libjpeg62-turbo libpng16-16 libgif7 ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/zig-out/bin/zup /usr/local/bin/zup
+# The notices of the code built into the binary.
+COPY THIRD_PARTY_LICENSES /usr/share/doc/zup/THIRD_PARTY_LICENSES
 # No .env is read from "/" and nothing is written here: configure with environment variables.
 WORKDIR /
 USER 65534:65534

@@ -73,6 +73,9 @@ pub fn build(b: *std.Build) void {
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", zon.version);
 
+    // The HTTP server and the matching of the UI's paths (spec 2026-12-26-zup-web-framework, section 3).
+    const dusty = b.dependency("dusty", .{ .target = target, .optimize = optimize }).module("dusty");
+
     const worker = b.addExecutable(.{
         .name = "zup-image-worker",
         .root_module = b.createModule(.{
@@ -103,6 +106,7 @@ pub fn build(b: *std.Build) void {
     linkMariadb(b, exe.root_module, mariadb, target, optimize);
     linkCurl(b, exe.root_module, curl, target, optimize);
     linkImage(b, exe.root_module, image, target, optimize);
+    exe.root_module.addImport("dusty", dusty);
     exe.root_module.addOptions("build_options", build_options);
     b.installArtifact(exe);
 
@@ -114,6 +118,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    dev.root_module.addImport("dusty", dusty);
     const install_dev = b.addInstallArtifact(dev, .{});
     b.step("dev-build", "Build zig-out/bin/zup-dev (in-memory DB dev server)").dependOn(&install_dev.step);
 
@@ -180,6 +185,7 @@ pub fn build(b: *std.Build) void {
     const run_worker_tests = b.addRunArtifact(worker_tests);
     b.step("test-image", "Run the image worker and sandbox tests (need libjpeg, libpng and giflib)").dependOn(&run_worker_tests.step);
 
+    tests.root_module.addImport("dusty", dusty);
     tests.root_module.addOptions("build_options", build_options);
     const run_tests = b.addRunArtifact(tests);
     // version.zig reads build.zig.zon by a path under the project.
