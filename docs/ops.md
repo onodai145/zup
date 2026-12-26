@@ -90,6 +90,7 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
 | `BODY_TIMEOUT` | 600 秒 | 1〜86400 | 本文の受信の合計 |
 | `MAX_CONNECTIONS` | 256 | 0〜65535(0 は無制限) | 同時接続の全体の上限 |
 | `MAX_CONNECTIONS_PER_IP` | 32 | 0〜65535(0 は無制限) | `TRUSTED_PROXIES` にない相手の、1 接続元あたりの上限(IPv6 は /64) |
+| `MAX_REQUESTS_PER_IP` | 64 | 0〜65535(0 は無制限) | `TRUSTED_PROXIES` の後ろの利用者 1 人あたりの、同時に処理中の接続の上限(IPv6 は /64) |
 | `UPLOAD_RATE_LIMIT` | 60 | 0〜10000(0 は無制限) | 1 接続元が 1 分に送れる `POST /api/upload` の回数 |
 | `UPLOAD_FAILURE_LIMIT` | 10 | 0〜10000(0 は無制限) | 同じく、401 になった回数。超えると正しいキーでも 429 |
 
@@ -99,6 +100,7 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
 - `BODY_TIMEOUT` は、`PER_UPLOAD_LIMIT` と合わせて決める。上限いっぱいのファイルを送るには、`PER_UPLOAD_LIMIT` ÷ `BODY_TIMEOUT` 以上の速さが要る(既定の 20 MB と 600 秒なら毎秒約 34 KB。512 MB なら毎秒約 850 KB、約 6.8 Mbps)。上限を大きくするときは延ばす。本文をためるプロキシ(nginx の既定)の後ろでは、プロキシから zup への速さで足りる。
 - 接続数が全体の上限に達すると、次のリクエストを待っているだけの接続を古いものから閉じて、新しい接続を受ける(接続元ごとの上限では、同じ接続元のものだけを閉じる)。上限に当たると `warn` を出す(1 分に 1 回まで)。
 - **リバースプロキシが `TRUSTED_PROXIES` にないと、32 本で頭打ちになる**(プロキシ側の 502 になる)。ログの `a source reached MAX_CONNECTIONS_PER_IP` を確認する。
+- プロキシの後ろでは、利用者(`CLIENT_IP_HEADER` のアドレス)ごとに、本文の受信中から応答を送り終えるまでの接続を `MAX_REQUESTS_PER_IP` 件までにする。超えると 429。送り終えて待っているだけの接続は数えない。**プロキシが利用者のアドレスを渡さないと、全員が 1 人として数えられる。** ログの `a client behind the proxy reached MAX_REQUESTS_PER_IP` を確認する。同じグローバルアドレスを使う人(NAT の内側)は、上限を共有する。 本文を送り終えていないリクエストを断ると、Traefik は 429 の代わりに 502 を返すことがある(v3.7 で確認)。
 - アップロードの回数は、`TRUSTED_PROXIES` を通したクライアント IP ごとに、メモリで数える(再起動で消える)。失敗の分は始めるときに数えて成功したら戻すので、1 接続元が同時に進められるアップロードは `UPLOAD_FAILURE_LIMIT` 件まで。Cloudflare の背後で `CLIENT_IP_HEADER` を設定していないと、同じエッジを通る人がまとめて数えられる。
 - リクエストのヘッダは 16 KiB・100 個まで(超えると 431)、クエリのパラメータは 32 個まで(超えると 400)。`Host` のない HTTP/1.1 のリクエストと、`Host` が複数あるリクエストは 400。前段の死活監視などで手書きのリクエストを送るときは、`Host` を付ける。
 
