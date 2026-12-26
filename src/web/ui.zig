@@ -299,7 +299,8 @@ const Routes = struct {
         if (std.mem.indexOf(u8, rel, "//") != null or std.mem.indexOfScalar(u8, rel, '%') != null) return null;
         if (rel.len > 1 and rel[rel.len - 1] == '/') return null;
 
-        // `splitTarget` and `findHandler` read the url and the arena only.
+        // `splitTarget` and `findHandler` need no parser and no transport, so neither is made. An
+        // upgrade of dusty that reads one of them crashes the UI's tests, which all route through here.
         var request: dusty.Request = .{ .method = .get, .url = rel, .arena = arena, .parser = undefined, .transport = undefined };
         request.splitTarget() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
