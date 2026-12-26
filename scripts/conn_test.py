@@ -182,6 +182,78 @@ def exchange(request, shut=True, upload_first=False):
         return data, srv.p.poll() is None
 
 
+def as_client(ip, path="/login"):
+    s = conn()
+    get(s, path, "X-Forwarded-For: %s\r\n" % ip)
+    r = read_response(s)
+    s.close()
+    return r
+
+
+def slow_post(ip):
+    """A form post whose body never ends."""
+    s = conn()
+    s.sendall(("POST /login HTTP/1.1\r\nHost: files.localhost\r\nX-Forwarded-For: %s\r\n"
+               "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 100\r\n\r\nemail=a" % ip).encode())
+    return s
+
+
+def unread_get(ip, name):
+    """A download of which nothing is read."""
+    s = conn(rcvbuf=4096)
+    get(s, "/" + name, "X-Forwarded-For: %s\r\n" % ip)
+    return s
+
+
+def clients():
+    """One client behind a trusted proxy (spec 2026-12-26-zup-client-request-limit)."""
+    me, other = "203.0.113.9", "198.51.100.7"
+    settings = ("TRUSTED_PROXIES=127.0.0.0/8", "MAX_REQUESTS_PER_IP=2", "PER_UPLOAD_LIMIT=20")
+    with Server(*settings):
+        held = [slow_post(me) for _ in range(2)]
+        time.sleep(0.5)
+        status, headers, body = as_client(me)
+        check("behind the proxy, a third request of one client is refused",
+              status == 429 and body == b"Too Many Requests\n" and headers.get("retry-after") == "5"
+              and headers.get("connection") == "close", (status, headers, body))
+        started = time.time()
+        third = slow_post(me)
+        status = read_response(third)[0]
+        check("refused at once, not after its body", status == 429 and time.time() - started < 2,
+              (status, time.time() - started))
+        third.close()
+        check("another client is served", as_client(other)[0] == 200)
+        s = conn()
+        head, body = upload_bytes(b"x")
+        s.sendall(head.replace(b"\r\n\r\n", b"\r\nX-Forwarded-For: 203.0.113.9\r\n\r\n") + body)
+        status, _, got = read_response(s)
+        check("an upload is refused in the API's form", status == 429 and got == b'["Too Many Requests"]', (status, got))
+        s.close()
+        for s in held:
+            s.close()
+        time.sleep(0.5)
+        check("and served again once its requests have ended", as_client(me)[0] == 200)
+    with Server(*settings):
+        idle, codes = [], []
+        for _ in range(4):
+            s = conn()
+            get(s, "/login", "X-Forwarded-For: %s\r\n" % me)
+            codes.append(read_response(s)[0])
+            idle.append(s)
+        check("connections left open after their answer are not counted", codes == [200] * 4, codes)
+        for s in idle:
+            s.close()
+    for label, size in (("large", 8_000_000), ("small", 300_000)):
+        with Server(*settings):
+            name = upload(os.urandom(size))[2].decode().split('"url":"')[1].split('"')[0].rsplit("/", 1)[1]
+            held = [unread_get(me, name) for _ in range(2)]
+            time.sleep(1)
+            mine, theirs = as_client(me)[0], as_client(other)[0]
+            check("%s downloads nobody reads are counted" % label, mine == 429 and theirs == 200, (mine, theirs))
+            for s in held:
+                s.close()
+
+
 def unread_bodies():
     """Bodies zup does not read (issue #28): answered at once, then the connection is closed."""
     host = b"Host: files.localhost\r\n"
@@ -482,5 +554,6 @@ bounds()
 timeouts()
 caps()
 limits()
+clients()
 print(f"{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

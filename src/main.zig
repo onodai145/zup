@@ -165,6 +165,7 @@ pub fn main(init: std.process.Init) !void {
         .body_ms = @as(i64, cfg.body_timeout) * 1000,
         .max_total = cfg.max_connections,
         .max_per_source = cfg.max_connections_per_ip,
+        .max_per_client = cfg.max_requests_per_ip,
     });
     defer guard.deinit();
     guard_io.watch(&guard, cfg.trusted_proxies, cfg.client_ip_header);

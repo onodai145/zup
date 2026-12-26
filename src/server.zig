@@ -110,6 +110,10 @@ pub fn App(comptime Db: type) type {
             const host = hostOnly(headers.host);
             const own_host = std.ascii.eqlIgnoreCase(host, self.cfg.upload_host);
 
+            if (!self.guard_io.claim(socket, headers.client_ip)) {
+                return tooManyRequests(res, method == .POST and std.mem.eql(u8, path, "/api/upload"));
+            }
+
             if (method == .POST and std.mem.eql(u8, path, "/api/upload")) {
                 return self.handleUpload(req, res, headers, query, socket);
             }
@@ -407,6 +411,16 @@ fn refuse(res: *dusty.Response, status: http.Status, text: []const u8) !void {
     try addHeader(res, "x-content-type-options", "nosniff");
     try addHeader(res, "cache-control", "no-store");
     reply(res, status, text);
+}
+
+/// One client behind the proxy has MAX_REQUESTS_PER_IP requests in flight. The body, if any, is not read: the
+/// connection is closed.
+fn tooManyRequests(res: *dusty.Response, api: bool) !void {
+    try addHeader(res, "retry-after", "5");
+    if (!api) return refuse(res, .too_many_requests, "Too Many Requests\n");
+    res.keepalive = false;
+    try addHeader(res, "content-type", "application/json");
+    reply(res, .too_many_requests, "[\"Too Many Requests\"]");
 }
 
 /// Generic 500 for faults hit while preparing a download. Only the error name

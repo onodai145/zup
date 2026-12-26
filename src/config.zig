@@ -55,6 +55,8 @@ pub const Config = struct {
     /// Concurrent connections, in all and per untrusted source; 0: no limit.
     max_connections: u32 = 256,
     max_connections_per_ip: u32 = 32,
+    /// Behind a trusted proxy, requests in flight per client; 0: no limit.
+    max_requests_per_ip: u32 = 64,
     /// `POST /api/upload` per source and minute, all requests and refused keys; 0: no limit.
     upload_rate_limit: u32 = 60,
     upload_failure_limit: u32 = 10,
@@ -138,6 +140,7 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
     const body_timeout = try parseBounded(u32, lookup.get("BODY_TIMEOUT"), 600, 1, 86400);
     const max_connections = try parseBounded(u32, lookup.get("MAX_CONNECTIONS"), 256, 0, 65535);
     const max_connections_per_ip = try parseBounded(u32, lookup.get("MAX_CONNECTIONS_PER_IP"), 32, 0, 65535);
+    const max_requests_per_ip = try parseBounded(u32, lookup.get("MAX_REQUESTS_PER_IP"), 64, 0, 65535);
     const upload_rate_limit = try parseBounded(u32, lookup.get("UPLOAD_RATE_LIMIT"), 60, 0, 10000);
     const upload_failure_limit = try parseBounded(u32, lookup.get("UPLOAD_FAILURE_LIMIT"), 10, 0, 10000);
     const site_name = try parseText(arena, lookup.get("SITE_NAME"), "uPste", 1, 100);
@@ -195,6 +198,7 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
         .body_timeout = body_timeout,
         .max_connections = max_connections,
         .max_connections_per_ip = max_connections_per_ip,
+        .max_requests_per_ip = max_requests_per_ip,
         .upload_rate_limit = upload_rate_limit,
         .upload_failure_limit = upload_failure_limit,
         .site_name = site_name,
@@ -858,6 +862,7 @@ test "connection guard settings: defaults and bounds" {
     try std.testing.expectEqual(@as(u32, 600), d.body_timeout);
     try std.testing.expectEqual(@as(u32, 256), d.max_connections);
     try std.testing.expectEqual(@as(u32, 32), d.max_connections_per_ip);
+    try std.testing.expectEqual(@as(u32, 64), d.max_requests_per_ip);
     try std.testing.expectEqual(@as(u32, 60), d.upload_rate_limit);
     try std.testing.expectEqual(@as(u32, 10), d.upload_failure_limit);
 
@@ -870,7 +875,7 @@ test "connection guard settings: defaults and bounds" {
     for ([_][]const u8{
         "HEADER_TIMEOUT=0\n",        "KEEPALIVE_TIMEOUT=0\n",        "IO_TIMEOUT=86401\n",
         "BODY_TIMEOUT=x\n",          "MAX_CONNECTIONS=65536\n",      "MAX_CONNECTIONS_PER_IP=-1\n",
-        "UPLOAD_RATE_LIMIT=10001\n", "UPLOAD_FAILURE_LIMIT=10001\n",
+        "UPLOAD_RATE_LIMIT=10001\n", "UPLOAD_FAILURE_LIMIT=10001\n", "MAX_REQUESTS_PER_IP=65536\n",
     }) |bad| {
         try std.testing.expectError(error.InvalidSetting, loadWith(arena, bad));
     }
