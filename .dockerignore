@@ -8,3 +8,5 @@ deploy
 scripts
 tests
 .superpowers
+# Generated from src/web/views/*.zt by `zig build`.
+src/web/views/*.zig

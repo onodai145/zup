@@ -2,7 +2,7 @@
 const std = @import("std");
 const format = @import("../format.zig");
 const pages = @import("pages.zig");
-const Html = @import("html.zig").Html;
+const views = @import("views/account.zig");
 
 pub const PreferencesView = struct {
     signed: pages.Signed,
@@ -13,37 +13,13 @@ pub const PreferencesView = struct {
     items: i64,
 };
 
-fn option(h: *Html, name: []const u8, selected: bool) pages.Error!void {
-    // With a value attribute the browser sends it as it is; the text alone would be trimmed.
-    try h.raw("<option");
-    try h.attr("value", name);
-    try h.raw(if (selected) " selected>" else ">");
-    try h.text(name);
-    try h.raw("</option>\n");
-}
-
 pub fn preferences(arena: std.mem.Allocator, ctx: pages.Ctx, v: PreferencesView) pages.Error![]const u8 {
-    var h = Html.init(arena);
-    try pages.begin(&h, ctx, "My Preferences", v.signed);
-    try h.raw("<h1>My Preferences</h1>\n");
-    if (v.message) |m| try pages.notice(&h, m);
-    try h.raw("<form method=\"post\"");
-    try pages.path(&h, ctx, "action", "/u/preferences");
-    try h.raw(">\n<input type=\"hidden\" name=\"csrf\"");
-    try h.attr("value", v.signed.csrf);
-    try h.raw(">\n<label>Timezone\n<select name=\"timezone\">\n");
     // A stored value the list does not have stays selectable: saving must not change it silently.
     var listed = false;
     for (v.zones) |z| {
         if (std.mem.eql(u8, z, v.timezone)) listed = true;
     }
-    if (!listed) try option(&h, v.timezone, true);
-    for (v.zones) |z| try option(&h, z, std.mem.eql(u8, z, v.timezone));
-    try h.raw("</select></label>\n<label>Uploads Per Page\n<input type=\"number\" name=\"pagination-items\" min=\"4\" max=\"50\" required");
-    try h.attr("value", try std.fmt.allocPrint(arena, "{d}", .{v.items}));
-    try h.raw("></label>\n<button type=\"submit\">Save</button>\n</form>\n");
-    try pages.end(&h);
-    return h.finish();
+    return pages.render(arena, views.Preferences, .{ try pages.shell(arena, ctx, "My Preferences", v.signed), v, listed });
 }
 
 pub const ResourcesView = struct {
@@ -54,20 +30,7 @@ pub const ResourcesView = struct {
 };
 
 pub fn resources(arena: std.mem.Allocator, ctx: pages.Ctx, v: ResourcesView) pages.Error![]const u8 {
-    var h = Html.init(arena);
-    try pages.begin(&h, ctx, "My Resources", v.signed);
-    try h.raw("<h1>My Resources</h1>\n<h2>Bash script</h2>\n<p>You can upload to ");
-    try h.text(ctx.site_name);
-    try h.raw(" with our bash script.</p>\n<p>This script depends on <a href=\"https://github.com/naelstrof/slop\" rel=\"noopener noreferrer\">slop</a> and <a href=\"https://github.com/naelstrof/maim\" rel=\"noopener noreferrer\">maim</a>.</p>\n");
-    try h.raw("<p>Save this to <code>~/.config/pstepw</code>:</p>\n<pre>");
-    try h.text(v.config);
-    try h.raw("</pre>\n<p>Save this to any location in your <code>$PATH</code> (<a");
-    try pages.path(&h, ctx, "href", "/u/resources/scripts/bash");
-    try h.raw(">plaintext version</a>):</p>\n<pre>");
-    try h.text(v.script);
-    try h.raw("</pre>\n");
-    try pages.end(&h);
-    return h.finish();
+    return pages.render(arena, views.Resources, .{ try pages.shell(arena, ctx, "My Resources", v.signed), v });
 }
 
 pub const FaqView = struct {
@@ -83,39 +46,9 @@ pub const FaqView = struct {
 };
 
 pub fn faq(arena: std.mem.Allocator, ctx: pages.Ctx, v: FaqView) pages.Error![]const u8 {
-    var h = Html.init(arena);
-    try pages.begin(&h, ctx, "FAQ", v.signed);
-    try h.raw("<h1>FAQ</h1>\n<article>\n<h3>Is the EXIF data of my images removed?</h3>\n");
-    if (v.strip_exif) {
-        try h.raw("<p>Yes, for JPEG and PNG files: EXIF data, such as where a photo was taken, and other metadata, such as comments, are removed when the file is uploaded. The picture itself is not changed, and the orientation of a photo is kept. Other kinds of files are stored exactly as you upload them.</p>\n</article>\n");
-    } else {
-        try h.raw("<p>No. Files are stored exactly as you upload them: EXIF data, such as where a photo was taken, stays in the file. Remove it before uploading if you do not want to share it.</p>\n</article>\n");
-    }
-    try h.raw("<article>\n<h3>How much storage do I have?</h3>\n<p>");
-    if (v.quota == 0) {
-        try h.raw("There is no per-user storage limit.");
-    } else {
-        var buf: [48]u8 = undefined;
-        try h.raw("Each user may store up to ");
-        try h.text(try format.formatBytes(&buf, v.quota));
-        try h.raw(".");
-    }
-    try h.raw("</p>\n</article>\n<article>\n<h3>I found a bug or error, where do I report it?</h3>\n");
-    try h.raw("<p><a href=\"https://github.com/onodai145/zup/issues\" rel=\"noopener noreferrer\">https://github.com/onodai145/zup/issues</a></p>\n</article>\n");
-    try h.raw("<article>\n<h3>I found a security flaw, where do I report it?</h3>\n<p>Email <a");
-    try h.attr("href", try std.fmt.allocPrint(arena, "mailto:{s}", .{v.owner_email}));
-    try h.attr("title", try std.fmt.allocPrint(arena, "Send an email to {s}", .{v.owner_name}));
-    try h.raw(">");
-    try h.text(v.owner_email);
-    try h.raw("</a>");
-    if (v.owner_gpg.len > 0) {
-        try h.raw(" (<a");
-        try h.attr("href", v.owner_gpg);
-        try h.raw(" rel=\"noopener noreferrer\">GPG</a>)");
-    }
-    try h.raw(".</p>\n<p>Please do not abuse a security bug beyond what is needed to report it.</p>\n</article>\n");
-    try pages.end(&h);
-    return h.finish();
+    var buf: [48]u8 = undefined;
+    const quota: ?[]const u8 = if (v.quota == 0) null else try format.formatBytes(&buf, v.quota);
+    return pages.render(arena, views.Faq, .{ try pages.shell(arena, ctx, "FAQ", v.signed), v, quota });
 }
 
 // ---- tests -----------------------------------------------------------------------------------

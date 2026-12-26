@@ -1,0 +1,49 @@
+//! The pages of the account requests. The Zig side is web/requests_pages.zig.
+const pages = @import("../pages.zig");
+const requests_pages = @import("../requests_pages.zig");
+const layout = @import("layout.zig");
+const uploads = @import("uploads.zig");
+
+pub templ List(shell: pages.Shell, v: requests_pages.ListView) {
+    @layout.Layout(shell) {
+        <h1>Account Requests</h1>
+        if (v.message) |m| {
+            @layout.Notice(m)
+        }
+        if (v.rows.len == 0) {
+            <p>No pending requests.</p>
+        } else {
+            <div class="overflow-auto">
+                <table class="users requests">
+                    <thead><tr><th>Name</th><th>Email</th><th>Registered</th><th></th></tr></thead>
+                    <tbody>
+                        for (v.rows) |r| {
+                            @Line(shell.ctx, v.signed.csrf, r)
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+        @uploads.Pagination(shell.ctx, "/a/users/requests", v.page, v.last_page)
+    }
+}
+
+templ Line(ctx: pages.Ctx, csrf: []const u8, r: requests_pages.Row) {
+    <tr>
+        <td class="name">{r.name}</td>
+        <td>{r.email}</td>
+        <td>{r.registered}</td>
+        <td><form method="post" action="{ctx.base}/a/users/{r.id}/accept"><input type="hidden" name="csrf" value={csrf} /><button type="submit" class="secondary">Accept</button></form>{" "}<a role="button" class="contrast" href="{ctx.base}/a/users/{r.id}/reject">Reject</a></td>
+    </tr>
+}
+
+pub templ ConfirmReject(shell: pages.Shell, v: requests_pages.ConfirmView) {
+    @layout.Layout(shell) {
+        <article>
+            <h1>Reject request</h1>
+            <p>Reject the request of <strong>{v.name}</strong> ({v.email})? The account is deleted, and the person is told by mail. This cannot be undone.</p>
+            <form method="post" action="{shell.ctx.base}/a/users/{v.id}/reject"><input type="hidden" name="csrf" value={v.signed.csrf} /><button type="submit" class="contrast">Reject</button></form>
+            <p><a href="{shell.ctx.base}/a/users/requests">Back to Requests</a></p>
+        </article>
+    }
+}

@@ -1,0 +1,9 @@
+//! The captcha's widget and the provider's script (3b spec, section 5.1): no inline script, no `style` attribute (the
+//! CSP forbids both). Without JavaScript there is no widget, and so no token: the `noscript` says why.
+const captcha = @import("../../captcha.zig");
+
+pub templ Widget(w: captcha.Widget) {
+    <div class={captcha.info(w.provider).div_class} data-sitekey={w.site_key}></div>
+    <script src={captcha.info(w.provider).script} async defer></script>
+    <noscript><p>Please turn on JavaScript to solve the captcha.</p></noscript>
+}

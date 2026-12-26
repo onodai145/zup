@@ -1,0 +1,74 @@
+//! The preferences, resources and FAQ pages. The Zig side is web/account_pages.zig.
+const pages = @import("../pages.zig");
+const account_pages = @import("../account_pages.zig");
+const layout = @import("layout.zig");
+
+pub templ Preferences(shell: pages.Shell, v: account_pages.PreferencesView, listed: bool) {
+    @layout.Layout(shell) {
+        <h1>My Preferences</h1>
+        if (v.message) |m| {
+            @layout.Notice(m)
+        }
+        <form method="post" action="{shell.ctx.base}/u/preferences">
+            <input type="hidden" name="csrf" value={v.signed.csrf} />
+            <label>Timezone{" "}<select name="timezone">
+                <!-- With a value attribute the browser sends it as it is; the text alone would be trimmed. -->
+                if (!listed) {
+                    <option value={v.timezone} selected>{v.timezone}</option>
+                }
+                for (v.zones) |z| {
+                    <option value={z} selected?={std.mem.eql(u8, z, v.timezone)}>{z}</option>
+                }
+            </select></label>
+            <label>Uploads Per Page{" "}<input type="number" name="pagination-items" min="4" max="50" required value={v.items} /></label>
+            <button type="submit">Save</button>
+        </form>
+    }
+}
+
+pub templ Resources(shell: pages.Shell, v: account_pages.ResourcesView) {
+    @layout.Layout(shell) {
+        <h1>My Resources</h1>
+        <h2>Bash script</h2>
+        <p>You can upload to {shell.ctx.site_name} with our bash script.</p>
+        <p>This script depends on <a href="https://github.com/naelstrof/slop" rel="noopener noreferrer">slop</a> and <a href="https://github.com/naelstrof/maim" rel="noopener noreferrer">maim</a>.</p>
+        <p>Save this to <code>~/.config/pstepw</code>:</p>
+        <pre>{v.config}</pre>
+        <p>Save this to any location in your <code>$PATH</code> (<a href="{shell.ctx.base}/u/resources/scripts/bash">plaintext version</a>):</p>
+        <pre>{v.script}</pre>
+    }
+}
+
+/// `quota`: the limit as text; null when there is none.
+pub templ Faq(shell: pages.Shell, v: account_pages.FaqView, quota: ?[]const u8) {
+    @layout.Layout(shell) {
+        <h1>FAQ</h1>
+        <article>
+            <h3>Is the EXIF data of my images removed?</h3>
+            if (v.strip_exif) {
+                <p>Yes, for JPEG and PNG files: EXIF data, such as where a photo was taken, and other metadata, such as comments, are removed when the file is uploaded. The picture itself is not changed, and the orientation of a photo is kept. Other kinds of files are stored exactly as you upload them.</p>
+            } else {
+                <p>No. Files are stored exactly as you upload them: EXIF data, such as where a photo was taken, stays in the file. Remove it before uploading if you do not want to share it.</p>
+            }
+        </article>
+        <article>
+            <h3>How much storage do I have?</h3>
+            if (quota) |q| {
+                <p>Each user may store up to {q}.</p>
+            } else {
+                <p>There is no per-user storage limit.</p>
+            }
+        </article>
+        <article>
+            <h3>I found a bug or error, where do I report it?</h3>
+            <p><a href="https://github.com/onodai145/zup/issues" rel="noopener noreferrer">https://github.com/onodai145/zup/issues</a></p>
+        </article>
+        <article>
+            <h3>I found a security flaw, where do I report it?</h3>
+            <p>Email <a href="mailto:{v.owner_email}" title="Send an email to {v.owner_name}">{v.owner_email}</a>
+                if (v.owner_gpg.len > 0) {
+                    {" ("}<a href={v.owner_gpg} rel="noopener noreferrer">GPG</a>)}.</p>
+            <p>Please do not abuse a security bug beyond what is needed to report it.</p>
+        </article>
+    }
+}

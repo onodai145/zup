@@ -2,7 +2,6 @@
 //! is made by captcha/verify_curl.zig behind `Verify`, so this file and its tests need no libcurl.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Html = @import("web/html.zig").Html;
 
 const log = std.log.scoped(.captcha);
 
@@ -145,19 +144,6 @@ pub fn parse(arena: Allocator, raw: Raw) ParseError!?Settings {
 
 /// What a page needs to draw the widget: the secret key is not part of it.
 pub const Widget = struct { provider: Provider, site_key: []const u8 };
-
-/// The widget and the provider's script (spec section 5.1): no inline script, no `style` attribute (the CSP forbids both).
-/// Without JavaScript there is no widget, and so no token: the `noscript` says why.
-pub fn widgetHtml(h: *Html, w: Widget) Allocator.Error!void {
-    const i = info(w.provider);
-    try h.raw("<div class=\"");
-    try h.raw(i.div_class);
-    try h.raw("\"");
-    try h.attr("data-sitekey", w.site_key);
-    try h.raw("></div>\n<script");
-    try h.attr("src", i.script);
-    try h.raw(" async defer></script>\n<noscript><p>Please turn on JavaScript to solve the captcha.</p></noscript>\n");
-}
 
 pub const Verdict = enum {
     /// The provider says the token is good.
@@ -370,18 +356,6 @@ test "the table: the three providers differ in the places the spec says" {
     try testing.expectEqualStrings("h-captcha-response", info(.hcaptcha).field);
     try testing.expect(info(.hcaptcha).sends_site_key and !info(.recaptcha).sends_site_key and !info(.turnstile).sends_site_key);
     try testing.expect(info(.hcaptcha).csp.style.len > 0 and info(.recaptcha).csp.style.len == 0 and info(.turnstile).csp.style.len == 0);
-}
-
-test "widgetHtml: the class, the escaped site key, the provider's script, nothing inline" {
-    var a = std.heap.ArenaAllocator.init(testing.allocator);
-    defer a.deinit();
-    var h = Html.init(a.allocator());
-    try widgetHtml(&h, .{ .provider = .turnstile, .site_key = "k\"><script>" });
-    const out = h.finish();
-    try testing.expect(std.mem.indexOf(u8, out, "<div class=\"cf-turnstile\" data-sitekey=\"k&quot;&gt;&lt;script&gt;\"></div>") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "<script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\" async defer></script>") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "<noscript><p>Please turn on JavaScript to solve the captcha.</p></noscript>") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "style=") == null);
 }
 
 test "requestBody: encoded, remoteip when known, sitekey only for hCaptcha" {

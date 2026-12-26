@@ -1,9 +1,8 @@
-//! The pages of the password reset (2d spec, section 8). As in pages.zig, every value goes through
-//! `Html.text` / `Html.attr`.
+//! The pages of the password reset (2d spec, section 8). The markup is in views/password.zt.
 const std = @import("std");
-const Html = @import("html.zig").Html;
 const pages = @import("pages.zig");
 const captcha = @import("../captcha.zig");
+const views = @import("views/password.zig");
 
 pub const RequestView = struct {
     csrf: []const u8,
@@ -22,39 +21,19 @@ pub const SetView = struct {
 };
 
 pub fn set(arena: std.mem.Allocator, ctx: pages.Ctx, v: SetView) pages.Error![]const u8 {
-    var h = Html.init(arena);
-    try pages.begin(&h, ctx, "Reset Password", null);
-    try h.raw("<article>\n<h1>Reset Password</h1>\n");
-    if (v.message) |m| try pages.notice(&h, m);
-    try h.raw("<form method=\"post\"");
-    try pages.path(&h, ctx, "action", "/password/reset");
-    try h.raw(">\n<input type=\"hidden\" name=\"csrf\"");
-    try h.attr("value", v.csrf);
-    try h.raw(">\n<input type=\"hidden\" name=\"token\"");
-    try h.attr("value", v.token);
-    try h.raw(">\n<label>Password\n<input type=\"password\" name=\"password\" autocomplete=\"new-password\" required minlength=\"8\" autofocus></label>\n");
-    try h.raw("<label>Confirm Password\n<input type=\"password\" name=\"password_confirmation\" autocomplete=\"new-password\" required></label>\n");
-    try h.raw("<button type=\"submit\">Reset</button>\n</form>\n</article>\n");
-    try pages.end(&h);
-    return h.finish();
+    return pages.render(arena, views.Set, .{ try pages.shell(arena, ctx, "Reset Password", null), v });
 }
 
 pub fn request(arena: std.mem.Allocator, ctx: pages.Ctx, v: RequestView) pages.Error![]const u8 {
-    var h = Html.init(arena);
-    try pages.begin(&h, ctx, "Reset Password", null);
-    try h.raw("<article>\n<h1>Reset Password</h1>\n");
-    if (v.message) |m| try pages.notice(&h, m);
-    try h.raw("<form method=\"post\"");
-    try pages.path(&h, ctx, "action", "/password/email");
-    try h.raw(">\n<input type=\"hidden\" name=\"csrf\"");
-    try h.attr("value", v.csrf);
-    try h.raw(">\n<label>Email\n<input type=\"email\" name=\"email\" autocomplete=\"username\" required autofocus");
-    try h.attr("value", v.email);
-    try h.raw("></label>\n");
-    if (v.captcha) |w| try captcha.widgetHtml(&h, w);
-    try h.raw("<button type=\"submit\">Send Reset Link</button>\n</form>\n<p><a");
-    try pages.path(&h, ctx, "href", "/login");
-    try h.raw(">Back to the login page</a></p>\n</article>\n");
-    try pages.end(&h);
-    return h.finish();
+    return pages.render(arena, views.Request, .{ try pages.shell(arena, ctx, "Reset Password", null), v });
+}
+
+test "the captcha widget: the class, the escaped site key, the provider's script, nothing inline" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const out = try pages.render(arena_state.allocator(), @import("views/captcha.zig").Widget, .{.{ .provider = .turnstile, .site_key = "k\"><script>" }});
+    try std.testing.expect(std.mem.indexOf(u8, out, "<div class=\"cf-turnstile\" data-sitekey=\"k&quot;&gt;&lt;script&gt;\"></div>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "<script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\" async defer></script>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "<noscript><p>Please turn on JavaScript to solve the captcha.</p></noscript>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "style=") == null);
 }

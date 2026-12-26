@@ -36,7 +36,6 @@ comptime {
     _ = @import("web/assets.zig");
     _ = @import("web/csrf.zig");
     _ = @import("web/forms.zig");
-    _ = @import("web/html.zig");
     _ = @import("web/pages.zig");
     _ = @import("web/password.zig");
     _ = @import("web/password_pages.zig");

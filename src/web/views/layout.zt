@@ -1,0 +1,50 @@
+//! The frame of every page (2a spec, section 9) and its message line.
+const pages = @import("../pages.zig");
+
+pub templ Layout(shell: pages.Shell) {
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>{shell.title} - {shell.ctx.site_name}</title>
+        <link rel="stylesheet" href="{shell.ctx.base}/assets/pico.min.css" />
+        <link rel="stylesheet" href="{shell.ctx.base}/assets/app.css" />
+        <link rel="icon" type="image/svg+xml" href="{shell.ctx.base}/assets/favicon.svg" />
+    </head>
+    <body>
+        <header class="container site">
+            if (shell.signed) |s| {
+                <strong><a href="{shell.ctx.base}/">{shell.ctx.site_name}</a></strong>
+                <nav class="site-nav">
+                    <a href="{shell.ctx.base}/u/uploads">My Uploads</a>
+                    <a href="{shell.ctx.base}/u/resources">Resources</a>
+                    <a href="{shell.ctx.base}/u/faq">FAQ</a>
+                    <a href="{shell.ctx.base}/u/preferences">Preferences</a>
+                    if (s.admin) {
+                        <a href="{shell.ctx.base}/a/users">Admin</a>
+                        if (s.pending) |n| {
+                            <a href="{shell.ctx.base}/a/users/requests">Requests ({n})</a>
+                        }
+                    }
+                </nav>
+                <span class="usage">Uploads: {shell.usage}</span>
+                <form method="post" action="{shell.ctx.base}/logout"><input type="hidden" name="csrf" value={s.csrf} /><button type="submit" class="secondary">Logout</button></form>
+            } else {
+                <strong>{shell.ctx.site_name}</strong>
+            }
+        </header>
+        <main class="container">
+            @children
+        </main>
+    </body>
+    </html>
+}
+
+pub templ Notice(m: pages.Message) {
+    if (m.is_error) {
+        <p class="notice-error" role="alert">{m.text}</p>
+    } else {
+        <p class="notice-info" role="status">{m.text}</p>
+    }
+}

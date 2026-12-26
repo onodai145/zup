@@ -1,4 +1,5 @@
 const std = @import("std");
+const zt = @import("zt");
 const zon = @import("build.zig.zon");
 
 const Mariadb = struct {
@@ -76,6 +77,22 @@ pub fn build(b: *std.Build) void {
     // The HTTP server and the matching of the UI's paths (spec 2026-12-26-zup-web-framework, section 3).
     const dusty = b.dependency("dusty", .{ .target = target, .optimize = optimize }).module("dusty");
 
+    // The UI's templates (web framework spec, section 7). Each `.zt` is compiled into a `.zig` file next to it, so
+    // what imports them is compiled after `templates`.
+    const zt_dep = b.dependency("zt", .{ .target = target, .optimize = optimize });
+    const zt_module = zt_dep.module("zt");
+    const templates = zt.addTemplates(b, zt_dep, &.{
+        b.path("src/web/views/account.zt"),
+        b.path("src/web/views/admin.zt"),
+        b.path("src/web/views/captcha.zt"),
+        b.path("src/web/views/layout.zt"),
+        b.path("src/web/views/pages.zt"),
+        b.path("src/web/views/password.zt"),
+        b.path("src/web/views/register.zt"),
+        b.path("src/web/views/requests.zt"),
+        b.path("src/web/views/uploads.zt"),
+    });
+
     const worker = b.addExecutable(.{
         .name = "zup-image-worker",
         .root_module = b.createModule(.{
@@ -108,6 +125,8 @@ pub fn build(b: *std.Build) void {
     linkImage(b, exe.root_module, image, target, optimize);
     exe.root_module.addImport("dusty", dusty);
     exe.root_module.addOptions("build_options", build_options);
+    exe.root_module.addImport("zt", zt_module);
+    exe.step.dependOn(templates);
     b.installArtifact(exe);
 
     const dev = b.addExecutable(.{
@@ -119,6 +138,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     dev.root_module.addImport("dusty", dusty);
+    dev.root_module.addImport("zt", zt_module);
+    dev.step.dependOn(templates);
     const install_dev = b.addInstallArtifact(dev, .{});
     b.step("dev-build", "Build zig-out/bin/zup-dev (in-memory DB dev server)").dependOn(&install_dev.step);
 
@@ -187,9 +208,13 @@ pub fn build(b: *std.Build) void {
 
     tests.root_module.addImport("dusty", dusty);
     tests.root_module.addOptions("build_options", build_options);
+    tests.root_module.addImport("zt", zt_module);
+    tests.step.dependOn(templates);
     const run_tests = b.addRunArtifact(tests);
     // version.zig reads build.zig.zon by a path under the project.
     run_tests.setCwd(b.path("."));
+    // The template rules of web/pages.zig read the sources; a file that nothing compiles changes no test binary.
+    run_tests.has_side_effects = true;
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
 }
