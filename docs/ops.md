@@ -14,6 +14,7 @@
   - Debian / Ubuntu: `libjpeg-dev`、`libpng-dev`、`libgif-dev`(ビルド用)と、`libjpeg62-turbo`(Debian bookworm)、`libpng16-16`、`libgif7`(実行用)。
   - `jpeglib.h` が読む `jconfig.h` は、Debian と Ubuntu では `/usr/include/<アーキテクチャ>-linux-gnu/` にあるので、`-Dimage-include=/usr/include/x86_64-linux-gnu`(arm64 は `aarch64-linux-gnu`)を付ける(Dockerfile と CI は付けている)。別の場所なら `-Dimage-include=<ディレクトリ>` と `-Dimage-libdir=<ディレクトリ>`。
   - ビルドした環境と、動かす環境の、libjpeg の ABI(Debian は 62、Arch などは 8)は、そろえる。違うと、zup は起動しない(zup 本体が 3 つのライブラリを動的にリンクしているので、ローダーが `libjpeg.so.62` などを見つけられない)。ビルドした環境で動かすか、動かす環境でビルドする。ヘッダと、動かすライブラリの版が食い違う場合(同じ ABI の別の版)だけ、起動時の自己検査が `jpeg` の画像で失敗し、サムネイルが無効になる(zup は、起動を続ける)。
+- HTTP サーバーは Zig のパッケージ dusty v0.6.0(解析は llhttp)。初回の `zig build` が取得し、`build.zig.zon` のハッシュで検証する(取得にはネットワークが要る)。
 - 画像ワーカーのテスト(C のライブラリと、実カーネルの seccomp を使う): `zig build test-image`(Debian と Ubuntu では `-Dimage-include=…` を付ける)。`zig build test` は、これを含まず、C の画像ライブラリを要らない。
 - `zig build --release=safe -Dmariadb-include=<mysql.h のあるディレクトリ> -Dmariadb-libdir=<libmariadb.so のあるディレクトリ>`
   既定は `/usr/include/mariadb` とシステムの検索パス。
@@ -74,7 +75,7 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
   - nginx の `client_max_body_size`(例では `21m`)は `PER_UPLOAD_LIMIT` に合わせて決める(`PER_UPLOAD_LIMIT` MB + 少しの余裕)。
     zup の上限と nginx の上限のあいだの大きさのボディは、nginx ではなく zup が JSON の 413 で断る。
     nginx の上限のほうが小さいと、nginx の 413(HTML)になる。
-- unit は `LimitNOFILE=65536` を指定している。同時接続が多いと fd が尽きて `accept` が失敗する(zup は 100 ms 待って再試行する)ので、この値を下げない。
+- unit は `LimitNOFILE=65536` を指定している。同時接続が多いと fd が尽きて `accept` が失敗する(zup は、5 ms から倍にしながら、最大 1 秒待って再試行する)ので、この値を下げない。
 
 ## 接続の守り
 
@@ -97,6 +98,7 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
 - 接続数が全体の上限に達すると、次のリクエストを待っているだけの接続を古いものから閉じて、新しい接続を受ける(接続元ごとの上限では、同じ接続元のものだけを閉じる)。上限に当たると `warn` を出す(1 分に 1 回まで)。
 - **リバースプロキシが `TRUSTED_PROXIES` にないと、32 本で頭打ちになる**(プロキシ側の 502 になる)。ログの `a source reached MAX_CONNECTIONS_PER_IP` を確認する。
 - アップロードの回数は、`TRUSTED_PROXIES` を通したクライアント IP ごとに、メモリで数える(再起動で消える)。失敗の分は始めるときに数えて成功したら戻すので、1 接続元が同時に進められるアップロードは `UPLOAD_FAILURE_LIMIT` 件まで。Cloudflare の背後で `CLIENT_IP_HEADER` を設定していないと、同じエッジを通る人がまとめて数えられる。
+- リクエストのヘッダは 16 KiB・100 個まで(超えると 431)、クエリのパラメータは 32 個まで(超えると 400)。`Host` のない HTTP/1.1 のリクエストと、`Host` が複数あるリクエストは 400。前段の死活監視などで手書きのリクエストを送るときは、`Host` を付ける。
 
 ## DB ユーザー
 

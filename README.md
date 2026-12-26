@@ -49,6 +49,7 @@ zup 用の DB ユーザーの権限は `docs/ops.md`、イメージと構成の�
 - MariaDB Connector/C(ヘッダ、`libmariadb.so`、認証プラグイン)。Debian / Ubuntu では `libmariadb-dev` と `libmariadb3`。
 - libcurl(メールの送信とキャプチャの検証。使わなくてもビルドと実行に要ります)。Debian / Ubuntu では `libcurl4-openssl-dev` と `libcurl4`。
 - libjpeg(libjpeg-turbo)、libpng、giflib(画像ワーカー。Debian / Ubuntu では `libjpeg-dev`、`libpng-dev`、`libgif-dev`)。
+- Zig のパッケージ [dusty](https://github.com/lalinsky/dusty) v0.6.0(HTTP サーバー)。初回の `zig build` が取得し、`build.zig.zon` のハッシュで検証します(取得にはネットワークが要ります)。MIT の著作権表示は `THIRD_PARTY_LICENSES` にあります。
 - 本番では、リバースプロキシ(nginx か Traefik)と、MariaDB か MySQL(MySQL 8 以降の既定の認証には、`caching_sha2_password` のプラグインが必要)
 
 ```sh

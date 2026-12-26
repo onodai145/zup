@@ -22,6 +22,7 @@ docker compose -f deploy/docker/compose.example.yml up -d --build
   値は https://ziglang.org/download/index.json のもの。Zig の版を上げるときは `ZIG_VERSION` と一緒に更新する)。
   linux/amd64 と linux/arm64 の両方で、ビルドと `scripts/docker-smoke.sh` を確認済み(arm64 は GitHub の arm64 ランナー。CI は、PR のたびに両方を通す)。
 - ベースイメージ `debian:bookworm-slim` は、マルチアーキテクチャのインデックスの digest で固定している(`Dockerfile` の `DEBIAN_IMAGE`。更新手順は同じ場所のコメント)。
+- ビルド段の `zig build` は、HTTP サーバーの dusty を GitHub から取得する(`build.zig.zon` のハッシュで検証する)。実行段には、著作権表示を `/usr/share/doc/zup/THIRD_PARTY_LICENSES` に入れる。
 - 実行段は `debian:bookworm-slim` + `libmariadb3`(`mysql_native_password` は組み込み。`MARIADB_PLUGIN_DIR` は不要)+ `libcurl4` と `ca-certificates`(メールの送信、キャプチャの検証、TLS の検証)+ `libjpeg62-turbo`、`libpng16-16`、`libgif7`(サムネイルの画像ワーカー)。
 - 画像ワーカーは、コンテナの既定の seccomp の下で、`read_only`、`cap_drop: [ALL]`、`no-new-privileges`、非 root のままで、自分のフィルタを入れられる(`scripts/docker-smoke.sh` が、起動ログの `thumbnails are on` で確かめる)。`/proc` が見えること(`/proc/self/exe` で自分を起動する)が、前提。サムネイルを作って保存するところまで(アップロードした JPEG の `/u/uploads/{番号}/thumbnail` が 200 `image/jpeg` で、`thumbnails/` に保存されること)も、同じスクリプトが確かめる。
 - 既定のユーザーは `65534:65534`。compose の例は `user:` で、旧 PHP コンテナの `www-data` と同じ UID:GID にする
