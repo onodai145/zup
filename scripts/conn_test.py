@@ -190,7 +190,7 @@ def unread_bodies():
     def closes(label, request, status, **kw):
         data, running = exchange(request, **kw)
         ok = (running and data.startswith(b"HTTP/1.1 %d " % status) and data.count(b"HTTP/1.1 ") == 1
-              and b"\r\nconnection: close\r\n" in data)
+              and b"\r\nconnection: close\r\n" in data.lower())
         check(label, ok, (running, data[:200]))
 
     for method in (b"GET", b"HEAD", b"PUT", b"POST"):
@@ -214,6 +214,122 @@ def unread_bodies():
     empty = b"POST /nothing.txt HTTP/1.1\r\n" + host + b"Content-Length: 0\r\n\r\n"
     data, running = exchange(empty + empty, shut=False)
     check("an empty body keeps the connection", running and data.count(b"HTTP/1.1 404 ") == 2, (running, data[:300]))
+
+
+def recv_all(s, seconds=1.5):
+    """Everything the server sends until it closes, or until `seconds` pass without anything."""
+    data = b""
+    s.settimeout(seconds)
+    try:
+        while True:
+            more = s.recv(65536)
+            if not more:
+                break
+            data += more
+    except OSError:
+        pass
+    return data
+
+
+def ask(request):
+    s = conn()
+    s.sendall(request)
+    data = recv_all(s)
+    s.close()
+    return data
+
+
+def http():
+    """What the HTTP layer has to keep doing, whichever server library is under it."""
+    host = b"Host: files.localhost\r\n"
+    close = b"Connection: close\r\n\r\n"
+    with Server() as srv:
+        data = ask(b"GET /login HTTP/1.1\r\n" + host + b"Cookie: zup_session=stale\r\n" + close)
+        cookies = [l for l in data.lower().split(b"\r\n") if l.startswith(b"set-cookie:")]
+        check("a stale session at the sign-in page gets two cookies", len(cookies) == 2, data[:600])
+
+        two = ask(b"GET /nothing.txt HTTP/1.1\r\n" + host + b"\r\n" + b"GET /nothing.txt HTTP/1.1\r\n" + host + close)
+        check("two pipelined requests get two answers", two.count(b"HTTP/1.1 404 ") == 2, two[:300])
+
+        content = b"0123456789" * 3
+        status, _, reply = upload(content, name="r.bin")
+        check("upload for the range checks", status == 201, status)
+        name = reply.decode().split('"url":"')[1].split('"')[0].rsplit("/", 1)[1].encode()
+        line = b" /" + name + b" HTTP/1.1\r\n" + host
+        head = ask(b"HEAD" + line + close)
+        check("HEAD says the length and sends nothing",
+              head.startswith(b"HTTP/1.1 200 ") and b"\r\ncontent-length: 30\r\n" in head.lower() and head.endswith(b"\r\n\r\n"),
+              head)
+        part = ask(b"GET" + line + b"Range: bytes=10-14\r\n" + close)
+        check("a range is a 206 with its bytes",
+              part.startswith(b"HTTP/1.1 206 ") and b"\r\ncontent-range: bytes 10-14/30\r\n" in part.lower() and part.endswith(b"\r\n\r\n01234"),
+              part)
+        past = ask(b"GET" + line + b"Range: bytes=99-\r\n" + close)
+        check("a range past the end is a 416",
+              past.startswith(b"HTTP/1.1 416 ") and b"\r\ncontent-range: bytes */30\r\n" in past.lower(), past)
+
+        data = ask(b"GET http://other.localhost/login HTTP/1.1\r\n" + host + close)
+        check("an absolute-form target naming another host is not served as ours", data.startswith(b"HTTP/1.1 404 "), data[:200])
+
+        # `?key=` is how some clients send the API key: it must be in no log line.
+        secret = "s3cr3tK3yInTheQuery"
+        ask(f"GET /nothing.txt?key={secret} HTTP/1.1\r\n".encode() + host + close)
+        for key in (secret, "devkey"):
+            form, body = upload_bytes(b"q")
+            data = ask(form.replace(b"/api/upload ", f"/api/upload?key={key} ".encode()) + body)
+            check("an upload with the key in the query is answered (%s)" % key, data.startswith(b"HTTP/1.1 "), data[:200])
+        form, body = upload_bytes(b"z" * 4000)
+        s = conn()
+        s.sendall(form.replace(b"/api/upload ", f"/api/upload?key={secret} ".encode()) + body[:100])
+        s.close()
+        time.sleep(0.5)
+        check("a client gone in mid-upload leaves the server running", alive())
+        output = srv.output()
+        check("no log line has the key of a query", secret not in output and "?key=" not in output, output[-800:])
+
+    with Server("UPLOAD_RATE_LIMIT=1"):
+        def from_addresses(*lines):
+            form, body = upload_bytes(b"f")
+            extra = b"".join(b"\r\nX-Forwarded-For: " + l for l in lines)
+            data = ask(form.replace(b"\r\nContent-Type:", extra + b"\r\nContent-Type:") + body)
+            return int(data.split(b" ", 2)[1])
+
+        first = from_addresses(b"203.0.113.1", b"203.0.113.2")
+        codes = (first, from_addresses(b"203.0.113.2"), from_addresses(b"203.0.113.1"))
+        check("two X-Forwarded-For lines are one list, read from the right", codes == (201, 429, 201), codes)
+
+
+def bounds():
+    """Bodies with no Content-Length, or less than it says: bounded and never half used."""
+    host = b"Host: files.localhost\r\n"
+    chunked = b"Transfer-Encoding: chunked\r\n\r\n"
+
+    def chunks(data):
+        return b"%x\r\n" % len(data) + data + b"\r\n0\r\n\r\n"
+
+    with Server(*TIMES, "PER_UPLOAD_LIMIT=1", "UPLOAD_FAILURE_LIMIT=0") as srv:
+        form, body = upload_bytes(b"c" * 2_000_000)
+        head = form.split(b"Content-Length:")[0] + chunked
+        s = conn()
+        try:
+            s.sendall(head + chunks(body))
+        except OSError:
+            pass
+        data = recv_all(s)
+        s.close()
+        check("a chunked upload over the limit is refused", data[9:10] == b"4", data[:200])
+        stored = [f for _, _, files in os.walk(os.path.join(srv.work, "uploads")) for f in files]
+        check("and nothing of it is stored", not stored, stored)
+
+        login = b"POST /login HTTP/1.1\r\n" + host + b"Content-Type: application/x-www-form-urlencoded\r\n"
+        data = ask(login + chunked + chunks(b"email=" + b"a" * 100_000))
+        check("a chunked form over the limit is a 413", data.startswith(b"HTTP/1.1 413 "), data[:200])
+
+        s = conn()
+        s.sendall(login + b"Content-Length: 100\r\n\r\n")
+        took = closed_within(s, 9)
+        check("a stalled form body is cut", took is not None and took <= 5, took)
+        check("and the server still answers", alive())
 
 
 def timeouts():
@@ -337,6 +453,8 @@ def caps():
 
 
 unread_bodies()
+http()
+bounds()
 timeouts()
 caps()
 limits()
