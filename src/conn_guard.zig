@@ -16,6 +16,8 @@ pub const Limits = struct {
     /// 0: no limit.
     max_total: u32,
     max_per_source: u32,
+    /// Behind a trusted proxy, connections of one client with a request in flight; 0: no limit.
+    max_per_client: u32 = 0,
 };
 
 const warn_every_ms: i64 = 60 * 1000;
@@ -24,7 +26,7 @@ const warn_every_ms: i64 = 60 * 1000;
 const Phase = enum { first, idle, header, body };
 const Waiting = enum { none, read, write };
 
-const Cap = enum { source, total };
+const Cap = enum { source, total, client };
 
 pub const Conn = struct {
     node: std.DoublyLinkedList.Node = .{},
@@ -42,6 +44,10 @@ pub const Conn = struct {
     cut: bool = false,
     /// Already taken out of the counts (evicted).
     uncounted: bool = false,
+    /// Behind a trusted proxy: the client of the request this connection carries.
+    client: ?throttle.Key = null,
+    /// The server has shut its side and the task waits before it closes (see `mayLinger`).
+    lingering: bool = false,
 };
 
 pub const Guard = struct {
@@ -53,6 +59,7 @@ pub const Guard = struct {
     per_source: std.AutoHashMapUnmanaged(throttle.Key, u32) = .empty,
     warned_total_ms: ?i64 = null,
     warned_source_ms: ?i64 = null,
+    warned_client_ms: ?i64 = null,
     shutdown_fn: *const fn (Io, Io.net.Stream) void = osShutdown,
     outq_fn: *const fn (Io.net.Socket.Handle) ?u32 = osOutq,
     warn_fn: *const fn (*Guard, Cap) void = logCap,
@@ -110,6 +117,54 @@ pub const Guard = struct {
         self.gpa.destroy(conn);
     }
 
+    /// Names the client whose request `conn` now carries. False, and the connection is left unnamed, when that
+    /// client already has `max_per_client` others in flight. Counting and naming are one step.
+    pub fn claim(self: *Guard, io: Io, now_ms: i64, conn: *Conn, client: throttle.Key) bool {
+        var full = false;
+        defer if (full) self.warn_fn(self, .client);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        conn.client = null;
+        if (self.limits.max_per_client != 0) {
+            var n: u32 = 0;
+            var it = self.list.first;
+            while (it) |node| : (it = node.next) {
+                const c: *Conn = @fieldParentPtr("node", node);
+                const own = c.client orelse continue;
+                if (std.mem.eql(u8, &own, &client) and self.inFlight(c)) n += 1;
+            }
+            if (n >= self.limits.max_per_client) {
+                full = due(&self.warned_client_ms, now_ms);
+                return false;
+            }
+        }
+        conn.client = client;
+        if (conn.phase == .idle) { // a pipelined request: no read has said it began
+            conn.phase = .header;
+            conn.phase_start_ms = now_ms;
+        }
+        return true;
+    }
+
+    /// The server is shutting its side of `conn`. dusty then waits a second before the close when input is left
+    /// unread, and the connection keeps its place and its task for that long: a client whose requests are refused
+    /// could fill the server so. True, and noted, for at most an eighth of `max_total` at once; past that the
+    /// close must not wait. Always true with no total cap.
+    pub fn mayLinger(self: *Guard, io: Io, conn: *Conn) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.limits.max_total == 0) return true;
+        var n: u32 = 0;
+        var it = self.list.first;
+        while (it) |node| : (it = node.next) {
+            const c: *Conn = @fieldParentPtr("node", node);
+            if (c.lingering) n += 1;
+        }
+        if (n >= @max(1, self.limits.max_total / 8)) return false;
+        conn.lingering = true;
+        return true;
+    }
+
     /// The response is out: what is awaited now is the next request.
     pub fn requestDone(self: *Guard, io: Io, conn: *Conn) void {
         self.mutex.lockUncancelable(io);
@@ -135,6 +190,7 @@ pub const Guard = struct {
         if (got and conn.phase == .idle) {
             conn.phase = .header;
             conn.phase_start_ms = now_ms;
+            conn.client = null; // the next request over a proxy's connection may be anyone's
         }
     }
 
@@ -176,6 +232,14 @@ pub const Guard = struct {
             try io.sleep(.fromSeconds(1), .awake);
             self.sweep(io, Io.Timestamp.now(io, .awake).toMilliseconds());
         }
+    }
+
+    /// Whether the connection still serves its request: being received or answered, or the answer not yet taken.
+    /// It is over only when the next read has begun: the handler returns before the answer is written.
+    fn inFlight(self: *Guard, c: *Conn) bool {
+        if (c.cut) return false;
+        if (c.phase != .idle or c.waiting != .read) return true;
+        return (self.outq_fn(c.stream.socket.handle) orelse 0) != 0;
     }
 
     fn expired(self: *Guard, c: *Conn, now_ms: i64) bool {
@@ -239,6 +303,7 @@ pub const Guard = struct {
 fn logCap(g: *Guard, cap: Cap) void {
     switch (cap) {
         .source => log.warn("a source reached MAX_CONNECTIONS_PER_IP ({d}); if it is your reverse proxy, add it to TRUSTED_PROXIES", .{g.limits.max_per_source}),
+        .client => log.warn("a client behind the proxy reached MAX_REQUESTS_PER_IP ({d}); if every visitor shows as one address, check TRUSTED_PROXIES and CLIENT_IP_HEADER", .{g.limits.max_per_client}),
         .total => log.warn("MAX_CONNECTIONS ({d}) reached", .{g.limits.max_total}),
     }
 }
@@ -460,4 +525,172 @@ test "the cap warnings are written outside the registry lock" {
     g.release(t.io, a);
     g.release(t.io, b);
     g.release(t.io, c);
+}
+
+/// `max` requests of one client behind a trusted proxy; the connections here have no source of their own.
+fn clientGuard(max: u32) Guard {
+    var g = testGuard();
+    g.limits.max_total = 8;
+    g.limits.max_per_client = max;
+    return g;
+}
+
+fn accept(g: *Guard, handle: i32) *Conn {
+    return g.admit(t.io, 0, fakeStream(handle), null).?;
+}
+
+const client_a = testKey("203.0.113.9");
+const client_b = testKey("198.51.100.7");
+fn testKey(ip: []const u8) throttle.Key {
+    @setEvalBranchQuota(10_000);
+    return throttle.sourceKey(ip);
+}
+
+test "claim: one client's requests in flight are capped, other clients are not affected" {
+    var g = clientGuard(2);
+    defer g.deinit();
+    const c = [_]*Conn{ accept(&g, 1), accept(&g, 2), accept(&g, 3), accept(&g, 4) };
+    defer for (c) |conn| g.release(t.io, conn);
+    try t.expect(g.claim(t.io, 0, c[0], client_a));
+    try t.expect(g.claim(t.io, 0, c[1], client_a));
+    g.bodyStarts(t.io, c[1], 0);
+    try t.expect(!g.claim(t.io, 0, c[2], client_a));
+    try t.expect(c[2].client == null);
+    try t.expect(g.claim(t.io, 0, c[3], client_b));
+}
+
+test "claim: an answer being written or not yet taken counts, a connection only kept open does not" {
+    var g = clientGuard(1);
+    defer g.deinit();
+    const a = accept(&g, 1);
+    defer g.release(t.io, a);
+    const b = accept(&g, 2);
+    defer g.release(t.io, b);
+    try t.expect(g.claim(t.io, 0, a, client_a));
+    g.requestDone(t.io, a);
+    g.writeBegins(t.io, a, 0);
+    try t.expect(!g.claim(t.io, 0, b, client_a)); // being written
+    g.writeEnds(t.io, a);
+    fake_outq[1] = 10;
+    try t.expect(!g.claim(t.io, 0, b, client_a)); // written, not yet taken
+    fake_outq[1] = 0;
+    g.readBegins(t.io, a, 0);
+    try t.expect(g.claim(t.io, 0, b, client_a)); // only kept open
+    fake_outq[1] = 10;
+    try t.expect(!g.claim(t.io, 0, b, client_a)); // the next read has begun, the answer is not yet taken
+}
+
+test "claim: a reused connection drops the last request's client, and claiming again does not count itself" {
+    var g = clientGuard(1);
+    defer g.deinit();
+    const a = accept(&g, 1);
+    defer g.release(t.io, a);
+    const b = accept(&g, 2);
+    defer g.release(t.io, b);
+    try t.expect(g.claim(t.io, 0, a, client_a));
+    try t.expect(g.claim(t.io, 0, a, client_a)); // a pipelined request
+    g.requestDone(t.io, a);
+    g.readBegins(t.io, a, 0);
+    g.readEnds(t.io, a, 1, true); // the first byte of the next request, maybe another client's
+    try t.expect(a.client == null);
+    try t.expect(g.claim(t.io, 2, b, client_a));
+}
+
+test "claim: a cut connection does not count, and 0 means no limit" {
+    var g = clientGuard(1);
+    defer g.deinit();
+    const a = accept(&g, 1);
+    defer g.release(t.io, a);
+    const b = accept(&g, 2);
+    defer g.release(t.io, b);
+    try t.expect(g.claim(t.io, 0, a, client_a));
+    a.cut = true;
+    try t.expect(g.claim(t.io, 0, b, client_a));
+    g.limits.max_per_client = 0;
+    a.cut = false;
+    try t.expect(g.claim(t.io, 0, a, client_a));
+}
+
+test "claim: a request already buffered behind the last one counts while it is handled" {
+    var g = clientGuard(1);
+    defer g.deinit();
+    const a = accept(&g, 1);
+    defer g.release(t.io, a);
+    const b = accept(&g, 2);
+    defer g.release(t.io, b);
+    g.requestDone(t.io, a); // pipelined: the next request comes out of the buffer, with no read of the socket
+    try t.expect(g.claim(t.io, 0, a, client_a));
+    try t.expect(!g.claim(t.io, 0, b, client_a));
+}
+
+test "claim: the handler has returned and the answer is not written yet: still counted" {
+    var g = clientGuard(1);
+    defer g.deinit();
+    const a = accept(&g, 1);
+    defer g.release(t.io, a);
+    const b = accept(&g, 2);
+    defer g.release(t.io, b);
+    try t.expect(g.claim(t.io, 0, a, client_a));
+    g.requestDone(t.io, a); // the answer goes out only after the handler returns
+    try t.expect(!g.claim(t.io, 0, b, client_a));
+}
+
+var warned_clients: u32 = 0;
+fn countClientWarn(_: *Guard, cap: Cap) void {
+    if (cap == .client) warned_clients += 1;
+}
+
+test "claim: a refusal is warned about at most once a minute" {
+    var g = clientGuard(1);
+    defer g.deinit();
+    g.warn_fn = countClientWarn;
+    warned_clients = 0;
+    const a = accept(&g, 1);
+    defer g.release(t.io, a);
+    const b = accept(&g, 2);
+    defer g.release(t.io, b);
+    try t.expect(g.claim(t.io, 0, a, client_a));
+    try t.expect(!g.claim(t.io, 0, b, client_a));
+    try t.expect(!g.claim(t.io, 59_999, b, client_a));
+    try t.expectEqual(@as(u32, 1), warned_clients);
+    try t.expect(!g.claim(t.io, 60_000, b, client_a));
+    try t.expectEqual(@as(u32, 2), warned_clients);
+}
+
+/// How many of `n` new connections were told they may wait for the close, with `max_total` as the cap.
+fn lingerers(max_total: u32, n: u32) !u32 {
+    var g = testGuard();
+    defer g.deinit();
+    g.limits.max_total = max_total;
+    var conns: [4]*Conn = undefined;
+    var admitted: u32 = 0;
+    defer for (conns[0..admitted]) |c| g.release(t.io, c);
+    var may: u32 = 0;
+    while (admitted < n) {
+        conns[admitted] = g.admit(t.io, 0, fakeStream(@intCast(admitted + 1)), null) orelse return error.TestUnexpectedResult;
+        admitted += 1;
+        if (g.mayLinger(t.io, conns[admitted - 1])) may += 1;
+    }
+    return may;
+}
+
+test "mayLinger: an eighth of the connections may wait to be closed, at least one, and all with no cap" {
+    try t.expectEqual(@as(u32, 1), try lingerers(3, 3));
+    try t.expectEqual(@as(u32, 4), try lingerers(0, 4));
+}
+
+test "mayLinger: a place is free again when a waiting connection is released" {
+    var g = testGuard();
+    defer g.deinit();
+    g.limits.max_total = 16; // two may wait
+    const a = g.admit(t.io, 0, fakeStream(1), null).?;
+    const b = g.admit(t.io, 0, fakeStream(2), null).?;
+    defer g.release(t.io, b);
+    const c = g.admit(t.io, 0, fakeStream(3), null).?;
+    defer g.release(t.io, c);
+    try t.expect(g.mayLinger(t.io, a));
+    try t.expect(g.mayLinger(t.io, b));
+    try t.expect(!g.mayLinger(t.io, c));
+    g.release(t.io, a);
+    try t.expect(g.mayLinger(t.io, c));
 }

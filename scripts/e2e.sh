@@ -186,6 +186,21 @@ start_extra 18083 LISTEN=0.0.0.0:18083
 check "non-loopback LISTEN starts" "yes" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "http://127.0.0.1:18083/old.txt" | grep -q 200 && echo yes || echo no)"
 check "non-loopback LISTEN is warned about" "1" "$(grep -c 'non-loopback' "$WORK/server-18083.log")"
 stop_extra
+# One client behind the proxy (client request limit spec): MAX_REQUESTS_PER_IP reaches the guard.
+start_extra 18095 MAX_REQUESTS_PER_IP=1
+python3 -c 'import socket, time
+s = socket.create_connection(("127.0.0.1", 18095))
+s.sendall(b"POST /login HTTP/1.1\r\nHost: files.localhost:18095\r\nX-Forwarded-For: 203.0.113.9\r\nContent-Length: 100\r\n\r\nx")
+time.sleep(5)' &
+SLOW_PID=$!
+sleep 1
+limited() { curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'Host: files.localhost:18095' -H "X-Forwarded-For: $1" http://127.0.0.1:18095/login; }
+check "one client behind the proxy: a second request in flight is refused" "429" "$(limited 203.0.113.9)"
+check "one client behind the proxy: another client is served" "200" "$(limited 198.51.100.7)"
+wait "$SLOW_PID"
+sleep 1
+check "one client behind the proxy: served again once its request has ended" "200" "$(limited 203.0.113.9)"
+stop_extra
 # LISTEN is checked before the database is touched; the message proves it was LISTEN that stopped the start
 # (without DB settings a start would fail anyway).
 check "a name instead of an IP in LISTEN is refused for that reason" "1" "$(env DB_CONNECTION=mysql DB_DATABASE=upste DB_USERNAME=zup STORAGE_PATH="$ST" LISTEN=example.com:18084 "$BIN" 2>&1 | grep -c 'LISTEN must be an IP address')"

@@ -45,6 +45,7 @@ pub fn App(comptime Db: type) type {
         uploads: *upload_limit.UploadLimits,
         /// Set once the warning about ignored forwarding headers is out.
         warned_untrusted_forwarding: std.atomic.Value(bool) = .init(false),
+        warned_unnamed_client: std.atomic.Value(bool) = .init(false),
 
         /// Serves `address` until cancelled. `announce` is logged once the socket listens.
         /// `guard_io.watch` comes first.
@@ -110,6 +111,14 @@ pub fn App(comptime Db: type) type {
             const host = hostOnly(headers.host);
             const own_host = std.ascii.eqlIgnoreCase(host, self.cfg.upload_host);
 
+            if (!self.guard_io.claim(socket, headers.client_ip)) {
+                // The guard's warning cannot tell this apart from one busy client.
+                if (headers.client_unnamed and !self.warned_unnamed_client.swap(true, .monotonic)) {
+                    log.warn("refused by MAX_REQUESTS_PER_IP with no client address in {s} from the trusted proxy: every visitor counts as one (logged once)", .{self.cfg.client_ip_header});
+                }
+                return tooManyRequests(res, method == .POST and std.mem.eql(u8, path, "/api/upload"));
+            }
+
             if (method == .POST and std.mem.eql(u8, path, "/api/upload")) {
                 return self.handleUpload(req, res, headers, query, socket);
             }
@@ -127,6 +136,8 @@ pub fn App(comptime Db: type) type {
             forwarded_proto: ?[]const u8 = null,
             /// The client address (view counter, logs), see proxy.clientAddress.
             client_ip: []const u8 = proxy.unknown,
+            /// A trusted proxy whose header named no client: `client_ip` is the proxy's own address.
+            client_unnamed: bool = false,
             content_type: ?[]const u8 = null,
             range: ?[]const u8 = null,
             cookie: ?[]const u8 = null,
@@ -172,6 +183,10 @@ pub fn App(comptime Db: type) type {
             }
             if (cookie_seen) h.cookie = cookie_lines.items;
             h.client_ip = try proxy.clientAddress(arena, self.cfg.trusted_proxies, peer, self.cfg.client_ip_header, if (ip_seen) ip_lines.items else null);
+            if (trusted) {
+                const own = try proxy.clientAddress(arena, self.cfg.trusted_proxies, peer, self.cfg.client_ip_header, null);
+                h.client_unnamed = std.mem.eql(u8, h.client_ip, own);
+            }
             // Nothing else shows the mistake: sign-in works, but everyone is one source to the login limit.
             // Once, because anyone who reaches zup directly can send these headers.
             if (forwarding_ignored and !self.warned_untrusted_forwarding.swap(true, .monotonic)) {
@@ -407,6 +422,16 @@ fn refuse(res: *dusty.Response, status: http.Status, text: []const u8) !void {
     try addHeader(res, "x-content-type-options", "nosniff");
     try addHeader(res, "cache-control", "no-store");
     reply(res, status, text);
+}
+
+/// One client behind the proxy has MAX_REQUESTS_PER_IP requests in flight. The body, if any, is not read: the
+/// connection is closed.
+fn tooManyRequests(res: *dusty.Response, api: bool) !void {
+    try addHeader(res, "retry-after", "5");
+    if (!api) return refuse(res, .too_many_requests, "Too Many Requests\n");
+    res.keepalive = false;
+    try addHeader(res, "content-type", "application/json");
+    reply(res, .too_many_requests, "[\"Too Many Requests\"]");
 }
 
 /// Generic 500 for faults hit while preparing a download. Only the error name

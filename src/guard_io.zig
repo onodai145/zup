@@ -42,6 +42,7 @@ pub const GuardIo = struct {
         self.vtable = under.vtable.*;
         self.vtable.netAccept = netAccept;
         self.vtable.netClose = netClose;
+        self.vtable.netShutdown = netShutdown;
         self.vtable.netWriteFile = netWriteFile;
         self.vtable.operate = operate;
         return .{ .userdata = under.userdata, .vtable = &self.vtable };
@@ -57,6 +58,14 @@ pub const GuardIo = struct {
     pub fn requestDone(self: *GuardIo, handle: Io.net.Socket.Handle) void {
         const conn = self.connOf(handle) orelse return;
         self.guard.?.requestDone(self.base(), conn);
+    }
+
+    /// Names the client of the request on this socket, for the cap on one client behind a trusted proxy.
+    /// True for a socket that is not watched, and for a direct peer, which MAX_CONNECTIONS_PER_IP covers.
+    pub fn claim(self: *GuardIo, handle: Io.net.Socket.Handle, client_ip: []const u8) bool {
+        const conn = self.connOf(handle) orelse return true;
+        if (conn.source != null) return true;
+        return self.guard.?.claim(self.base(), self.now(), conn, throttle.sourceKey(client_ip));
     }
 
     /// Whether the guard itself shut the connection down: its task's errors are then expected.
@@ -114,6 +123,17 @@ pub const GuardIo = struct {
             };
             return socket;
         }
+    }
+
+    /// Only `.send`, which is how dusty hangs up. The guard's own `.both` comes through here too when the watchdog
+    /// runs on this Io, with the registry locked: it must not go back into the guard.
+    fn netShutdown(userdata: ?*anyopaque, handle: Io.net.Socket.Handle, how: Io.net.ShutdownHow) Io.net.ShutdownError!void {
+        const self = from(userdata);
+        try self.base_vtable.netShutdown(userdata, handle, how);
+        if (how != .send) return;
+        const conn = self.connOf(handle) orelse return;
+        // Past the quota of waiting closes, say the peer has left: dusty then closes at once.
+        if (!self.guard.?.mayLinger(self.base(), conn)) return error.SocketUnconnected;
     }
 
     fn netClose(userdata: ?*anyopaque, sockets: []const Io.net.Socket) void {
@@ -251,6 +271,93 @@ test "the source key of a peer, and none for a trusted proxy" {
     try testing.expect(guard_io.sourceOf(try Io.net.IpAddress.parse("127.0.0.1", 1)) == null);
     const key = guard_io.sourceOf(try Io.net.IpAddress.parse("203.0.113.5", 1)).?;
     try testing.expectEqualSlices(u8, &throttle.sourceKey("203.0.113.5"), &key);
+}
+
+test "claim: a peer behind a trusted proxy is counted by its address, a direct peer is not" {
+    for ([_]struct { trusted: []const proxy.Cidr, capped: bool }{
+        .{ .trusted = &proxy.loopback_default, .capped = true },
+        .{ .trusted = &.{}, .capped = false }, // direct: MAX_CONNECTIONS_PER_IP covers it
+    }) |case| {
+        var guard = testGuard();
+        defer guard.deinit();
+        guard.limits.max_per_client = 1;
+        var guard_io: GuardIo = .init(testing.allocator, .{});
+        defer guard_io.deinit();
+        guard_io.watch(&guard, case.trusted, "X-Forwarded-For");
+        const io = guard_io.io();
+
+        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+        var listener = try address.listen(io, .{});
+        defer listener.deinit(io);
+        var clients: [2]Io.net.Stream = undefined;
+        var accepted: [2]Io.net.Stream = undefined;
+        for (&clients, &accepted) |*client, *a| {
+            client.* = try listener.socket.address.connect(io, .{ .mode = .stream });
+            a.* = try listener.accept(io);
+        }
+        defer for (&clients, &accepted) |*client, *a| {
+            a.close(io);
+            client.close(io);
+        };
+
+        try testing.expect(guard_io.claim(accepted[0].socket.handle, "2001:db8:1:2::1"));
+        // the same /64: one client
+        try testing.expectEqual(!case.capped, guard_io.claim(accepted[1].socket.handle, "2001:db8:1:2::ffff"));
+        try testing.expect(guard_io.claim(accepted[1].socket.handle, "2001:db8:9:9::1"));
+    }
+}
+
+test "a send side shut past the quota is shut, and reported as the peer being gone" {
+    var guard = testGuard(); // eight connections: one may wait to be closed
+    defer guard.deinit();
+    var guard_io: GuardIo = .init(testing.allocator, .{});
+    defer guard_io.deinit();
+    guard_io.watch(&guard, &.{}, "X-Forwarded-For");
+    const io = guard_io.io();
+
+    const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    var clients: [2]Io.net.Stream = undefined;
+    var accepted: [2]Io.net.Stream = undefined;
+    for (&clients, &accepted) |*client, *a| {
+        client.* = try listener.socket.address.connect(io, .{ .mode = .stream });
+        a.* = try listener.accept(io);
+    }
+    defer for (&clients, &accepted) |*client, *a| {
+        a.close(io);
+        client.close(io);
+    };
+
+    try accepted[1].shutdown(io, .recv); // not a hang-up: it takes no place
+    try accepted[0].shutdown(io, .send);
+    // dusty takes this error for a peer that has left, and closes without its wait of a second.
+    try testing.expectError(error.SocketUnconnected, accepted[1].shutdown(io, .send));
+    var read_buffer: [4]u8 = undefined;
+    var reader = clients[1].reader(io, &read_buffer);
+    try testing.expectError(error.EndOfStream, reader.interface.takeByte());
+}
+
+test "the watchdog cuts a connection through the server's Io without coming back into the guard" {
+    var guard = testGuard();
+    defer guard.deinit();
+    var guard_io: GuardIo = .init(testing.allocator, .{});
+    defer guard_io.deinit();
+    guard_io.watch(&guard, &.{}, "X-Forwarded-For");
+    const io = guard_io.io();
+
+    const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    var client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    var accepted = try listener.accept(io);
+    defer accepted.close(io);
+    const conn = guard_io.connOf(accepted.socket.handle).?;
+    guard.readBegins(io, conn, 0);
+    // `server.serve` runs the watchdog on the wrapped Io; a shutdown that reached the registry again would hang.
+    guard.sweep(io, std.math.maxInt(i64) / 2);
+    try testing.expect(conn.cut);
 }
 
 const Ping = struct {

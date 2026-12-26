@@ -63,6 +63,7 @@ pub fn main(init: std.process.Init) !void {
         else if (std.mem.eql(u8, key, "BODY_TIMEOUT")) cfg.body_timeout = n //
         else if (std.mem.eql(u8, key, "MAX_CONNECTIONS")) cfg.max_connections = n //
         else if (std.mem.eql(u8, key, "MAX_CONNECTIONS_PER_IP")) cfg.max_connections_per_ip = n //
+        else if (std.mem.eql(u8, key, "MAX_REQUESTS_PER_IP")) cfg.max_requests_per_ip = n //
         else if (std.mem.eql(u8, key, "UPLOAD_RATE_LIMIT")) cfg.upload_rate_limit = n //
         else if (std.mem.eql(u8, key, "UPLOAD_FAILURE_LIMIT")) cfg.upload_failure_limit = n //
         else return error.BadSetting;
@@ -88,6 +89,7 @@ pub fn main(init: std.process.Init) !void {
         .body_ms = @as(i64, cfg.body_timeout) * 1000,
         .max_total = cfg.max_connections,
         .max_per_source = cfg.max_connections_per_ip,
+        .max_per_client = cfg.max_requests_per_ip,
     });
     defer guard.deinit();
     guard_io.watch(&guard, cfg.trusted_proxies, cfg.client_ip_header);
