@@ -46,6 +46,8 @@ pub const Conn = struct {
     uncounted: bool = false,
     /// Behind a trusted proxy: the client of the request this connection carries.
     client: ?throttle.Key = null,
+    /// The server has shut its side: nothing more is served, only the close is awaited.
+    hung_up: bool = false,
 };
 
 pub const Guard = struct {
@@ -142,6 +144,14 @@ pub const Guard = struct {
             conn.phase_start_ms = now_ms;
         }
         return true;
+    }
+
+    /// The server has shut its side. dusty then waits a second before the close when input is left unread, with
+    /// no read in progress: without this note nothing would tell that connection from one at work.
+    pub fn hangsUp(self: *Guard, io: Io, conn: *Conn) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        conn.hung_up = true;
     }
 
     /// The response is out: what is awaited now is the next request.
@@ -247,19 +257,27 @@ pub const Guard = struct {
     }
 
     /// Makes room: the longest waiting keep-alive connection with nothing left to send goes.
-    /// With `source`, only one of that source's.
+    /// With `source`, only one of that source's. For the total cap, one the server has hung up on goes first.
     fn evictIdle(self: *Guard, io: Io, source: ?throttle.Key) bool {
         var best: ?*Conn = null;
         var it = self.list.first;
         while (it) |node| : (it = node.next) {
             const c: *Conn = @fieldParentPtr("node", node);
-            if (c.cut or c.phase != .idle or c.waiting != .read) continue;
+            if (c.cut) continue;
+            // Not for the per-source cap: a direct peer would get a new place for each request it has refused.
+            const closing = source == null and c.hung_up;
+            if (!closing and (c.phase != .idle or c.waiting != .read)) continue;
             if (source) |k| {
                 const own = c.source orelse continue;
                 if (!std.mem.eql(u8, &own, &k)) continue;
             }
             if ((self.outq_fn(c.stream.socket.handle) orelse 0) != 0) continue;
-            if (best == null or c.since_ms < best.?.since_ms) best = c;
+            if (best) |b| {
+                const best_closing = source == null and b.hung_up;
+                if (best_closing and !closing) continue;
+                if (best_closing == closing and c.since_ms >= b.since_ms) continue;
+            }
+            best = c;
         }
         const c = best orelse return false;
         c.cut = true;
@@ -632,4 +650,53 @@ test "claim: a refusal is warned about at most once a minute" {
     try t.expectEqual(@as(u32, 1), warned_clients);
     try t.expect(!g.claim(t.io, 60_000, b, client_a));
     try t.expectEqual(@as(u32, 2), warned_clients);
+}
+
+test "a connection that only waits to be closed makes room before an idle one" {
+    var g = testGuard();
+    defer g.deinit();
+    const idle = g.admit(t.io, 0, fakeStream(1), null).?;
+    defer g.release(t.io, idle);
+    g.requestDone(t.io, idle);
+    g.readBegins(t.io, idle, 0); // the older wait of the two
+    const hung_up = g.admit(t.io, 5, fakeStream(2), null).?;
+    defer g.release(t.io, hung_up);
+    g.requestDone(t.io, hung_up);
+    g.hangsUp(t.io, hung_up); // refused with its body unread: no read, no write
+    const busy = g.admit(t.io, 6, fakeStream(3), null).?;
+    defer g.release(t.io, busy);
+    const next = g.admit(t.io, 10, fakeStream(4), null) orelse return error.TestUnexpectedResult;
+    defer g.release(t.io, next);
+    try t.expectEqual(@as(u32, 1), fake_down[2]);
+    try t.expectEqual(@as(u32, 0), fake_down[1]);
+}
+
+test "a connection that waits to be closed with its answer still queued is left alone" {
+    var g = testGuard();
+    defer g.deinit();
+    const a = g.admit(t.io, 0, fakeStream(1), null).?;
+    defer g.release(t.io, a);
+    g.requestDone(t.io, a);
+    g.hangsUp(t.io, a);
+    fake_outq[1] = 5; // a slow reader still taking a large answer
+    const b = g.admit(t.io, 0, fakeStream(2), null).?;
+    defer g.release(t.io, b);
+    const c = g.admit(t.io, 0, fakeStream(3), null).?;
+    defer g.release(t.io, c);
+    try t.expect(g.admit(t.io, 0, fakeStream(4), null) == null);
+    try t.expectEqual(@as(u32, 0), fake_down[1]);
+}
+
+test "the per-source cap does not make room from a connection that waits to be closed" {
+    var g = testGuard(); // two per source
+    defer g.deinit();
+    const key = throttle.sourceKey("192.0.2.1");
+    const a = g.admit(t.io, 0, fakeStream(1), key).?;
+    defer g.release(t.io, a);
+    g.requestDone(t.io, a);
+    g.hangsUp(t.io, a);
+    const b = g.admit(t.io, 0, fakeStream(2), key).?;
+    defer g.release(t.io, b);
+    // A direct peer must not turn its refused requests into new places.
+    try t.expect(g.admit(t.io, 0, fakeStream(3), key) == null);
 }

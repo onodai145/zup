@@ -254,6 +254,32 @@ def clients():
                 s.close()
 
 
+def refused_flood():
+    """Refused requests whose body is still coming wait a second to be closed: they must not fill the server."""
+    me, other = "203.0.113.9", "198.51.100.7"
+    for label, path, held in (("429", "/login", 2), ("404", "/nothing.txt", 0)):
+        with Server("TRUSTED_PROXIES=127.0.0.0/8", "MAX_REQUESTS_PER_IP=2", "MAX_CONNECTIONS=16"):
+            keep = [slow_post(me) for _ in range(held)]
+            time.sleep(0.3)
+            flood = []
+            for _ in range(40):
+                try:
+                    s = conn()
+                    flood.append(s)
+                    s.sendall(("POST %s HTTP/1.1\r\nHost: files.localhost\r\nX-Forwarded-For: %s\r\n"
+                               "Content-Length: 100\r\n\r\nx" % (path, me)).encode())
+                except OSError:
+                    pass
+            time.sleep(0.2)
+            try:
+                status = as_client(other)[0]
+            except OSError as e:
+                status = str(e)
+            check("another client is served while %s refusals wait to be closed" % label, status == 200, status)
+            for s in keep + flood:
+                s.close()
+
+
 def unread_bodies():
     """Bodies zup does not read (issue #28): answered at once, then the connection is closed."""
     host = b"Host: files.localhost\r\n"
@@ -555,5 +581,6 @@ timeouts()
 caps()
 limits()
 clients()
+refused_flood()
 print(f"{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
