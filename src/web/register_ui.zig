@@ -42,14 +42,6 @@ pub const Page = union(enum) {
     verify: []const u8,
 };
 
-pub fn route(rel: []const u8) ?Page {
-    if (std.mem.eql(u8, rel, "/register")) return .form;
-    const link = "/register/verify/";
-    if (std.mem.startsWith(u8, rel, link) and std.mem.indexOfScalar(u8, rel[link.len..], '/') == null)
-        return .{ .verify = rel[link.len..] };
-    return null;
-}
-
 pub fn handle(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, page: Page, mail: *outbox.Outbox) !ui.Response {
     if (std.meta.activeTag(page) == .verify and !self.cfg.require_email_verification) return self.notFound(arena);
     switch (page) {

@@ -41,15 +41,6 @@ pub const Page = union(enum) {
     link: []const u8,
 };
 
-pub fn route(rel: []const u8) ?Page {
-    if (std.mem.eql(u8, rel, "/password/email")) return .request;
-    if (std.mem.eql(u8, rel, "/password/reset")) return .set;
-    const link = "/password/reset/";
-    if (std.mem.startsWith(u8, rel, link) and std.mem.indexOfScalar(u8, rel[link.len..], '/') == null)
-        return .{ .link = rel[link.len..] };
-    return null;
-}
-
 pub fn handle(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, page: Page, mail: *outbox.Outbox) !ui.Response {
     switch (page) {
         .request => return switch (req.method) {
