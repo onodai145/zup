@@ -320,9 +320,23 @@ def bounds():
             pass
         data = recv_all(s)
         s.close()
-        check("a chunked upload over the limit is refused", data[9:10] == b"4", data[:200])
+        check("a chunked upload over the limit is refused", data.startswith(b"HTTP/1.1 400 "), data[:200])
         stored = [f for _, _, files in os.walk(os.path.join(srv.work, "uploads")) for f in files]
         check("and nothing of it is stored", not stored, stored)
+
+        # The file's own limit does not see bytes outside the file: only the limit on the whole body does.
+        _, body = upload_bytes(b"c")
+        junk = b'--XbOuNdArY\r\nContent-Disposition: form-data; name="junk"\r\n\r\n' + b"j" * 2_000_000 + b"\r\n"
+        s = conn()
+        try:
+            s.sendall(head + chunks(junk + body))
+        except OSError:
+            pass
+        data = recv_all(s)
+        s.close()
+        check("a chunked upload over the limit outside its file is refused", data.startswith(b"HTTP/1.1 400 "), data[:200])
+        stored = [f for _, _, files in os.walk(os.path.join(srv.work, "uploads")) for f in files]
+        check("and nothing of that one is stored", not stored, stored)
 
         login = b"POST /login HTTP/1.1\r\n" + host + b"Content-Type: application/x-www-form-urlencoded\r\n"
         data = ask(login + chunked + chunks(b"email=" + b"a" * 100_000))
