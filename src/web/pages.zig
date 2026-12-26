@@ -1,9 +1,8 @@
-//! The pages of the UI (2a spec, section 9). English, like the original uPste. Every value goes
-//! through `Html.text` / `Html.attr`; `Html.raw` only receives literals. No page has an inline
-//! script or style: the Content-Security-Policy forbids both.
+//! The pages of the UI (2a spec, section 9). English, like the original uPste. The markup is in
+//! `views/*.zt` (web framework spec, section 7), which escapes every value it shows. No page has an
+//! inline script or style: the Content-Security-Policy forbids both.
 const std = @import("std");
 const format = @import("../format.zig");
-const Html = @import("html.zig").Html;
 const views = @import("views/pages.zig");
 
 pub const Ctx = struct {
@@ -83,84 +82,6 @@ pub fn render(arena: std.mem.Allocator, comptime View: type, args: View.Args) Er
     // Writing into memory has one way to fail.
     View.render(args, &out.writer) catch return error.OutOfMemory;
     return out.written();
-}
-
-pub fn path(h: *Html, ctx: Ctx, name: []const u8, suffix: []const u8) !void {
-    try h.attr(name, try std.fmt.allocPrint(h.arena, "{s}{s}", .{ ctx.base, suffix }));
-}
-
-/// `signed` non-null: the header carries the links, the usage and the logout form.
-pub fn begin(h: *Html, ctx: Ctx, title: []const u8, signed: ?Signed) Error!void {
-    try h.raw("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
-    try h.raw("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>");
-    try h.text(title);
-    try h.raw(" - ");
-    try h.text(ctx.site_name);
-    try h.raw("</title>\n<link rel=\"stylesheet\"");
-    try path(h, ctx, "href", "/assets/pico.min.css");
-    try h.raw(">\n<link rel=\"stylesheet\"");
-    try path(h, ctx, "href", "/assets/app.css");
-    try h.raw(">\n<link rel=\"icon\" type=\"image/svg+xml\"");
-    try path(h, ctx, "href", "/assets/favicon.svg");
-    try h.raw(">\n</head>\n<body>\n<header class=\"container site\"><strong>");
-    const s = signed orelse {
-        try h.text(ctx.site_name);
-        try h.raw("</strong></header>\n<main class=\"container\">\n");
-        return;
-    };
-    try h.raw("<a");
-    try path(h, ctx, "href", "/");
-    try h.raw(">");
-    try h.text(ctx.site_name);
-    try h.raw("</a></strong>\n<nav class=\"site-nav\">");
-    const links = [_]struct { []const u8, []const u8 }{
-        .{ "/u/uploads", "My Uploads" },
-        .{ "/u/resources", "Resources" },
-        .{ "/u/faq", "FAQ" },
-        .{ "/u/preferences", "Preferences" },
-    };
-    for (links) |link| {
-        try h.raw("<a");
-        try path(h, ctx, "href", link[0]);
-        try h.raw(">");
-        try h.text(link[1]);
-        try h.raw("</a>");
-    }
-    if (s.admin) {
-        try h.raw("<a");
-        try path(h, ctx, "href", "/a/users");
-        try h.raw(">Admin</a>");
-        if (s.pending) |n| {
-            try h.raw("<a");
-            try path(h, ctx, "href", "/a/users/requests");
-            try h.raw(">");
-            try h.text(try std.fmt.allocPrint(h.arena, "Requests ({d})", .{n}));
-            try h.raw("</a>");
-        }
-    }
-    var used: [48]u8 = undefined;
-    try h.raw("</nav>\n<span class=\"usage\">Uploads: ");
-    try h.text(try std.fmt.allocPrint(h.arena, "{d} ({s}", .{ s.upload_count, try format.formatBytes(&used, s.upload_bytes) }));
-    if (s.quota) |quota| {
-        var limit: [48]u8 = undefined;
-        try h.raw(" / ");
-        try h.text(try format.formatBytes(&limit, quota));
-    }
-    try h.raw(")</span>\n<form method=\"post\"");
-    try path(h, ctx, "action", "/logout");
-    try h.raw("><input type=\"hidden\" name=\"csrf\"");
-    try h.attr("value", s.csrf);
-    try h.raw("><button type=\"submit\" class=\"secondary\">Logout</button></form></header>\n<main class=\"container\">\n");
-}
-
-pub fn end(h: *Html) !void {
-    try h.raw("</main>\n</body>\n</html>\n");
-}
-
-pub fn notice(h: *Html, m: Message) !void {
-    try h.raw(if (m.is_error) "<p class=\"notice-error\" role=\"alert\">" else "<p class=\"notice-info\" role=\"status\">");
-    try h.text(m.text);
-    try h.raw("</p>\n");
 }
 
 /// The message a redirect asks for (`?done=`). A fixed list: nothing from the query is printed.
@@ -304,4 +225,35 @@ test "problem page escapes its text and links back to the login page" {
     try std.testing.expect(contains(page, "<h1>Forbidden</h1>"));
     try std.testing.expect(contains(page, "bad &lt;form&gt; here"));
     try std.testing.expect(contains(page, "href=\"/login\""));
+}
+
+// The templates write `{expr}` escaped. The ways around that are not used; a page that needs one says so here.
+// And inside markup `//` is not a comment, zt would show it on the page: comments there are `<!-- -->`.
+test "templates: no raw output, no unchecked URL, no inline style" {
+    const io = std.testing.io;
+    var dir = try std.Io.Dir.cwd().openDir(io, "src/web/views", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var seen: usize = 0;
+    while (try it.next(io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".zt")) continue;
+        seen += 1;
+        const text = try dir.readFileAlloc(io, entry.name, std.testing.allocator, .limited(64 * 1024));
+        defer std.testing.allocator.free(text);
+        for ([_][]const u8{ "{!", "zt.Url", "formatHtml", "<style", "style=" }) |banned| {
+            std.testing.expect(!contains(text, banned)) catch |err| {
+                std.debug.print("{s} contains {s}\n", .{ entry.name, banned });
+                return err;
+            };
+        }
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            const indented = line.len > 0 and line[0] == ' ';
+            std.testing.expect(!indented or !std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), "//")) catch |err| {
+                std.debug.print("{s} has `//` in an indented line: {s}\n", .{ entry.name, line });
+                return err;
+            };
+        }
+    }
+    try std.testing.expectEqual(9, seen);
 }
