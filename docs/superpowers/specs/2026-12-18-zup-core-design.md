@@ -151,7 +151,7 @@ zup で追加する4つ(`STORAGE_PATH`、`LISTEN`、`TRUSTED_PROXIES`、`CLIENT_
 - エラーボディは、1要素の JSON 配列(例 `["You didn't supply a file to upload."]`)。
 - `:limit` は現行の `formatBytes`(1000 進、小数点以下2桁で丸め、単位は B / KB / MB / GB / TB。例 `20 MB`)で整形する。
 - **現行コードの不整合**: PHP のコントローラは `messages.reached_upload_limit` を参照しているが、lang に定義されているキーは `upload_quota_reached` である。そのため現行は、キー文字列そのもの(`messages.reached_upload_limit`)をボディに返している。**zup は定義済みの文言(`upload_quota_reached`)を返す。** これは意図的な差分である。
-- クォータ判定: `USER_STORAGE_QUOTA > 0` かつユーザーが特権でない(`admin` または `id = 1` でない)とき、`SUM(size) + 今回のサイズ >= USER_STORAGE_QUOTA` なら拒否する。`SUM(size)` はキャッシュせず、リクエストごとに DB から取る。
+- クォータ判定: `USER_STORAGE_QUOTA > 0` かつユーザーが特権でない(`admin` または `id = 1` でない)とき、`SUM(size) + 今回のサイズ >= USER_STORAGE_QUOTA` なら拒否する。`SUM(size)` はキャッシュせず、リクエストごとに DB から取る。同時に送られたアップロードが上限を超えないように、行を記録した後にも `SUM(size)`(今回の行を含む)を取り直し、上限以上なら行を消して拒否する。上限の近くで同時に送ると、両方とも拒否されることがある。
 - サイズの比較は、現行と同じ `>=` を使う(境界値の挙動を変えない)。
 
 **成功時**:

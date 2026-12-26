@@ -13,6 +13,9 @@ pub const FakeDb = struct {
     fail_insert_once: ?anyerror = null,
     /// Emulates a case-insensitive PAD SPACE collation for findDownloadTarget.
     loose_name_match: bool = false,
+    /// When set, another upload of this many bytes by the same user is recorded just before the next
+    /// insertUpload, as if it had finished after this one's quota check.
+    racing_upload_once: ?u64 = null,
     /// The row of the next upload is gone as soon as it is inserted, as if deleted meanwhile.
     delete_after_insert: bool = false,
     /// When set, findUploadByName fails with ConnectionLost.
@@ -409,6 +412,10 @@ pub const FakeDb = struct {
     }
 
     pub fn insertUpload(self: *FakeDb, n: model.NewUpload) anyerror!void {
+        if (self.racing_upload_once) |size| {
+            self.racing_upload_once = null;
+            try self.seedUpload(n.user_id, "racer.bin", size, "racer.bin", "racer");
+        }
         if (self.fail_insert_once) |e| {
             self.fail_insert_once = null;
             return e;

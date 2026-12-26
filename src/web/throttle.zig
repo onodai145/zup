@@ -15,10 +15,12 @@ pub const max_entries: usize = 10_000;
 
 pub const Key = [Sha256.digest_length]u8;
 
-/// The key of one (email, address) pair; the email is compared without regard to ASCII case.
+/// The key of one (email, address) pair; the email is compared without regard to ASCII case, and
+/// without its trailing spaces: the database's collation (`utf8_bin`, PAD SPACE) ignores them, so
+/// every number of them reaches the same account.
 pub fn keyFor(email: []const u8, address: []const u8) Key {
     var h = Sha256.init(.{});
-    for (email) |ch| h.update(&.{std.ascii.toLower(ch)});
+    for (std.mem.trimEnd(u8, email, " ")) |ch| h.update(&.{std.ascii.toLower(ch)});
     h.update(&.{0});
     h.update(address);
     var out: Key = undefined;
@@ -236,6 +238,12 @@ test "email case is ignored, address and email separate keys" {
     try std.testing.expect(l.tryAcquire(io, 1, keyFor("you@example.com", "1.2.3.4")) == null);
     // the separator keeps ("ab", "c") apart from ("a", "bc")
     try std.testing.expect(!std.mem.eql(u8, &keyFor("ab", "c"), &keyFor("a", "bc")));
+}
+
+test "trailing spaces are the same address, as the database compares it" {
+    try std.testing.expectEqualSlices(u8, &keyFor("me@example.com", "1.2.3.4"), &keyFor("me@example.com   ", "1.2.3.4"));
+    // only the trailing ones: MySQL tells a leading space apart
+    try std.testing.expect(!std.mem.eql(u8, &keyFor("me@example.com", "1.2.3.4"), &keyFor(" me@example.com", "1.2.3.4")));
 }
 
 test "memory is bounded: at the cap new keys are not remembered until entries expire" {
