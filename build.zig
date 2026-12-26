@@ -213,6 +213,8 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(tests);
     // version.zig reads build.zig.zon by a path under the project.
     run_tests.setCwd(b.path("."));
+    // The template rules of web/pages.zig read the sources; a file that nothing compiles changes no test binary.
+    run_tests.has_side_effects = true;
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
 }

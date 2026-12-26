@@ -229,31 +229,160 @@ test "problem page escapes its text and links back to the login page" {
 
 // The templates write `{expr}` escaped. The ways around that are not used; a page that needs one says so here.
 // And inside markup `//` is not a comment, zt would show it on the page: comments there are `<!-- -->`.
-test "templates: no raw output, no unchecked URL, no inline style" {
-    const io = std.testing.io;
-    var dir = try std.Io.Dir.cwd().openDir(io, "src/web/views", .{ .iterate = true });
-    defer dir.close(io);
-    var it = dir.iterate();
-    var seen: usize = 0;
-    while (try it.next(io)) |entry| {
-        if (!std.mem.endsWith(u8, entry.name, ".zt")) continue;
-        seen += 1;
-        const text = try dir.readFileAlloc(io, entry.name, std.testing.allocator, .limited(64 * 1024));
-        defer std.testing.allocator.free(text);
-        for ([_][]const u8{ "{!", "zt.Url", "formatHtml", "<style", "style=" }) |banned| {
-            std.testing.expect(!contains(text, banned)) catch |err| {
-                std.debug.print("{s} contains {s}\n", .{ entry.name, banned });
-                return err;
-            };
-        }
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        while (lines.next()) |line| {
-            const indented = line.len > 0 and line[0] == ' ';
-            std.testing.expect(!indented or !std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), "//")) catch |err| {
-                std.debug.print("{s} has `//` in an indented line: {s}\n", .{ entry.name, line });
-                return err;
-            };
+
+/// What in a template's source goes around the rules; null when nothing does.
+fn templateViolation(text: []const u8) ?[]const u8 {
+    for ([_][]const u8{ "{!", "zt." ++ "Url", "format" ++ "Html" }) |banned| {
+        if (contains(text, banned)) return banned;
+    }
+    for ([_][]const u8{ "<style", "style=" }) |banned| {
+        if (std.ascii.findIgnoreCasePos(text, 0, banned) != null) return banned;
+    }
+    // A script comes from a file: the CSP refuses one written into the page.
+    var at: usize = 0;
+    while (std.ascii.findIgnoreCasePos(text, at, "<script")) |start| : (at = start + 1) {
+        const end = std.mem.findScalarPos(u8, text, start, '>') orelse text.len;
+        if (!hasSrc(text[start..end])) return "a <script> without src";
+    }
+    if (hasHandler(text)) return "an on…= attribute";
+    return null;
+}
+
+fn hasSrc(tag: []const u8) bool {
+    var at: usize = 0;
+    while (std.mem.findPos(u8, tag, at, "src=")) |i| : (at = i + 1) {
+        if (i > 0 and std.ascii.isWhitespace(tag[i - 1])) return true;
+    }
+    return false;
+}
+
+/// An attribute such as `onclick="…"` or `onerror={…}`.
+fn hasHandler(text: []const u8) bool {
+    const space = " \t\r\n";
+    var at: usize = 1;
+    while (std.ascii.findIgnoreCasePos(text, at, "on")) |i| : (at = i + 1) {
+        if (!std.ascii.isWhitespace(text[i - 1])) continue;
+        var end = i + 2;
+        while (end < text.len and std.ascii.isAlphabetic(text[end])) end += 1;
+        if (end == i + 2) continue;
+        const rest = std.mem.trimStart(u8, text[end..], space);
+        if (rest.len == 0 or rest[0] != '=') continue;
+        const value = std.mem.trimStart(u8, rest[1..], space);
+        if (value.len > 0 and std.mem.findScalar(u8, "\"'{", value[0]) != null) return true;
+    }
+    return false;
+}
+
+const write_call = "zt.writeAll(_writer, \"";
+
+/// A `//` in what the page shows. The generated file writes the markup and the text as `writeAll` strings; `://` is
+/// the one `//` that belongs there.
+fn shownComment(generated: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, generated, '\n');
+    while (lines.next()) |line| {
+        const from = (std.mem.find(u8, line, write_call) orelse continue) + write_call.len;
+        const to = std.mem.findLast(u8, line, "\");") orelse continue;
+        const string = line[from..@max(from, to)];
+        var at: usize = 0;
+        while (std.mem.findPos(u8, string, at, "//")) |i| : (at = i + 2) {
+            if (i == 0 or string[i - 1] != ':') return string;
         }
     }
-    try std.testing.expectEqual(9, seen);
+    return null;
+}
+
+/// A Zig type that zt would write without escaping it, or a URL it would not check.
+fn zigViolation(text: []const u8) ?[]const u8 {
+    for ([_][]const u8{ "zt." ++ "Url", "format" ++ "Html" }) |banned| {
+        if (contains(text, banned)) return banned;
+    }
+    return null;
+}
+
+test "templates: the rules catch what they are for" {
+    // In a template's source.
+    for ([_][]const u8{
+        "<p>{!v.text}</p>",
+        "<a href={zt." ++ "Url{ .value = v.url }}>",
+        "<STYLE>p {}</STYLE>",
+        "<p style=\"color: red\">",
+        "<script>alert(1)</script>",
+        "<script type=\"module\">",
+        "<script data-src=\"/a.js\">",
+        "<b onclick=\"go()\">",
+        "<img src=\"/a\" onError = {v.code}>",
+    }) |bad| {
+        std.testing.expect(templateViolation(bad) != null) catch |err| {
+            std.debug.print("not caught: {s}\n", .{bad});
+            return err;
+        };
+    }
+    for ([_][]const u8{
+        "<script src=\"{shell.ctx.base}/assets/upload.js\"></script>",
+        "<script src={captcha.info(w.provider).script} async defer></script>",
+        "<noscript><p>Please turn on JavaScript, only once.</p></noscript>",
+        "<input autocomplete=\"on\" data-on=\"1\">",
+    }) |good| try std.testing.expect(templateViolation(good) == null);
+
+    // In what the page shows: the strings the generated file writes. `://` is a URL.
+    for ([_][]const u8{
+        "        try zt.writeAll(_writer, \"</td> // bytes\");\n",
+        "        try zt.writeAll(_writer, \"// note<p>\");\n",
+        "        try zt.writeAll(_writer, \"\\t// note\");\n",
+    }) |bad| try std.testing.expect(shownComment(bad) != null);
+    for ([_][]const u8{
+        "        try zt.writeAll(_writer, \"<a href=\\\"https://example.com\\\">https://example.com</a>\"); // a.zt:1:1\n",
+        "        // A comment of the Zig source is not shown.\n        if (x) { // a.zt:2:3\n",
+    }) |good| try std.testing.expect(shownComment(good) == null);
+
+    // In the Zig sources.
+    try std.testing.expect(zigViolation("pub fn format" ++ "Html(self: @This(), w: *std.Io.Writer) !void {}") != null);
+    try std.testing.expect(zigViolation("const u: zt." ++ "Url = undefined;") != null);
+    try std.testing.expect(zigViolation("pub fn format(self: @This(), w: *std.Io.Writer) !void {}") == null);
+}
+
+test "templates: no raw output, no unchecked URL, no inline script or style" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const build_zig = try std.Io.Dir.cwd().readFileAlloc(io, "build.zig", gpa, .limited(1 << 20));
+    defer gpa.free(build_zig);
+    var src = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
+    defer src.close(io);
+    var walker = try src.walk(gpa);
+    defer walker.deinit();
+    var templates: usize = 0;
+    while (try walker.next(io)) |entry| {
+        const template = std.mem.endsWith(u8, entry.basename, ".zt");
+        // The `.zig` files in web/views are the generated ones, read along with their templates.
+        const source = std.mem.endsWith(u8, entry.basename, ".zig") and !std.mem.startsWith(u8, entry.path, "web/views/");
+        if (!template and !source) continue;
+        const text = try entry.dir.readFileAlloc(io, entry.basename, gpa, .limited(1 << 20));
+        defer gpa.free(text);
+        if (if (template) templateViolation(text) else zigViolation(text)) |found| {
+            std.debug.print("src/{s} contains {s}\n", .{ entry.path, found });
+            return error.TemplateRule;
+        }
+        if (!template) continue;
+        templates += 1;
+
+        // A template that build.zig does not list is not compiled, and a `.zig` left over from before would be used.
+        const listed = try std.fmt.allocPrint(gpa, "b.path(\"src/{s}\")", .{entry.path});
+        defer gpa.free(listed);
+        if (!contains(build_zig, listed)) {
+            std.debug.print("src/{s} is not in build.zig's list of templates\n", .{entry.path});
+            return error.TemplateNotListed;
+        }
+
+        const name = try std.fmt.allocPrint(gpa, "{s}.zig", .{entry.basename[0 .. entry.basename.len - ".zt".len]});
+        defer gpa.free(name);
+        const generated = try entry.dir.readFileAlloc(io, name, gpa, .limited(1 << 20));
+        defer gpa.free(generated);
+        // Without this a change of zt's output would leave the next check with nothing to read.
+        try std.testing.expect(contains(generated, write_call));
+        if (shownComment(generated)) |string| {
+            std.debug.print("src/{s} shows `//` on the page: {s}\n", .{ entry.path, string });
+            return error.TemplateRule;
+        }
+    }
+    try std.testing.expect(templates > 0);
 }
