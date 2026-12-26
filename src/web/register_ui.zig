@@ -52,7 +52,7 @@ pub fn handle(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, pag
         },
         // GET only: a HEAD, which a program may send to look at a link, must not confirm anything.
         .verify => |code| return switch (req.method) {
-            .GET => verify(self, arena, req, now_ms, mail, code),
+            .GET => verify(self, arena, now_ms, mail, code),
             else => ui.methodNotAllowed("GET"),
         },
     }
@@ -241,8 +241,9 @@ fn noPending(self: anytype, arena: Allocator) !ui.Response {
 }
 
 /// The link of the confirmation mail. The update names the code, so a second press finds nothing.
-/// Someone who is signed in already becomes the account of the link (the old session ends).
-fn verify(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail: *outbox.Outbox, code: []const u8) !ui.Response {
+/// It signs nobody in and ends no session: a link can be sent to anyone, who would then be working
+/// in the sender's account without noticing.
+fn verify(self: anytype, arena: Allocator, now_ms: i64, mail: *outbox.Outbox, code: []const u8) !ui.Response {
     if (!wellFormedCode(code)) return self.notFound(arena);
     const user = (try self.db.findUserByCode(arena, code)) orelse return noPending(self, arena);
     var ts_buf: [19]u8 = undefined;
@@ -250,12 +251,12 @@ fn verify(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail: *
     if (!try self.db.confirmUser(user.id, code, now)) return noPending(self, arena);
     log.info("register: user {d} confirmed", .{user.id});
     try notifyOwner(self, arena, mail, user.id, user.name, user.email);
-    // No session for an account that may not sign in (2d spec, section 7). The row is read again: an admin
-    // may have banned or approved the account since the code was looked up.
+    // What to say next (2d spec, section 7). The row is read again: an admin may have banned or
+    // approved the account since the code was looked up.
     const now_user = (try self.db.findUserById(arena, user.id)) orelse return self.redirect(arena, .see_other, "/login");
     if (now_user.banned) return self.redirect(arena, .see_other, "/login");
     if (self.cfg.require_user_approval and !now_user.enabled) return self.redirect(arena, .see_other, "/login?msg=confirmed_pending");
-    return self.signIn(arena, req, now_ms, ui.sessionId(req), now_user.id, now_user.password);
+    return .{ .body = try layout.problem(arena, self.ctx(), "Confirmation", "Your email has been confirmed. Please sign in.") };
 }
 
 // ---- tests ------------------------------------------------------------------------------------
@@ -843,7 +844,7 @@ test "verify: a code that is not 32 letters and digits, or unknown, is 404" {
     try testing.expectEqual(@as(usize, 0), try box.sent());
 }
 
-test "verify: the account is confirmed, the code is spent, the owner is told, and an account that needs no approval signs in" {
+test "verify: the account is confirmed, the code is spent, the owner is told, and the link signs nobody in" {
     var fx: Fx = undefined;
     try fx.setup("/z");
     defer fx.deinit();
@@ -854,9 +855,10 @@ test "verify: the account is confirmed, the code is spent, the owner is told, an
     fx.cfg.require_user_approval = false;
     try addWaiting(&fx, 20, "waiting", code_a, true, false);
     const r = try fx.get(try verifyPath(&fx, code_a), null, t0);
-    try testing.expectEqual(http.Status.see_other, r.status);
-    try testing.expectEqualStrings("/z/", r.location.?);
-    try testing.expect(r.set_cookie != null);
+    try testing.expectEqual(http.Status.ok, r.status);
+    try testing.expect(has(r.body, "Your email has been confirmed. Please sign in."));
+    try testing.expect(has(r.body, "href=\"/z/login\""));
+    try testing.expect(r.set_cookie == null); // whoever opens a link does not become that account
     try testing.expect(fx.db.logins.items[1].confirmed);
     try testing.expectEqualStrings("", fx.db.logins.items[1].confirmation_code);
     try testing.expectEqual(@as(usize, 1), try box.sent());
@@ -864,7 +866,6 @@ test "verify: the account is confirmed, the code is spent, the owner is told, an
     try testing.expectEqualStrings("New User Registration", box.mail(0).subject);
     try testing.expect(has(box.mail(0).body, "waiting (waiting@example.com) has just registered at uPste."));
     try testing.expect(!has(box.mail(0).body, "Check pending requests"));
-    try testing.expectEqual(http.Status.ok, (try fx.get("/z/", fixture.cookiePair(r.set_cookie.?), t0 + 1000)).status);
     // the second press
     const again_ = try fx.get(try verifyPath(&fx, code_a), null, t0 + 2000);
     try testing.expectEqual(http.Status.not_found, again_.status);
@@ -940,7 +941,7 @@ test "verify: an account banned while its link is being followed gets no session
     try testing.expect(r.set_cookie == null);
 }
 
-test "verify: someone signed in who follows another person's link becomes that person; the old session ends" {
+test "verify: someone signed in who follows another person's link stays who they were" {
     var fx: Fx = undefined;
     try fx.setup("/z");
     defer fx.deinit();
@@ -951,10 +952,10 @@ test "verify: someone signed in who follows another person's link becomes that p
     try addWaiting(&fx, 20, "waiting", code_a, true, false);
     const me = try fx.signIn(t0);
     const r = try fx.get(try verifyPath(&fx, code_a), me, t0 + 1000);
-    try testing.expectEqual(http.Status.see_other, r.status);
-    try testing.expect(r.set_cookie != null);
-    try testing.expectEqual(http.Status.see_other, (try fx.get("/z/", me, t0 + 2000)).status); // the old one is gone
-    try testing.expectEqual(http.Status.ok, (try fx.get("/z/", fixture.cookiePair(r.set_cookie.?), t0 + 2000)).status);
+    try testing.expectEqual(http.Status.ok, r.status);
+    try testing.expect(r.set_cookie == null);
+    try testing.expect(fx.db.logins.items[1].confirmed);
+    try testing.expectEqual(http.Status.ok, (try fx.get("/z/", me, t0 + 2000)).status);
 }
 
 test "verify: a code that PHP made works the same" {
@@ -967,7 +968,7 @@ test "verify: a code that PHP made works the same" {
     fx.cfg.require_user_approval = false;
     try addWaiting(&fx, 20, "waiting", "x9Yz0123456789abcdefghijklmnopQR", true, false);
     const r = try fx.get("/register/verify/x9Yz0123456789abcdefghijklmnopQR", null, t0);
-    try testing.expectEqualStrings("/", r.location.?);
+    try testing.expectEqual(http.Status.ok, r.status);
     try testing.expect(fx.db.logins.items[1].confirmed);
 }
 
