@@ -116,9 +116,7 @@ pub fn handle(
     const original_name = try names.replaceNonBmp(arena, stored.original_name);
     if (cfg.user_storage_quota > 0 and !user.isPrivileged()) {
         const used = try db.sumUserUploadSize(user.id);
-        if (used +| stored.size >= cfg.user_storage_quota) {
-            return errReply(arena, 403, try limitMessage(arena, "You have reached the per-user storage quota of ", cfg.user_storage_quota, "."));
-        }
+        if (used +| stored.size >= cfg.user_storage_quota) return quotaReply(arena, cfg);
     }
 
     // ---- duplicate of an earlier upload by the same user ----------------------
@@ -186,6 +184,17 @@ pub fn handle(
         break c;
     };
 
+    // Uploads running beside this one passed the check above on the same total. Count again with this
+    // one recorded: of any two, the later count sees both, so what is kept stays under the quota. (Near
+    // the quota this can turn away both; either can be sent again.)
+    if (cfg.user_storage_quota > 0 and !user.isPrivileged()) {
+        if (try db.sumUserUploadSize(user.id) >= cfg.user_storage_quota) {
+            try db.deleteUploadByName(candidate);
+            inserted = null;
+            return quotaReply(arena, cfg);
+        }
+    }
+
     var path_buf: [160]u8 = undefined;
     const rel = try storage_path.relativePath(&path_buf, user.id, candidate);
     const name = try arena.dupe(u8, candidate);
@@ -199,6 +208,10 @@ pub fn handle(
         if (row == null) root.deleteFile(io, rel) catch |e| log.warn("could not remove {s}, deleted while it was stored: {s}", .{ rel, @errorName(e) });
     } else |e| log.warn("could not look up {s} again: {s}", .{ name, @errorName(e) });
     return reply;
+}
+
+fn quotaReply(arena: std.mem.Allocator, cfg: *const Config) !Reply {
+    return errReply(arena, 403, try limitMessage(arena, "You have reached the per-user storage quota of ", cfg.user_storage_quota, "."));
 }
 
 fn success(arena: std.mem.Allocator, cfg: *const Config, req: Request, name: []const u8) !Reply {
@@ -415,6 +428,31 @@ test "quota: reached is 403, privileged users are exempt" {
     h.db.users.items[0].user.admin = true;
     r = try h.run(comptime body(key_part, filePart("big.txt", "123456789012")), null);
     try testing.expectEqual(@as(u16, 201), r.status);
+}
+
+test "quota: an upload that another one overtook between the check and the insert is taken back" {
+    const h = try Harness.init();
+    defer h.deinit();
+    h.cfg.user_storage_quota = 10;
+    h.db.racing_upload_once = 6; // 0 + 4 < 10 at the check, 6 + 4 >= 10 once both are recorded
+    const r = try h.run(comptime body(key_part, filePart("a.txt", "1234")), null);
+    try testing.expectEqual(@as(u16, 403), r.status);
+    try testing.expectEqualStrings("[\"You have reached the per-user storage quota of 10 B.\"]", r.body);
+    try testing.expectEqual(@as(usize, 1), h.db.uploads.items.len); // only the other one
+    try testing.expectEqualStrings("racer.bin", h.db.uploads.items[0].name);
+    var path_buf: [160]u8 = undefined;
+    try testing.expect(!storage.exists(testing.io, h.tmp.dir, try storage_path.relativePath(&path_buf, 7, "AAA.txt")));
+    try testing.expect(try h.tmpIsEmpty());
+}
+
+test "quota: an upload that still fits beside the one that overtook it stays" {
+    const h = try Harness.init();
+    defer h.deinit();
+    h.cfg.user_storage_quota = 10;
+    h.db.racing_upload_once = 5; // 5 + 4 < 10
+    const r = try h.run(comptime body(key_part, filePart("a.txt", "1234")), null);
+    try testing.expectEqual(@as(u16, 201), r.status);
+    try testing.expectEqual(@as(usize, 2), h.db.uploads.items.len);
 }
 
 test "duplicate content returns the existing url and refreshes original_name" {
