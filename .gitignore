@@ -1,5 +1,6 @@
 .zig-cache/
 zig-out/
+zig-pkg/
 .env
 
 # compose env file with secrets (deploy/docker/zup.env.example is the template)
