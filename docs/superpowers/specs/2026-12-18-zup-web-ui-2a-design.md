@@ -58,7 +58,7 @@
 
 | ファイル | 役割 |
 |---|---|
-| `html.zig` | HTML を書き出す Writer。`text()` と属性値は既定でエスケープ(`& < > " '`)。エスケープしない出力は `raw()` と明示したときだけ |
+| `html.zig` | HTML を書き出す Writer。`text()` と属性値は既定でエスケープ(`& < > " '`)。エスケープしない出力は `raw()` と明示したときだけ(2026-12-26 改訂: zt のテンプレート `views/*.zt` に置き換えた。`2026-12-26-zup-web-framework-design.md`) |
 | `pages.zig` | 画面(ログイン、アカウントのトップ、エラー)と共通レイアウト。UI の言語は英語(旧 uPste と同じ) |
 | `assets.zig` | Pico CSS、自前の CSS・JS、favicon の埋め込みと配信(`ETag`) |
 | `session.zig` | セッションの保管庫(メモリ)。差し替え口を持つ |
