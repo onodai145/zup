@@ -8,6 +8,10 @@
             .url = "git+https://github.com/lalinsky/dusty?ref=v0.6.0#102b0c76eee2ed9c0ea3fff199473a7d731eb258",
             .hash = "dusty-0.6.0-Qdw7RhVxJgA6uMKSP4-Ll-7uj8fkY7BJQ9VcRFMAFVk0",
         },
+        .zt = .{
+            .url = "git+https://github.com/lalinsky/zt?ref=v0.2.1#061e59dfec493d1c43e4417e8394daf6d70ddcc3",
+            .hash = "zt-0.2.1-oSxxLPnUAgDnCeXbjek_Rjh94dDPN3VdHkD-J_HjVmOH",
+        },
     },
     .fingerprint = 0xa46ac81bf2e3ad2f,
 }

@@ -1,0 +1,85 @@
+//! The login page, the account page and the plain error page. The Zig side is web/pages.zig.
+const pages = @import("../pages.zig");
+const layout = @import("layout.zig");
+
+/// The base of a path that is zup's while `local` is on, and the PHP application's (no prefix) while it is off.
+fn baseIf(local: bool, base: []const u8) []const u8 {
+    return if (local) base else "";
+}
+
+pub templ Login(shell: pages.Shell, v: pages.LoginView) {
+    @layout.Layout(shell) {
+        <article>
+            <h1>Login</h1>
+            if (v.message) |m| {
+                @layout.Notice(m)
+            }
+            <form method="post" action="{shell.ctx.base}/login">
+                <input type="hidden" name="csrf" value={v.csrf} />
+                <label>Email{" "}<input type="email" name="email" autocomplete="username" required autofocus value={v.email} /></label>
+                <label>Password{" "}<input type="password" name="password" autocomplete="current-password" required /></label>
+                <button type="submit">Login</button>
+            </form>
+            <p><a href="{baseIf(v.local_reset, shell.ctx.base)}/password/email">Forgot Password</a> &middot; <a href="{baseIf(v.local_register, shell.ctx.base)}/register">Register</a></p>
+        </article>
+    }
+}
+
+pub templ Account(shell: pages.Shell, v: pages.AccountView, max_size: []const u8) {
+    @layout.Layout(shell) {
+        if (v.message) |m| {
+            @layout.Notice(m)
+        }
+        <article>
+            <h2>Welcome to {shell.ctx.site_name}, {v.user_name}. Here's everything you need to know.</h2>
+            <ul>
+                <li>For support, email <a href="mailto:{v.owner_email}" title="Send an email to {v.owner_name}">{v.owner_email}</a>.</li>
+                <li>Max file size per upload is {max_size}.</li>
+                <li>Do not upload child porn or malware, you'll be banned without mercy.</li>
+                <li>Scripts and third-party integrations are provided for members: <a href="{shell.ctx.base}/u/resources">Resources</a>.</li>
+            </ul>
+            <article class="notice-error">
+                <h3>WARNING</h3>
+                <p>While only members can upload files, all uploads, as well as their original names, are visible to the public if they know (or accidentally find) the URL. Therefore, <strong>DO NOT</strong> upload anything you consider private as we will not accept any responsibility if it gets leaked. If you must upload private files, consider <a href="https://gnupg.org/" rel="noopener noreferrer">encrypting</a> them first.</p>
+                <p><strong>tl;dr All uploads should be considered public.</strong></p>
+            </article>
+        </article>
+        <section>
+            <label>API key{" "}<input id="apikey" class="apikey" type="text" readonly value={v.api_key} /></label>
+            <form method="post" action="{shell.ctx.base}/u/resetkey"><input type="hidden" name="csrf" value={v.signed.csrf} /><button type="submit" class="secondary">Reset Key</button></form>
+            <p><small>This key allows anyone to upload as you. Do not let anyone else see it.</small></p>
+            <details>
+                <summary>API</summary>
+                <p><code>POST {v.api_url}</code></p>
+                <table>
+                    <thead><tr><th>Parameter</th><th>Description</th></tr></thead>
+                    <tbody><tr><td>key</td><td>Your API key.</td></tr><tr><td>file</td><td>The file to upload.</td></tr></tbody>
+                </table>
+                <pre>curl -F key={v.api_key} -F file=@example.png {v.api_url}</pre>
+            </details>
+            <div id="uploader" hidden data-upload-url="/api/upload" data-max-bytes={v.max_upload_bytes}>
+                <div id="drop" tabindex="0" role="button">Drag and drop or click to upload files</div>
+                <input id="files" type="file" multiple hidden />
+                <ul id="results"></ul>
+            </div>
+            <noscript>
+                <form method="post" action="/api/upload" enctype="multipart/form-data">
+                    <input type="hidden" name="key" value={v.api_key} />
+                    <input type="file" name="file" required />{" "}
+                    <button type="submit">Upload</button>
+                </form>
+            </noscript>
+        </section>
+        <script src="{shell.ctx.base}/assets/upload.js"></script>
+    }
+}
+
+pub templ Problem(shell: pages.Shell, text: []const u8) {
+    @layout.Layout(shell) {
+        <article>
+            <h1>{shell.title}</h1>
+            <p>{text}</p>
+            <p><a href="{shell.ctx.base}/login">Back to the login page</a></p>
+        </article>
+    }
+}

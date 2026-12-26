@@ -4,6 +4,7 @@
 const std = @import("std");
 const format = @import("../format.zig");
 const Html = @import("html.zig").Html;
+const views = @import("views/pages.zig");
 
 pub const Ctx = struct {
     site_name: []const u8,
@@ -53,6 +54,36 @@ pub const AccountView = struct {
 };
 
 pub const Error = std.mem.Allocator.Error || std.fmt.BufPrintError;
+
+/// What the frame of a page (`views/layout.zt`) needs.
+pub const Shell = struct {
+    ctx: Ctx,
+    title: []const u8,
+    /// Non-null: the header carries the links, the usage and the logout form.
+    signed: ?Signed = null,
+    /// `3 (12 KB / 100 MB)`, for a signed-in page.
+    usage: []const u8 = "",
+};
+
+pub fn shell(arena: std.mem.Allocator, ctx: Ctx, title: []const u8, signed: ?Signed) Error!Shell {
+    const s = signed orelse return .{ .ctx = ctx, .title = title };
+    var used: [48]u8 = undefined;
+    const size = try format.formatBytes(&used, s.upload_bytes);
+    var limit: [48]u8 = undefined;
+    const usage = if (s.quota) |quota|
+        try std.fmt.allocPrint(arena, "{d} ({s} / {s})", .{ s.upload_count, size, try format.formatBytes(&limit, quota) })
+    else
+        try std.fmt.allocPrint(arena, "{d} ({s})", .{ s.upload_count, size });
+    return .{ .ctx = ctx, .title = title, .signed = s, .usage = usage };
+}
+
+/// A template (`views/*.zt`) as a string of the arena.
+pub fn render(arena: std.mem.Allocator, comptime View: type, args: View.Args) Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    // Writing into memory has one way to fail.
+    View.render(args, &out.writer) catch return error.OutOfMemory;
+    return out.written();
+}
 
 pub fn path(h: *Html, ctx: Ctx, name: []const u8, suffix: []const u8) !void {
     try h.attr(name, try std.fmt.allocPrint(h.arena, "{s}{s}", .{ ctx.base, suffix }));
@@ -151,98 +182,18 @@ pub fn doneMessage(code: ?[]const u8) ?Message {
 }
 
 pub fn login(arena: std.mem.Allocator, ctx: Ctx, v: LoginView) Error![]const u8 {
-    var h = Html.init(arena);
-    try begin(&h, ctx, "Login", null);
-    try h.raw("<article>\n<h1>Login</h1>\n");
-    if (v.message) |m| try notice(&h, m);
-    try h.raw("<form method=\"post\"");
-    try path(&h, ctx, "action", "/login");
-    try h.raw(">\n<input type=\"hidden\" name=\"csrf\"");
-    try h.attr("value", v.csrf);
-    try h.raw(">\n<label>Email\n<input type=\"email\" name=\"email\" autocomplete=\"username\" required autofocus");
-    try h.attr("value", v.email);
-    try h.raw("></label>\n<label>Password\n<input type=\"password\" name=\"password\" autocomplete=\"current-password\" required></label>\n");
-    try h.raw("<button type=\"submit\">Login</button>\n</form>\n");
-    // Without a prefix these paths are the PHP application's. Both are ours while mail is on.
-    try h.raw("<p><a");
-    if (v.local_reset) try path(&h, ctx, "href", "/password/email") else try h.raw(" href=\"/password/email\"");
-    try h.raw(">Forgot Password</a> &middot; <a");
-    if (v.local_register) try path(&h, ctx, "href", "/register") else try h.raw(" href=\"/register\"");
-    try h.raw(">Register</a></p>\n</article>\n");
-    try end(&h);
-    return h.finish();
+    return render(arena, views.Login, .{ try shell(arena, ctx, "Login", null), v });
 }
 
 pub fn account(arena: std.mem.Allocator, ctx: Ctx, v: AccountView) Error![]const u8 {
     var size_buf: [32]u8 = undefined;
     const max_size = try format.formatBytes(&size_buf, v.max_upload_bytes);
-    var h = Html.init(arena);
-    try begin(&h, ctx, "My Account", v.signed);
-    if (v.message) |m| try notice(&h, m);
-    try h.raw("<article>\n<h2>Welcome to ");
-    try h.text(ctx.site_name);
-    try h.raw(", ");
-    try h.text(v.user_name);
-    try h.raw(". Here's everything you need to know.</h2>\n<ul>\n<li>For support, email <a");
-    try h.attr("href", try std.fmt.allocPrint(arena, "mailto:{s}", .{v.owner_email}));
-    try h.attr("title", try std.fmt.allocPrint(arena, "Send an email to {s}", .{v.owner_name}));
-    try h.raw(">");
-    try h.text(v.owner_email);
-    try h.raw("</a>.</li>\n<li>Max file size per upload is ");
-    try h.text(max_size);
-    try h.raw(".</li>\n<li>Do not upload child porn or malware, you'll be banned without mercy.</li>\n");
-    try h.raw("<li>Scripts and third-party integrations are provided for members: <a");
-    try path(&h, ctx, "href", "/u/resources");
-    try h.raw(">Resources</a>.</li>\n</ul>\n");
-    try h.raw("<article class=\"notice-error\">\n<h3>WARNING</h3>\n");
-    try h.raw("<p>While only members can upload files, all uploads, as well as their original names, are visible to the public if they know (or accidentally find) the URL. ");
-    try h.raw("Therefore, <strong>DO NOT</strong> upload anything you consider private as we will not accept any responsibility if it gets leaked. ");
-    try h.raw("If you must upload private files, consider <a href=\"https://gnupg.org/\" rel=\"noopener noreferrer\">encrypting</a> them first.</p>\n");
-    try h.raw("<p><strong>tl;dr All uploads should be considered public.</strong></p>\n</article>\n</article>\n");
-
-    try h.raw("<section>\n<label>API key\n<input id=\"apikey\" class=\"apikey\" type=\"text\" readonly");
-    try h.attr("value", v.api_key);
-    try h.raw("></label>\n<form method=\"post\"");
-    try path(&h, ctx, "action", "/u/resetkey");
-    try h.raw("><input type=\"hidden\" name=\"csrf\"");
-    try h.attr("value", v.signed.csrf);
-    try h.raw("><button type=\"submit\" class=\"secondary\">Reset Key</button></form>\n");
-    try h.raw("<p><small>This key allows anyone to upload as you. Do not let anyone else see it.</small></p>\n");
-    try h.raw("<details>\n<summary>API</summary>\n<p><code>POST ");
-    try h.text(v.api_url);
-    try h.raw("</code></p>\n<table><thead><tr><th>Parameter</th><th>Description</th></tr></thead>\n");
-    try h.raw("<tbody><tr><td>key</td><td>Your API key.</td></tr><tr><td>file</td><td>The file to upload.</td></tr></tbody></table>\n<pre>curl -F key=");
-    try h.text(v.api_key);
-    try h.raw(" -F file=@example.png ");
-    try h.text(v.api_url);
-    try h.raw("</pre>\n</details>\n<div id=\"uploader\" hidden data-upload-url=\"/api/upload\"");
-    try h.attr("data-max-bytes", try std.fmt.allocPrint(arena, "{d}", .{v.max_upload_bytes}));
-    try h.raw(">\n<div id=\"drop\" tabindex=\"0\" role=\"button\">Drag and drop or click to upload files</div>\n");
-    try h.raw("<input id=\"files\" type=\"file\" multiple hidden>\n<ul id=\"results\"></ul>\n</div>\n");
-    // Without JavaScript the form posts straight to the API and the browser shows its JSON answer.
-    try h.raw("<noscript>\n<form method=\"post\" action=\"/api/upload\" enctype=\"multipart/form-data\">\n<input type=\"hidden\" name=\"key\"");
-    try h.attr("value", v.api_key);
-    try h.raw(">\n<input type=\"file\" name=\"file\" required>\n<button type=\"submit\">Upload</button>\n</form>\n</noscript>\n</section>\n");
-    try h.raw("<script");
-    try path(&h, ctx, "src", "/assets/upload.js");
-    try h.raw("></script>\n");
-    try end(&h);
-    return h.finish();
+    return render(arena, views.Account, .{ try shell(arena, ctx, "My Account", v.signed), v, max_size });
 }
 
 /// A plain page for errors that have no better home (403, 404, 405, 413, 5xx).
 pub fn problem(arena: std.mem.Allocator, ctx: Ctx, title: []const u8, text: []const u8) Error![]const u8 {
-    var h = Html.init(arena);
-    try begin(&h, ctx, title, null);
-    try h.raw("<article>\n<h1>");
-    try h.text(title);
-    try h.raw("</h1>\n<p>");
-    try h.text(text);
-    try h.raw("</p>\n<p><a");
-    try path(&h, ctx, "href", "/login");
-    try h.raw(">Back to the login page</a></p>\n</article>\n");
-    try end(&h);
-    return h.finish();
+    return render(arena, views.Problem, .{ try shell(arena, ctx, title, null), text });
 }
 
 fn contains(hay: []const u8, needle: []const u8) bool {
@@ -298,6 +249,27 @@ test "paths carry the base prefix" {
     try std.testing.expect(contains(acct, "data-upload-url=\"/api/upload\""));
 }
 
+test "login page: the PHP application's links carry no prefix, zup's do" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const ctx: Ctx = .{ .site_name = "uPste", .base = "/z" };
+    const php = try login(a, ctx, .{ .csrf = "T" });
+    try std.testing.expect(contains(php, "href=\"/password/email\"") and contains(php, "href=\"/register\""));
+    const own = try login(a, ctx, .{ .csrf = "T", .local_reset = true, .local_register = true });
+    try std.testing.expect(contains(own, "href=\"/z/password/email\"") and contains(own, "href=\"/z/register\""));
+}
+
+test "header: the usage with and without a quota" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var v: AccountView = .{ .signed = .{ .csrf = "T", .upload_count = 3, .upload_bytes = 1500, .quota = 100_000_000 }, .user_name = "me", .api_key = "K", .max_upload_bytes = 20_000_000, .owner_name = "O", .owner_email = "o@example.com" };
+    try std.testing.expect(contains(try account(a, test_ctx, v), "<span class=\"usage\">Uploads: 3 (1.5 KB / 100 MB)</span>"));
+    v.signed.quota = null;
+    try std.testing.expect(contains(try account(a, test_ctx, v), "<span class=\"usage\">Uploads: 3 (1.5 KB)</span>"));
+}
+
 test "account page: key, limit, support contact, logout form; values escaped" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -313,7 +285,7 @@ test "account page: key, limit, support contact, logout form; values escaped" {
     try std.testing.expect(contains(page, "id=\"apikey\" class=\"apikey\" type=\"text\" readonly value=\"KEY&quot;123\""));
     try std.testing.expect(contains(page, "Max file size per upload is 20 MB."));
     try std.testing.expect(contains(page, "data-max-bytes=\"20000000\""));
-    try std.testing.expect(contains(page, "href=\"mailto:o@example.com\" title=\"Send an email to O&#39;Neil\""));
+    try std.testing.expect(contains(page, "href=\"mailto:o@example.com\" title=\"Send an email to O&#x27;Neil\""));
     try std.testing.expect(contains(page, "name=\"csrf\" value=\"CSRFTOKEN\""));
     try std.testing.expect(contains(page, "Logout"));
     try std.testing.expect(contains(page, "tl;dr All uploads should be considered public."));

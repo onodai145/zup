@@ -5,3 +5,5 @@ zig-pkg/
 
 # compose env file with secrets (deploy/docker/zup.env.example is the template)
 deploy/docker/zup.env
+# Generated from src/web/views/*.zt by `zig build`.
+src/web/views/*.zig
