@@ -578,3 +578,24 @@ Expected: すべて 200、429 は 0 件。
 git add docs/ops.md docs/docker.md docs/superpowers/specs/2026-12-24-zup-connection-guard-design.md deploy/zup.env.example deploy/docker/zup.env.example
 git commit -m "docs: describe MAX_REQUESTS_PER_IP" -m "Co-Authored-By: Claude Code <noreply@anthropic.com>"
 ```
+
+### Task 5: 閉じる途中の接続の数を抑える(レビューの指摘、仕様書 第 4 節)
+
+レビューで、本文が残ったまま閉じる接続が 1 秒ずつ枠を占めることが分かった。追い出す修正(`c9620e3`)はタスクが残るので、追い出しをやめて、待てる数を抑える。
+
+**Files:**
+- Modify: `src/conn_guard.zig`、`src/guard_io.zig`、`scripts/conn_test.py`、`docs/ops.md`
+
+**Interfaces:**
+- Produces: `Guard.mayLinger(self: *Guard, io: Io, conn: *Conn) bool`
+- Removes: `Guard.hangsUp` と、`evictIdle` の閉じる途中の接続の扱い
+
+- [ ] **Step 1: 失敗するテストを書く**
+  - `conn_guard`: `max_total` 16 なら 2 件まで true で、3 件目は false。1 件外れると true。`max_total` 3 でも 1 件は true。`max_total` 0 はすべて true。
+  - `guard_io`: 待てる数を超えた `shutdown(.send)` は `error.SocketUnconnected` を返し、相手には終端が届く。
+  - `conn_test.py`: 断るリクエストを 300 件送っても、サーバーのスレッドが 60 未満。
+- [ ] **Step 2: 失敗を確かめる**: `zig build test -Dmariadb-include=/usr/include/mysql`、`zig build dev-build -Dmariadb-include=/usr/include/mysql && scripts/conn_test.py`
+- [ ] **Step 3: 実装する**
+- [ ] **Step 4: 全テストと、Traefik 越しの再現(洪水、遅い送信、読まない応答、毎秒 4 KB、サムネイル 50 枚)**
+- [ ] **Step 5: ローカルにコミットする**
+
