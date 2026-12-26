@@ -59,6 +59,14 @@ pub const GuardIo = struct {
         self.guard.?.requestDone(self.base(), conn);
     }
 
+    /// Names the client of the request on this socket, for the cap on one client behind a trusted proxy.
+    /// True for a socket that is not watched, and for a direct peer, which MAX_CONNECTIONS_PER_IP covers.
+    pub fn claim(self: *GuardIo, handle: Io.net.Socket.Handle, client_ip: []const u8) bool {
+        const conn = self.connOf(handle) orelse return true;
+        if (conn.source != null) return true;
+        return self.guard.?.claim(self.base(), self.now(), conn, throttle.sourceKey(client_ip));
+    }
+
     /// Whether the guard itself shut the connection down: its task's errors are then expected.
     pub fn wasCut(self: *GuardIo, handle: Io.net.Socket.Handle) bool {
         const conn = self.connOf(handle) orelse return false;
@@ -251,6 +259,40 @@ test "the source key of a peer, and none for a trusted proxy" {
     try testing.expect(guard_io.sourceOf(try Io.net.IpAddress.parse("127.0.0.1", 1)) == null);
     const key = guard_io.sourceOf(try Io.net.IpAddress.parse("203.0.113.5", 1)).?;
     try testing.expectEqualSlices(u8, &throttle.sourceKey("203.0.113.5"), &key);
+}
+
+test "claim: a peer behind a trusted proxy is counted by its address, a direct peer is not" {
+    for ([_]struct { trusted: []const proxy.Cidr, capped: bool }{
+        .{ .trusted = &proxy.loopback_default, .capped = true },
+        .{ .trusted = &.{}, .capped = false }, // direct: MAX_CONNECTIONS_PER_IP covers it
+    }) |case| {
+        var guard = testGuard();
+        defer guard.deinit();
+        guard.limits.max_per_client = 1;
+        var guard_io: GuardIo = .init(testing.allocator, .{});
+        defer guard_io.deinit();
+        guard_io.watch(&guard, case.trusted, "X-Forwarded-For");
+        const io = guard_io.io();
+
+        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+        var listener = try address.listen(io, .{});
+        defer listener.deinit(io);
+        var clients: [2]Io.net.Stream = undefined;
+        var accepted: [2]Io.net.Stream = undefined;
+        for (&clients, &accepted) |*client, *a| {
+            client.* = try listener.socket.address.connect(io, .{ .mode = .stream });
+            a.* = try listener.accept(io);
+        }
+        defer for (&clients, &accepted) |*client, *a| {
+            a.close(io);
+            client.close(io);
+        };
+
+        try testing.expect(guard_io.claim(accepted[0].socket.handle, "2001:db8:1:2::1"));
+        // the same /64: one client
+        try testing.expectEqual(!case.capped, guard_io.claim(accepted[1].socket.handle, "2001:db8:1:2::ffff"));
+        try testing.expect(guard_io.claim(accepted[1].socket.handle, "2001:db8:9:9::1"));
+    }
 }
 
 const Ping = struct {
