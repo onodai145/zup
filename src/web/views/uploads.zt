@@ -149,7 +149,7 @@ templ MonthAnchor(ctx: pages.Ctx, link: ?uploads_pages.MonthLink) {
 /// two at a time.
 templ DayCell(ctx: pages.Ctx, c: uploads_pages.Cell) {
     if (c.date.len > 0) {
-        <a href="{ctx.base}/u/uploads?from={c.date}&amp;to={c.date}" aria-label={c.aria_label}>
+        <a href="{ctx.base}/u/uploads?from={c.date}&amp;to={c.date}" aria-label={c.aria_label} aria-current={if (c.today) "date" else null}>
             <span class="day"><span>{c.day}</span>{" "}<span class="count">{c.label}</span></span>
             if (c.pictures.len > 0) {
                 <span class="thumbs">

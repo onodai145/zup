@@ -555,6 +555,11 @@ test "calendar: today is marked, on the clocks of the user's zone and only in it
     const january = try fx.get("/u/uploads/calendar", me, t0);
     try testing.expect(has(january.body, mark ++ "<span class=\"day\">15</span>"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, january.body, "aria-current"));
+    // With uploads the day is a link, and that is what a screen reader lands on: it says so too.
+    try fx.db.seedUploadAt(7, "t.txt", "today.txt", 1, dayStart(2027, 1, 15));
+    const uploaded = try fx.get("/u/uploads/calendar", me, t0);
+    try testing.expect(has(uploaded.body, mark ++ "<a href=\"/u/uploads?from=2027-01-15&amp;to=2027-01-15\" aria-label=\"January 15, 2027: 1 file\" aria-current=\"date\">"));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, uploaded.body, "aria-current"));
     const december = try fx.getQuery("/u/uploads/calendar", "month=2026-12", me, t0);
     try testing.expect(!has(december.body, "aria-current") and !has(december.body, "class=\"today\""));
 
