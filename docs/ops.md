@@ -84,7 +84,7 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
 
 zup のログは、標準エラー出力に、1 行 1 記録で出る。この形式の外は、起動に失敗したときの Zig の `error: …` と、異常終了のスタックトレースだけ。
 
-ログの行は、1 行ずつ同期して書く。標準エラー出力を読む側が止まると、パイプが詰まり、すべてのリクエストが待たされる。
+ログの行は、1 行ずつ同期して書く。標準エラー出力を読む側が止まると、パイプが詰まり、行を書くリクエストはそこで待たされる(`ACCESS_LOG=true` では、zup が処理するすべてのリクエストが行を書く)。
 
 - `LOG_FORMAT`: `logfmt`(既定)か `json`(1 行が 1 つのオブジェクト)。ほかの値では起動しない。
 - `ACCESS_LOG`: `true`(既定)か `false`。`false` は `access` の行だけを止める。`audit` とほかの行は止まらない。

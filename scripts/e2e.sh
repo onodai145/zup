@@ -738,16 +738,36 @@ fi
 # ---- the log (spec 2026-12-27-zup-access-log) -------------------------------------------------------
 lines() { wc -l < "$WORK/server.log" | tr -d ' '; }
 in_log() { grep -c -E "$1" "$WORK/server.log"; }
-sleep 0.5 # the lines of the requests above
+# A line is written after its response is sent: these wait for it (up to 30 s) instead of guessing how long that
+# takes. They only wait; the check after them fails if the line never came.
+wait_log() { # pattern, how many lines must match it
+  i=0
+  while [ "$(in_log "$1")" -lt "$2" ] && [ "$i" -lt 300 ]; do i=$((i + 1)); sleep 0.1; done
+}
+wait_lines() { # how many lines the log must have
+  i=0
+  while [ "$(lines)" -lt "$1" ] && [ "$i" -lt 300 ]; do i=$((i + 1)); sleep 0.1; done
+}
+settle() { # until the log stays the same for 1 s: what earlier requests still had to write is in it
+  i=0 quiet=0 last=$(lines)
+  while [ "$quiet" -lt 10 ] && [ "$i" -lt 300 ]; do
+    sleep 0.1
+    i=$((i + 1)) n=$(lines)
+    if [ "$n" = "$last" ]; then quiet=$((quiet + 1)); else quiet=0 last=$n; fi
+  done
+}
+settle
 before=$(lines)
 curl -s -m 5 -o /dev/null -H "$H" -A "$(printf 'x" user=1 \\ a=b \200\377')" "$U/log-ua"
-sleep 0.5
+wait_lines $((before + 1))
+settle
 check "log: a forged user agent adds one line" "1" "$(($(lines) - before))"
 check "log: and stays one field" "1" "$(grep -c -F "$(printf 'ua="x\\" user=1 \\\\ a=b \357\277\275\357\277\275"')" "$WORK/server.log")"
 
 before=$(lines)
 curl -s -m 5 -o /dev/null -H "$H" "$U/%0A/password/reset/sekrit-token-123"
-sleep 0.5
+wait_lines $((before + 1))
+settle
 check "log: a path with a newline in it adds one line" "1" "$(($(lines) - before))"
 check "log: with the token hidden" "1" "$(grep -c -F 'path="/\n/password/reset/-"' "$WORK/server.log")"
 
@@ -756,7 +776,9 @@ R=$(curl -s -m 10 -A zup-e2e-log-upload -F key=E2EKEY -F "file=@$WORK/logged;fil
 LOGGED=$(json_name "$R")
 curl -s -m 5 -o /dev/null -I -H "$H" "$U/$LOGGED"
 curl -s -m 5 -o /dev/null -H "$H" -H 'Range: bytes=0-3' "$U/$LOGGED"
-sleep 0.5
+wait_log " method=HEAD path=/$LOGGED " 1
+wait_log " method=GET path=/$LOGGED " 1
+wait_log " user=1 method=POST path=/api/upload .* ua=zup-e2e-log-upload\$" 1
 check "log: HEAD counts no body" "yes" "$(grep -q -E " method=HEAD path=/$LOGGED status=200 bytes=0 " "$WORK/server.log" && echo yes || echo no)"
 check "log: a range counts its own length" "yes" "$(grep -q -E " method=GET path=/$LOGGED status=206 bytes=4 " "$WORK/server.log" && echo yes || echo no)"
 
@@ -766,7 +788,7 @@ check "log: the access line of an API upload names the user" "1" "$(in_log " sco
 REFUSED=' level=warn scope=audit event=upload_refused reason=invalid_api_key ip=127\.0\.0\.1$'
 before=$(in_log "$REFUSED")
 curl -s -m 10 -o /dev/null -F "file=@$WORK/logged;filename=logged.txt" "$U/api/upload?key=E2EWRONGKEY"
-sleep 0.5
+wait_log "$REFUSED" $((before + 1))
 check "log: a wrong key is recorded with its reason" "1" "$(($(in_log "$REFUSED") - before))"
 
 start_extra 18096 LOG_FORMAT=json
@@ -786,7 +808,7 @@ check "log: the JSON has no API key" "0" "$(grep -c 'E2EKEY' "$WORK/server-18096
 start_extra 18097 ACCESS_LOG=false
 printf 'quiet' > "$WORK/quiet"
 curl -s -m 10 -o /dev/null -F key=E2EKEY -F "file=@$WORK/quiet;filename=quiet.txt" "http://127.0.0.1:18097/api/upload"
-sleep 0.5
+sleep 1 # a line that must not come cannot be waited for
 stop_extra
 check "log: ACCESS_LOG=false writes no access line" "0" "$(grep -c ' scope=access ' "$WORK/server-18097.log")"
 check "log: and still records the upload" "1" "$(grep -c ' event=upload ' "$WORK/server-18097.log")"
