@@ -613,6 +613,16 @@ const Server = struct {
         return try std.fmt.parseInt(u64, std.mem.span(row[0].?), 10);
     }
 
+    /// How many connections the server has been asked for since it started.
+    fn connections(s: Server) !u64 {
+        const c = mysql.c;
+        if (c.mysql_query(s.conn, "SHOW GLOBAL STATUS LIKE 'Connections'") != 0) return error.QueryFailed;
+        const res = c.mysql_store_result(s.conn) orelse return error.QueryFailed;
+        defer c.mysql_free_result(res);
+        const row = c.mysql_fetch_row(res) orelse return error.QueryFailed;
+        return std.fmt.parseInt(u64, std.mem.span(row[1].?), 10);
+    }
+
     /// Waits for a connection of `zup`, other than `other`, that is executing a statement.
     fn waitExecuting(s: Server, other: u64) !u64 {
         var buf: [192]u8 = undefined;
@@ -666,31 +676,48 @@ fn seedRetried(root: *mysql.Db) !void {
         "(102, 5, 'h', 'c.txt', 1, 'c', 'c'), (103, 6, 'h', 'd.txt', 1, 'd', 'd')");
 }
 
+/// `cut`, and the connections the server has had by then.
+fn cutAndCount(server: Server, db: *mysql.Db) !u64 {
+    try cut(db);
+    return server.connections();
+}
+
 test "a change that was lost before it was sent says what the retry did" {
     var root = try connectAs("root", "zup-test-root");
     defer root.deinit();
     try seedRetried(&root);
     var db = try connectAs("zup", "zup-test-pw");
     defer db.deinit();
+    const server = try Server.open();
+    defer server.close();
     const none: u64 = 99_999_999;
     const now = "2026-12-20 01:02:03";
 
-    // The row is as asked for, but this statement cannot have made it so.
-    try cut(&db);
+    // The row is as asked for, but this statement cannot have made it so. A call that was retried
+    // has opened a connection of its own.
+    var before: u64 = 0;
+    before = try cutAndCount(server, &db);
     try testing.expect(!try db.deleteUpload(none, 5));
-    try cut(&db);
+    try testing.expect(try server.connections() > before);
+    before = try cutAndCount(server, &db);
     try testing.expect(!try db.adminDeleteUpload(4, 5, none));
-    try cut(&db);
+    try testing.expect(try server.connections() > before);
+    before = try cutAndCount(server, &db);
     try testing.expect(!try db.setBanned(4, 2, true, now));
-    try cut(&db);
+    try testing.expect(try server.connections() > before);
+    before = try cutAndCount(server, &db);
     try testing.expect(!try db.acceptUser(4, 5, false, now));
-    try cut(&db);
+    try testing.expect(try server.connections() > before);
+    before = try cutAndCount(server, &db);
     try testing.expect(!try db.rejectUser(4, none, false));
-    try cut(&db);
+    try testing.expect(try server.connections() > before);
+    before = try cutAndCount(server, &db);
     try testing.expect(!try db.deleteUser(4, none));
+    try testing.expect(try server.connections() > before);
 
-    try cut(&db);
+    before = try cutAndCount(server, &db);
     try testing.expect(try db.setBanned(4, 5, true, now));
+    try testing.expect(try server.connections() > before);
 }
 
 test "a change that was lost while it ran counts as done when the row is as it would leave it" {
