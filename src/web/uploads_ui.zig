@@ -56,7 +56,7 @@ pub fn list(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer) !ui.
     const signed = try self.signed(v);
     const last = lastPage(signed.upload_count, per);
     const page = pageNumber(try forms.field(arena, req.query, "page"), last);
-    const rows = try self.db.listUploads(arena, v.user.id, per, (page - 1) * per);
+    const rows = try self.db.listUploads(arena, v.user.id, .{}, per, (page - 1) * per);
     return .{ .body = try view.list(arena, self.ctx(), .{
         .signed = signed,
         .message = pages.doneMessage(try forms.field(arena, req.query, "done")),

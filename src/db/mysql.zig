@@ -235,8 +235,11 @@ pub const Db = struct {
     pub fn userUploadStats(self: *Db, user_id: u64) !model.UploadStats {
         return self.run(userUploadStatsOp, .{user_id});
     }
-    pub fn listUploads(self: *Db, arena: std.mem.Allocator, user_id: u64, limit: u64, offset: u64) ![]const model.UploadRow {
-        return self.run(listUploadsOp, .{ arena, user_id, limit, offset });
+    pub fn listUploads(self: *Db, arena: std.mem.Allocator, user_id: u64, filter: model.UploadFilter, limit: u64, offset: u64) ![]const model.UploadRow {
+        return self.run(listUploadsOp, .{ arena, user_id, filter, limit, offset });
+    }
+    pub fn countUploads(self: *Db, arena: std.mem.Allocator, user_id: u64, filter: model.UploadFilter) !u64 {
+        return self.run(countUploadsOp, .{ arena, user_id, filter });
     }
     pub fn findUploadByName(self: *Db, arena: std.mem.Allocator, user_id: u64, name: []const u8) !?model.Upload {
         return self.run(findUploadByNameOp, .{ arena, user_id, name });
@@ -828,20 +831,110 @@ fn userUploadStatsOp(conn: *c.MYSQL, user_id_in: u64) Error!model.UploadStats {
     return out;
 }
 
+/// The rows of a user's list. A condition the filter does not have is turned off by its value, so the statement is
+/// the same text every time. The names are compared without case, width or kana type (upload search spec 2.1).
+const upload_where =
+    "FROM uploads WHERE user_id = ? " ++
+    "AND (? = 0 OR CONVERT(original_name USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE ? ESCAPE '!' " ++
+    "OR CONVERT(name USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE ? ESCAPE '!') " ++
+    "AND (? = 0 OR CONVERT(name USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE ? ESCAPE '!') " ++
+    "AND size >= ? AND size <= ? " ++
+    "AND (? = 0 OR TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', created_at) >= ?) " ++
+    "AND (? = 0 OR TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', created_at) < ?) ";
+
+/// The parameters of `upload_where`. The value must not move between `bind` and the execution: the binds point
+/// into it.
+const UploadParams = struct {
+    user_id: u64,
+    has_term: u64,
+    term: []const u8,
+    term_len: c_ulong = 0,
+    has_ext: u64,
+    ext: []const u8,
+    ext_len: c_ulong = 0,
+    min_size: u64,
+    max_size: u64,
+    has_from: u64,
+    from: i64,
+    has_until: u64,
+    until: i64,
+
+    const count = 12;
+
+    fn init(arena: std.mem.Allocator, user_id: u64, f: model.UploadFilter) Error!UploadParams {
+        return .{
+            .user_id = user_id,
+            .has_term = @intFromBool(f.term != null),
+            .term = if (f.term) |t| try likePattern(arena, "%", t, "%") else "",
+            .has_ext = @intFromBool(f.ext != null),
+            .ext = if (f.ext) |e| try likePattern(arena, "%.", e, "") else "",
+            .min_size = f.min_size orelse 0,
+            .max_size = f.max_size orelse std.math.maxInt(u64),
+            .has_from = @intFromBool(f.from != null),
+            .from = f.from orelse 0,
+            .has_until = @intFromBool(f.until != null),
+            .until = f.until orelse 0,
+        };
+    }
+
+    fn bind(self: *UploadParams, params: *[count]c.MYSQL_BIND) void {
+        inU64(&params[0], &self.user_id);
+        inU64(&params[1], &self.has_term);
+        inStr(&params[2], self.term, &self.term_len);
+        inStr(&params[3], self.term, &self.term_len);
+        inU64(&params[4], &self.has_ext);
+        inStr(&params[5], self.ext, &self.ext_len);
+        inU64(&params[6], &self.min_size);
+        inU64(&params[7], &self.max_size);
+        inU64(&params[8], &self.has_from);
+        bindI64(&params[9], &self.from);
+        inU64(&params[10], &self.has_until);
+        bindI64(&params[11], &self.until);
+    }
+};
+
+/// `before`, `text` with what `LIKE ... ESCAPE '!'` reads as a pattern escaped, `after`. `!` and not the backslash:
+/// what a backslash means depends on the server's sql_mode.
+fn likePattern(arena: std.mem.Allocator, before: []const u8, text: []const u8, after: []const u8) Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    out.appendSlice(arena, before) catch return error.OutOfMemory;
+    for (text) |ch| {
+        if (ch == '!' or ch == '%' or ch == '_') out.append(arena, '!') catch return error.OutOfMemory;
+        out.append(arena, ch) catch return error.OutOfMemory;
+    }
+    out.appendSlice(arena, after) catch return error.OutOfMemory;
+    return out.items;
+}
+
+fn countUploadsOp(conn: *c.MYSQL, arena: std.mem.Allocator, user_id: u64, filter: model.UploadFilter) Error!u64 {
+    const st = try Stmt.open(conn, "SELECT COUNT(*) " ++ upload_where);
+    defer st.close();
+    var where = try UploadParams.init(arena, user_id, filter);
+    var params: [UploadParams.count]c.MYSQL_BIND = undefined;
+    where.bind(&params);
+    try st.execute(&params);
+    var n: u64 = 0;
+    var res: [1]c.MYSQL_BIND = undefined;
+    outU64(&res[0], &n);
+    try st.bindResult(&res);
+    _ = try st.fetch();
+    return n;
+}
+
 /// `created_at` comes back as the seconds between 1970 and the stored wall time: the column holds
 /// UTC, and reading it through the same session time zone that wrote it gives that value back.
-fn listUploadsOp(conn: *c.MYSQL, arena: std.mem.Allocator, user_id_in: u64, limit_in: u64, offset_in: u64) Error![]const model.UploadRow {
+fn listUploadsOp(conn: *c.MYSQL, arena: std.mem.Allocator, user_id: u64, filter: model.UploadFilter, limit_in: u64, offset_in: u64) Error![]const model.UploadRow {
     const st = try Stmt.open(conn, "SELECT id, name, original_name, size, views, " ++
         "COALESCE(TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', created_at), -1) " ++
-        "FROM uploads WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?");
+        upload_where ++ "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?");
     defer st.close();
-    var user_id = user_id_in;
+    var where = try UploadParams.init(arena, user_id, filter);
     var limit = limit_in;
     var offset = offset_in;
-    var params: [3]c.MYSQL_BIND = undefined;
-    inU64(&params[0], &user_id);
-    inU64(&params[1], &limit);
-    inU64(&params[2], &offset);
+    var params: [UploadParams.count + 2]c.MYSQL_BIND = undefined;
+    where.bind(params[0..UploadParams.count]);
+    inU64(&params[UploadParams.count], &limit);
+    inU64(&params[UploadParams.count + 1], &offset);
     try st.execute(&params);
 
     var id: u64 = 0;

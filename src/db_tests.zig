@@ -120,7 +120,7 @@ test "uploads: stats, the list's order, lookup by owner, deletion and batches" {
     try testing.expectEqual(model.UploadStats{ .count = 3, .bytes = 60 }, try db.userUploadStats(1));
     try testing.expectEqual(model.UploadStats{ .count = 0, .bytes = 0 }, try db.userUploadStats(3));
 
-    const rows = try db.listUploads(a, 1, 10, 0);
+    const rows = try db.listUploads(a, 1, .{}, 10, 0);
     try testing.expectEqual(@as(usize, 3), rows.len);
     try testing.expectEqualStrings("new.png", rows[0].name);
     try testing.expectEqualStrings("新しい.png", rows[0].original_name);
@@ -130,7 +130,7 @@ test "uploads: stats, the list's order, lookup by owner, deletion and batches" {
     try testing.expectEqual(@as(u64, 5), rows[1].views);
     try testing.expectEqual(@as(u64, 10), rows[1].size);
     try testing.expectEqual(@as(?i64, null), rows[2].created);
-    const second = try db.listUploads(a, 1, 1, 1);
+    const second = try db.listUploads(a, 1, .{}, 1, 1);
     try testing.expectEqual(@as(usize, 1), second.len);
     try testing.expectEqualStrings("old.png", second[0].name);
 
@@ -160,6 +160,75 @@ test "uploads: stats, the list's order, lookup by owner, deletion and batches" {
     try testing.expect((try db.findUploadByName(a, 1, "new.png")) != null);
     try db.deleteUpload(new.id, 1);
     try testing.expect((try db.findUploadByName(a, 1, "new.png")) == null);
+}
+
+/// The public names the filter leaves of user 1's uploads, in the list's order; the count must agree.
+fn searched(db: *mysql.Db, a: std.mem.Allocator, filter: model.UploadFilter) ![]const u8 {
+    const rows = try db.listUploads(a, 1, filter, 50, 0);
+    try testing.expectEqual(@as(u64, rows.len), try db.countUploads(a, 1, filter));
+    const list = try a.alloc([]const u8, rows.len);
+    for (rows, list) |r, *name| name.* = r.name;
+    return std.mem.join(a, ",", list);
+}
+
+fn expectFound(db: *mysql.Db, a: std.mem.Allocator, expected: []const u8, filter: model.UploadFilter) !void {
+    try testing.expectEqualStrings(expected, try searched(db, a, filter));
+}
+
+test "uploads: the search conditions" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root);
+    try root.execRaw("INSERT INTO uploads (user_id, hash, name, size, original_name, original_hash, created_at) VALUES " ++
+        "(1, 'h', 'aaa.png', 100, 'Photo.PNG', 'a', '2026-01-10 00:00:00'), " ++
+        "(1, 'h', 'bbb.txt', 200, 'ＡＢＣ　ｶﾀｶﾅ.txt', 'b', '2026-01-11 00:00:00'), " ++
+        "(1, 'h', 'ccc.gz', 300, '100%_!.tar.gz', 'c', '2026-01-12 00:00:00'), " ++
+        "(1, 'h', 'ddd.jpg', 400, 'パパ.jpg', 'd', NULL), " ++
+        "(2, 'h', 'eee.png', 100, 'Photo.PNG', 'e', '2026-01-10 00:00:00')");
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const all = "ccc.gz,bbb.txt,aaa.png,ddd.jpg";
+
+    try expectFound(&db, a, all, .{});
+    // the name: either of the two, case, width, kana and voicing marks folded (spec 2.1)
+    try expectFound(&db, a, "aaa.png", .{ .term = "photo" });
+    try expectFound(&db, a, "aaa.png", .{ .term = "AAA" });
+    try expectFound(&db, a, "bbb.txt", .{ .term = "abc カタカナ" });
+    try expectFound(&db, a, "bbb.txt", .{ .term = "かたかな" });
+    try expectFound(&db, a, "ddd.jpg", .{ .term = "ハハ" });
+    // what LIKE would read as a pattern is text
+    try expectFound(&db, a, "ccc.gz", .{ .term = "%" });
+    try expectFound(&db, a, "ccc.gz", .{ .term = "_" });
+    try expectFound(&db, a, "ccc.gz", .{ .term = "!" });
+    try expectFound(&db, a, "ccc.gz", .{ .term = "0%_!" });
+    try expectFound(&db, a, "", .{ .term = "a%c" });
+    try expectFound(&db, a, "", .{ .term = "x' OR '1'='1" });
+    // the extension is that of the public name
+    try expectFound(&db, a, "aaa.png", .{ .ext = "PNG" });
+    try expectFound(&db, a, "ccc.gz", .{ .ext = "gz" });
+    try expectFound(&db, a, "", .{ .ext = "tar.gz" });
+    try expectFound(&db, a, "", .{ .ext = "ng" });
+    // both ends of a size count
+    try expectFound(&db, a, "ccc.gz,bbb.txt,ddd.jpg", .{ .min_size = 200 });
+    try expectFound(&db, a, "bbb.txt,aaa.png", .{ .max_size = 200 });
+    try expectFound(&db, a, "bbb.txt", .{ .min_size = 200, .max_size = 200 });
+    try expectFound(&db, a, "", .{ .min_size = 400, .max_size = 100 });
+    try expectFound(&db, a, all, .{ .min_size = 0, .max_size = std.math.maxInt(u64) });
+    // from is in, until is out; a row without a date is in no range
+    const jan11: i64 = 1768089600;
+    try expectFound(&db, a, "ccc.gz,bbb.txt", .{ .from = jan11 });
+    try expectFound(&db, a, "aaa.png", .{ .until = jan11 });
+    try expectFound(&db, a, "", .{ .from = jan11, .until = jan11 });
+    // together, and paged
+    try expectFound(&db, a, "aaa.png", .{ .term = "aaa", .ext = "png", .min_size = 100, .max_size = 100 });
+    const second = try db.listUploads(a, 1, .{ .min_size = 200 }, 1, 1);
+    try testing.expectEqual(@as(usize, 1), second.len);
+    try testing.expectEqualStrings("bbb.txt", second[0].name);
+    // the longest term that upload_filter.zig lets through, every byte of it escaped
+    try expectFound(&db, a, "", .{ .term = &@as([255]u8, @splat('%')) });
 }
 
 test "preferences and API keys: exactly the grants of spec 2b" {
