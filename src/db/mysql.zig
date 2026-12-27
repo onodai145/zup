@@ -247,7 +247,7 @@ pub const Db = struct {
     pub fn findUploadById(self: *Db, arena: std.mem.Allocator, user_id: u64, id: u64) !?model.Upload {
         return self.run(findUploadByIdOp, .{ arena, user_id, id });
     }
-    pub fn deleteUpload(self: *Db, id: u64, user_id: u64) !void {
+    pub fn deleteUpload(self: *Db, id: u64, user_id: u64) !bool {
         return self.run(deleteUploadOp, .{ id, user_id });
     }
     pub fn maxUploadId(self: *Db, user_id: u64) !u64 {
@@ -1033,7 +1033,7 @@ fn listUploadsBetweenOp(conn: *c.MYSQL, arena: std.mem.Allocator, user_id_in: u6
     return fetchUploads(st, arena, user_id_in);
 }
 
-fn deleteUploadOp(conn: *c.MYSQL, id_in: u64, user_id_in: u64) Error!void {
+fn deleteUploadOp(conn: *c.MYSQL, id_in: u64, user_id_in: u64) Error!bool {
     const st = try Stmt.open(conn, "DELETE FROM uploads WHERE id = ? AND user_id = ?");
     defer st.close();
     var id = id_in;
@@ -1042,6 +1042,7 @@ fn deleteUploadOp(conn: *c.MYSQL, id_in: u64, user_id_in: u64) Error!void {
     inU64(&params[0], &id);
     inU64(&params[1], &user_id);
     try st.execute(&params);
+    return st.affected() > 0;
 }
 
 /// One number from a statement whose only parameter is a user id.

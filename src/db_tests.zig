@@ -158,9 +158,10 @@ test "uploads: stats, the list's order, lookup by owner, deletion and batches" {
     try testing.expectEqual(@as(usize, 1), rest.len);
     try testing.expectEqualStrings("nul.png", rest[0].name);
 
-    try db.deleteUpload(new.id, 2); // not the owner: nothing happens
+    try testing.expect(!try db.deleteUpload(new.id, 2)); // not the owner: nothing happens
     try testing.expect((try db.findUploadByName(a, 1, "new.png")) != null);
-    try db.deleteUpload(new.id, 1);
+    try testing.expect(try db.deleteUpload(new.id, 1));
+    try testing.expect(!try db.deleteUpload(new.id, 1)); // already gone
     try testing.expect((try db.findUploadByName(a, 1, "new.png")) == null);
 }
 

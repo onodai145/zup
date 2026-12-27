@@ -201,8 +201,8 @@ pub fn deleteOne(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer,
     if (req.method != .POST) {
         return .{ .body = try view.confirmDelete(arena, self.ctx(), .{ .signed = try self.signed(v), .name = up.name, .original_name = up.original_name }) };
     }
-    try self.db.deleteUpload(up.id, v.user.id);
-    self.state.audit.record(.{ .event = .delete, .user = v.user.id, .ip = v.ip, .file = up.name });
+    // A row that went since the look-up was deleted, and recorded, by whoever took it.
+    if (try self.db.deleteUpload(up.id, v.user.id)) self.state.audit.record(.{ .event = .delete, .user = v.user.id, .ip = v.ip, .file = up.name });
     removeFiles(self.io, self.root, v.user.id, up.name);
     return self.redirect(arena, .see_other, "/u/uploads?done=deleted");
 }
@@ -236,8 +236,7 @@ pub fn deleteAll(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer)
         sink: audit.Sink,
         ip: []const u8,
         pub fn delete(own: @This(), id: u64, name: []const u8) !bool {
-            try own.db.deleteUpload(id, own.user_id);
-            own.sink.record(.{ .event = .delete, .user = own.user_id, .ip = own.ip, .file = name });
+            if (try own.db.deleteUpload(id, own.user_id)) own.sink.record(.{ .event = .delete, .user = own.user_id, .ip = own.ip, .file = name });
             return true;
         }
     };
@@ -764,6 +763,47 @@ test "delete all stopped by a database failure can be run again" {
     try testing.expectEqual(@as(usize, 0), fx.db.uploads.items.len);
 }
 
+/// Takes the row called `name` away while a deletion is under way, as another request would.
+const Rival = struct {
+    db: *FakeDb,
+    name: []const u8,
+    fn run(ctx: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.db.during_delete = null;
+        self.db.deleteUploadByName(self.name) catch unreachable;
+    }
+};
+
+test "a row another request removed first is not recorded as deleted here" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const names_of = [_][]const u8{ "abc.png", "def.png", "ghi.png" };
+    for (names_of) |name| {
+        try fx.db.seedUploadAt(7, name, name, 4, 1);
+        try fx.putFile(7, name);
+    }
+    const me = try fx.signIn(t0);
+    _ = try fx.takeAudit();
+
+    var rival: Rival = .{ .db = &fx.db, .name = "abc.png" };
+    fx.db.during_delete = .{ .ctx = &rival, .run = Rival.run };
+    const one = try fx.signedPost("/u/uploads/abc.png/delete", me, "", t0);
+    try testing.expectEqualStrings("/u/uploads?done=deleted", one.location.?);
+    try testing.expectEqualStrings("", try fx.takeAudit());
+
+    rival.name = "def.png";
+    fx.db.during_delete = .{ .ctx = &rival, .run = Rival.run };
+    _ = try fx.signedPost("/u/uploads/delete", me, "", t0);
+    try testing.expectEqualStrings("level=info scope=audit event=delete user=7 ip=203.0.113.5 file=ghi.png\n", try fx.takeAudit());
+
+    // The files go all the same.
+    for (names_of) |name| {
+        var a: [160]u8 = undefined;
+        try testing.expect(!fx.hasFile(try storage_path.relativePath(&a, 7, name)));
+    }
+}
+
 test "a looser collation must not let another spelling delete the upload" {
     var fx: Fx = undefined;
     try fx.setup("");
@@ -795,8 +835,7 @@ test "deleteExisting removes the files only of the rows the given delete removed
         keep: u64,
         pub fn delete(rows: @This(), id: u64, _: []const u8) !bool {
             if (id == rows.keep) return false; // a guard refused: the row stays
-            try rows.db.deleteUpload(id, 8);
-            return true;
+            return rows.db.deleteUpload(id, 8);
         }
     };
     const handler: ui.Ui(FakeDb) = .{ .cfg = &fx.cfg, .db = &fx.db, .io = testing.io, .state = &fx.state, .root = fx.tmp.dir };

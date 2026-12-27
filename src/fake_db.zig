@@ -580,8 +580,8 @@ pub const FakeDb = struct {
         return false;
     }
 
-    pub fn deleteUpload(self: *FakeDb, id: u64, user_id: u64) !void {
-        _ = try self.removeUpload(id, user_id);
+    pub fn deleteUpload(self: *FakeDb, id: u64, user_id: u64) !bool {
+        return self.removeUpload(id, user_id);
     }
 
     pub fn maxUploadId(self: *FakeDb, user_id: u64) !u64 {
@@ -856,9 +856,9 @@ test "upload list, stats, ownership and batches" {
     const rest = try db.listUploadsBetween(a, 1, first[1].id, max, 2);
     try std.testing.expectEqualStrings("new.png", rest[0].name);
 
-    try db.deleteUpload(new.id, 2); // not the owner: nothing happens
+    try std.testing.expect(!try db.deleteUpload(new.id, 2)); // not the owner: nothing happens
     try std.testing.expect((try db.findUploadByName(a, 1, "new.png")) != null);
-    try db.deleteUpload(new.id, 1);
+    try std.testing.expect(try db.deleteUpload(new.id, 1));
     try std.testing.expect((try db.findUploadByName(a, 1, "new.png")) == null);
 }
 
