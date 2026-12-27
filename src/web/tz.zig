@@ -118,6 +118,19 @@ pub fn format(buf: *[stamp_len]u8, zone: ?std.Tz, t: i64) []const u8 {
     return std.fmt.bufPrint(buf, "{s} {s}", .{ local, abbreviation }) catch unreachable; // 19 + 1 + 6
 }
 
+/// The instant (epoch seconds) at which the day `epoch_day` (days since 1970-01-01) starts in `zone`; UTC's when
+/// there is no zone or it does not tell, as `format`. A midnight the clocks skip or repeat may be off by the step.
+pub fn startOfDay(zone: ?std.Tz, epoch_day: i64) i64 {
+    const utc = epoch_day * std.time.s_per_day;
+    const z = zone orelse return utc;
+    const guess = utc - offsetAt(z, utc);
+    return utc - offsetAt(z, guess);
+}
+
+fn offsetAt(zone: std.Tz, t: i64) i64 {
+    return if (timetypeAt(zone, t)) |tt| tt.offset else 0;
+}
+
 // ---- tests -----------------------------------------------------------------------------------
 
 const testing = std.testing;
@@ -196,6 +209,22 @@ test "format follows the transitions, and says UTC past the end of a daylight sa
     var no_dst = try parsed(try tzif(a, &transitions, &types, "EST5"));
     defer no_dst.deinit();
     try testing.expectEqualStrings("2026-11-01 01:00:01 EST", format(&buf, no_dst, fall + 1));
+}
+
+test "startOfDay: the local midnight, on both sides of a daylight saving change" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const spring: i64 = 1772953200; // 2026-03-08 07:00:00 UTC
+    const fall: i64 = 1793512800; // 2026-11-01 06:00:00 UTC
+    const types = [_]Ty{ .{ .off = -18000, .name = "EST" }, .{ .off = -14400, .dst = 1, .name = "EDT" } };
+    const transitions = [_]Tr{ .{ .at = spring, .idx = 1 }, .{ .at = fall, .idx = 0 } };
+    var zone = try parsed(try tzif(a, &transitions, &types, "EST5"));
+    defer zone.deinit();
+    const march8: i64 = 20520; // days since 1970-01-01
+    try testing.expectEqual(@as(i64, 1772946000), startOfDay(zone, march8)); // 05:00 UTC, still EST
+    try testing.expectEqual(@as(i64, 1773028800), startOfDay(zone, march8 + 1)); // 04:00 UTC, EDT
+    try testing.expectEqual(@as(i64, 1772928000), startOfDay(null, march8));
 }
 
 test "format: a zone without transitions, and no zone at all" {
