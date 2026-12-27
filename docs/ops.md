@@ -87,7 +87,7 @@ zup のログは、標準エラー出力に、1 行 1 記録で出る。この�
 ログの行は、1 行ずつ同期して書く。標準エラー出力を読む側が止まると、パイプが詰まり、行を書くリクエストはそこで待たされる(`ACCESS_LOG=true` では、zup が処理するすべてのリクエストが行を書く)。
 
 - `LOG_FORMAT`: `logfmt`(既定)か `json`(1 行が 1 つのオブジェクト)。ほかの値では起動しない。
-- `ACCESS_LOG`: `true`(既定)か `false`。`false` は `access` の行だけを止める。`audit` とほかの行は止まらない。
+- `ACCESS_LOG`: `true`(既定)か `false`。`false` は `access` の行(下の「断った接続とリクエスト」を含む)だけを止める。`audit` とほかの行は止まらない。
 
 ```
 time=2026-12-27T04:03:26.474Z level=info scope=access ip=203.0.113.5 user=3 method=POST path=/api/upload status=201 bytes=112 ms=48 ua=ShareX/17.0
@@ -111,14 +111,31 @@ time=2026-12-27T04:03:27.010Z level=warn scope=audit event=login_failed reason=b
 | `ua` | `User-Agent`(あるときだけ) |
 | `error` | 送信などに失敗したときだけ |
 
-**`access` の行がないリクエスト**(Issue #49): HTTP のライブラリ(dusty)が、zup の処理に渡す前に、自分で答えるか閉じるもの。
+#### 断った接続とリクエスト
 
-- 壊れたリクエスト行やヘッダ、`FOO` のような知らないメソッド、HTTP/1.1 で `Host` がない、または `Host` が 2 つある(400)。
-- ヘッダが大きすぎる、または多すぎる(431。URL だけで大きすぎるときは 414)。
-- 対応していない HTTP の版(505)や転送の符号化(501)、`100-continue` でない `Expect`(417)、32 個を超えるクエリのパラメータ(400)。
-- ヘッダを受け取り終える前に切れた接続や、接続の上限とヘッダの期限で閉じた接続(下の「接続の守り」)。
+処理に渡す前に断ったものは、`refused=` の付いた `access` の行になる。
 
-`MAX_REQUESTS_PER_IP` の 429 と、`PROPFIND` のような zup が使わないメソッドの 400 は、zup が答えるので、行が出る。
+```
+time=2026-12-27T04:03:28.120Z level=info scope=access refused=invalid peer=203.0.113.5 status=431
+time=2026-12-27T04:04:28.200Z level=info scope=access refused=header_timeout suppressed=990
+```
+
+| `refused` | どんなとき |
+|---|---|
+| `invalid` | HTTP のライブラリ(dusty)が、エラー応答(`status`)で断った。壊れた行やヘッダと知らないメソッド(400)、大きすぎるヘッダや URL(431、414)、対応していない版や符号化(505、501)、`100-continue` でない `Expect`(417)、32 個を超えるクエリのパラメータ(400) |
+| `incomplete` | ヘッダの途中で、相手が接続を切った |
+| `header_timeout` | ヘッダが `HEADER_TIMEOUT` までに届き終わらず、zup が切った |
+| `no_data_timeout` | 新しい接続が何も送らないまま `HEADER_TIMEOUT` に達し、zup が切った。ブラウザの先行接続やヘルスチェックでも出る |
+| `max_connections` | `MAX_CONNECTIONS` で、新しい接続を閉じた |
+| `max_connections_per_ip` | `MAX_CONNECTIONS_PER_IP` で、新しい接続を閉じた |
+| `evicted` | 上限で場所を空けるため、次のリクエストを待っていた接続を閉じた |
+
+- `peer` は TCP の相手。ヘッダを読み切っていないので、`TRUSTED_PROXIES` と `CLIENT_IP_HEADER` は通らず、リバースプロキシの後ろではプロキシのアドレスになる。
+- URL とヘッダは出さない。
+- 理由ごとに、60 秒につき 10 行まで出し、超えた分は `suppressed=N` の 1 行にまとめる(超えた分の相手は残らない)。件数はメモリ上にあり、止める前にまだ出していない分は失われる。
+- 行が出ないもの: 何も送らずに相手が閉じた接続と、keep-alive の待ちで閉じた接続。本文の受信や応答の送信の時間切れは、普通の `access` の行に残る。前のリクエストに続けて届いた途中のヘッダは、記録されないことがある。
+
+`MAX_REQUESTS_PER_IP` の 429 と、`PROPFIND` のような zup が使わないメソッドの 400 は、zup が答えるので、普通の行が出る。
 
 ### `audit`
 
