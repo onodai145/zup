@@ -1,4 +1,5 @@
 comptime {
+    _ = @import("access.zig");
     _ = @import("captcha.zig");
     _ = @import("clock.zig");
     _ = @import("config.zig");
