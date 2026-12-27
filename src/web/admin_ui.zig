@@ -41,9 +41,9 @@ fn findTarget(self: anytype, arena: Allocator, id: u64) !?model.Account {
     return account;
 }
 
-/// A refused write is logged; a GET that only asks is answered the same way but nothing was tried.
+/// A refused write is recorded; a GET that only asks is answered the same way but nothing was tried.
 pub fn refused(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, action: []const u8, write: bool) !ui.Response {
-    if (write) log.warn("refused an admin action: by user {d}, {s} of user {d}", .{ v.user.id, action, id });
+    if (write) self.state.audit.record(.{ .event = .admin_refused, .user = v.user.id, .ip = v.ip, .target = id, .action = action });
     return self.refused(arena);
 }
 
@@ -107,7 +107,7 @@ pub fn setBanned(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, banned_
     const target = (try findTarget(self, arena, id)) orelse return self.notFound(arena);
     if (!mayManage(v.user.id, target)) return refused(self, arena, v, id, if (banned_now) "ban" else "unban", true);
     if (try writeBanned(self, arena, v, id, banned_now, if (banned_now) "ban" else "unban", now_ms)) |answer| return answer;
-    log.info("admin {d} {s} user {d} \"{f}\"", .{ v.user.id, if (banned_now) "banned" else "unbanned", id, std.zig.fmtString(target.name) });
+    self.state.audit.record(.{ .event = if (banned_now) .user_banned else .user_unbanned, .user = v.user.id, .ip = v.ip, .target = id, .target_name = target.name });
     return self.redirect(arena, .see_other, if (banned_now) "/a/users?done=banned" else "/a/users?done=unbanned");
 }
 
@@ -155,7 +155,7 @@ pub fn deleteUpload(self: anytype, arena: Allocator, req: ui.Request, v: ui.View
         return error.AdminWriteFailed;
     }
     uploads_ui.removeFiles(self.io, self.root, id, up.name);
-    log.info("admin {d} deleted the upload {f} of user {d} \"{f}\"", .{ v.user.id, std.zig.fmtString(up.name), id, std.zig.fmtString(target.name) });
+    self.state.audit.record(.{ .event = .upload_deleted, .user = v.user.id, .ip = v.ip, .target = id, .target_name = target.name, .file = up.name });
     return self.redirect(arena, .see_other, try std.fmt.allocPrint(arena, "/a/users/{d}/uploads?done=deleted", .{id}));
 }
 
@@ -217,7 +217,7 @@ pub fn deleteUser(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer
         return alreadyGone(self, arena, v, id);
     }
     removeUserDirs(self.io, self.root, id);
-    log.info("admin {d} deleted user {d} \"{f}\"", .{ v.user.id, id, std.zig.fmtString(target.name) });
+    self.state.audit.record(.{ .event = .user_deleted, .user = v.user.id, .ip = v.ip, .target = id, .target_name = target.name });
     return self.redirect(arena, .see_other, "/a/users?done=user_deleted");
 }
 
@@ -686,4 +686,28 @@ test "a POST for an account that still waits keeps its files" {
     fx.db.logins.items[3].confirmed = false;
     try testing.expectEqual(std.http.Status.not_found, (try fx.signedPost("/a/users/8/delete", me, "", t0)).status);
     try testing.expect(try dirOf(&fx, "uploads", 8));
+}
+
+test "what an admin does is recorded with the target, and what is refused too" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    for ([_][]const u8{ "aaa.png", "bbb.png", "ccc.png" }) |name| try seed(&fx, 8, name);
+    const me = try fx.signIn(t0);
+    _ = try fx.takeAudit();
+    // Asking is not doing.
+    _ = try fx.get("/a/users/8/delete", me, t0);
+    try testing.expectEqualStrings("", try fx.takeAudit());
+
+    _ = try fx.signedPost("/a/users/2/ban", me, "", t0);
+    try testing.expectEqualStrings("level=warn scope=audit event=admin_refused user=7 ip=203.0.113.5 target=2 action=ban\n", try fx.takeAudit());
+    _ = try fx.signedPost("/a/users/8/ban", me, "", t0);
+    try testing.expectEqualStrings("level=info scope=audit event=user_banned user=7 ip=203.0.113.5 target=8 target_name=user\n", try fx.takeAudit());
+    _ = try fx.signedPost("/a/users/8/unban", me, "", t0);
+    try testing.expectEqualStrings("level=info scope=audit event=user_unbanned user=7 ip=203.0.113.5 target=8 target_name=user\n", try fx.takeAudit());
+    _ = try fx.signedPost("/a/users/8/uploads/aaa.png/delete", me, "", t0);
+    try testing.expectEqualStrings("level=info scope=audit event=upload_deleted user=7 ip=203.0.113.5 target=8 target_name=user file=aaa.png\n", try fx.takeAudit());
+    // One record for the account, none for each of its files.
+    _ = try fx.signedPost("/a/users/8/delete", me, "", t0);
+    try testing.expectEqualStrings("level=info scope=audit event=user_deleted user=7 ip=203.0.113.5 target=8 target_name=user\n", try fx.takeAudit());
 }

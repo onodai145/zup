@@ -498,11 +498,11 @@ check "admin: a press on a row that is already gone is a 404" "404 " "$(apost /a
 check "admin: ... and clears what was left" "no no" "$([ -e "$ST/uploads/$(md5 7)" ] && echo yes || echo no) $([ -e "$ST/thumbnails/$(md5 7)" ] && echo yes || echo no)"
 
 # The name has a line break: each line of the log still carries it whole.
-check "admin: the ban is logged once" "1" "$(grep -c -F 'admin 5 banned user 6 \"go\\nne\"' "$WORK/server.log")"
-check "admin: the unban is logged" "1" "$(grep -c -F 'admin 5 unbanned user 6 \"go\\nne\"' "$WORK/server.log")"
-check "admin: the upload deletion is logged" "1" "$(grep -c "admin 5 deleted the upload $G2 of user 6" "$WORK/server.log")"
-check "admin: the user deletion is logged" "1" "$(grep -c -F 'admin 5 deleted user 6 \"go\\nne\"' "$WORK/server.log")"
-check "admin: refusals are logged" "3" "$(grep -c 'refused an admin action: by user 5' "$WORK/server.log")"
+check "admin: the ban is logged once" "1" "$(grep -c -E ' event=user_banned user=5 ip=[^ ]+ target=6 target_name="go\\nne"' "$WORK/server.log")"
+check "admin: the unban is logged" "1" "$(grep -c -E ' event=user_unbanned user=5 ip=[^ ]+ target=6 target_name="go\\nne"' "$WORK/server.log")"
+check "admin: the upload deletion is logged" "1" "$(grep -c -E " event=upload_deleted user=5 ip=[^ ]+ target=6 target_name=\"go\\\\nne\" file=$G2" "$WORK/server.log")"
+check "admin: the user deletion is logged" "1" "$(grep -c -E ' event=user_deleted user=5 ip=[^ ]+ target=6 target_name="go\\nne"' "$WORK/server.log")"
+check "admin: refusals are logged" "3" "$(grep -c ' event=admin_refused user=5 ' "$WORK/server.log")"
 check "admin: a row that was already gone is logged" "1" "$(grep -c 'admin 5: user 7 was already gone' "$WORK/server.log")"
 check "admin: no address in the log" "0" "$(grep -c 'gone@example.com\|adm@example.com' "$WORK/server.log")"
 
@@ -645,7 +645,7 @@ if "$HERE/test-mail.sh" running; then
   # the logs: ids, never an address, a code or a password
   check "log: the account is logged" "1" "$(grep -c " event=register user=$GNEW " "$WORK/server-18089.log")"
   check "log: the confirmation is logged" "1" "$(grep -c " event=register_confirmed user=$GNEW " "$WORK/server-18089.log")"
-  check "log: the approval and the rejection are logged" "2" "$(grep -c -e "admin 5: accepted user $GNEW" -e 'admin 5: rejected user 9091' "$WORK/server-18089.log")"
+  check "log: the approval and the rejection are logged" "2" "$(grep -c -E " event=user_accepted user=5 ip=[^ ]+ target=$GNEW | event=user_rejected user=5 ip=[^ ]+ target=9091 " "$WORK/server-18089.log")"
   check "log: the refused posts are logged, with the source only" "yes" "$([ "$(grep -c -E ' event=register_refused reason=(honeypot|form) ip=' "$WORK/server-18089.log")" -ge 2 ] && echo yes || echo no)"
   check "log: no address, code or password" "0" "$(grep -c -e 'newbie@example.com' -e 'nope@example.com' -e "$GCODE" -e 'battery staple' "$WORK/server-18089.log")"
   # more than five posts from one source in a minute: one of them is limited
