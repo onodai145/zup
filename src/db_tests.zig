@@ -525,7 +525,7 @@ fn killZupConnections() !void {
     const conn = c.mysql_init(null) orelse return error.ConnectFailed;
     defer c.mysql_close(conn);
     if (c.mysql_real_connect(conn, "127.0.0.1", "root", "zup-test-root", "upste", 13306, null, 0) == null) return error.ConnectFailed;
-    if (c.mysql_query(conn, "SELECT id FROM information_schema.processlist WHERE user = 'zup'") != 0) return error.QueryFailed;
+    if (c.mysql_query(conn, "SELECT id FROM information_schema.processlist WHERE user = 'zup' AND command <> 'Killed'") != 0) return error.QueryFailed;
     const res = c.mysql_store_result(conn) orelse return error.QueryFailed;
     var ids: [16]u64 = undefined;
     var n: usize = 0;
@@ -566,6 +566,76 @@ test "every pooled connection stale: the single retry gets a fresh connection" {
     try testing.expect(u.admin);
     // ...and the pool keeps working afterwards.
     try testing.expect((try db.findUserByApiKey(arena_state.allocator(), "KEY1")) != null);
+}
+
+/// Two overlapping statements open (or reopen) both pooled connections.
+fn openBoth(db: *mysql.Db) !void {
+    const Worker = struct {
+        fn run(d: *mysql.Db) void {
+            d.execRaw("DO SLEEP(1)") catch {};
+        }
+    };
+    var group: std.Io.Group = .init;
+    var n: usize = 0;
+    while (n < 2) : (n += 1) try group.concurrent(testing.io, Worker.run, .{db});
+    try group.await(testing.io);
+}
+
+/// Both pooled connections open, then both cut on the server side.
+fn cut(db: *mysql.Db) !void {
+    try openBoth(db);
+    try killZupConnections();
+}
+
+test "a retried change counts as done only when the row is as the change would leave it" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try reset(&root); // 1: owner; 2: banned, enabled; 3: pending, unconfirmed
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    const none: u64 = 99_999_999;
+    const now = "2026-12-20 01:02:03";
+    try db.insertUpload(.{ .user_id = 1, .hash = "h", .name = "one.txt", .size = 1, .original_name = "one.txt", .original_hash = "one.txt", .now = now });
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const one = (try db.findUploadByName(arena_state.allocator(), 1, "one.txt")).?;
+
+    // While the connection holds, no row changed is no change, whatever the row says.
+    try testing.expect(!try db.deleteUpload(none, 1));
+    try testing.expect(!try db.adminDeleteUpload(1, 1, none));
+    try testing.expect(!try db.setBanned(1, 2, true, now));
+    try testing.expect(!try db.acceptUser(1, 1, false, now));
+    try testing.expect(!try db.rejectUser(1, none, false));
+    try testing.expect(!try db.deleteUser(1, none));
+
+    // Retried, and the row is as asked: the first attempt may have done it.
+    try cut(&db);
+    try testing.expect(try db.deleteUpload(none, 1));
+    try cut(&db);
+    try testing.expect(try db.adminDeleteUpload(1, 1, none));
+    try cut(&db);
+    try testing.expect(try db.setBanned(1, 2, true, now));
+    try cut(&db);
+    try testing.expect(try db.acceptUser(1, 1, false, now));
+    try cut(&db);
+    try testing.expect(try db.rejectUser(1, none, false));
+    try cut(&db);
+    try testing.expect(try db.deleteUser(1, none));
+
+    // Retried, and the row is not as asked (a guard refused): still no change.
+    try cut(&db);
+    try testing.expect(!try db.deleteUpload(one.id, 2));
+    try cut(&db);
+    try testing.expect(!try db.adminDeleteUpload(1, 2, one.id)); // not that account's
+    try cut(&db);
+    try testing.expect(!try db.setBanned(1, 1, true, now)); // never #1
+    try cut(&db);
+    try testing.expect(!try db.acceptUser(1, 3, true, now)); // not confirmed
+    try cut(&db);
+    try testing.expect(!try db.rejectUser(1, 1, false));
+    try cut(&db);
+    try testing.expect(!try db.deleteUser(1, 1));
+    try testing.expect((try db.findAccount(arena_state.allocator(), 1)) != null);
 }
 
 test "a silent server times out as ConnectionLost" {

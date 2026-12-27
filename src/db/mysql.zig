@@ -151,13 +151,27 @@ pub const Db = struct {
 
     /// Runs `op(conn, args...)`; on a lost connection reconnects once and retries.
     fn run(self: *Db, comptime op: anytype, args: anytype) !Payload(op) {
+        return (try self.runCounted(op, args)).value;
+    }
+
+    /// For a statement that says whether it changed a row. A retry that changes none cannot tell "no
+    /// row may" from "the first attempt did, then the connection was lost": `check` (one number for the
+    /// parameter `id`, 1 when the row is as the statement would leave it) tells them apart, so that the
+    /// change is recorded and followed up (spec 2026-12-27-zup-audit-precision, section 4).
+    fn runChange(self: *Db, comptime op: anytype, args: anytype, check: []const u8, id: u64) !bool {
+        const r = try self.runCounted(op, args);
+        if (r.value or !r.retried) return r.value;
+        return try self.run(countByUser, .{ check, id }) == 1;
+    }
+
+    fn runCounted(self: *Db, comptime op: anytype, args: anytype) !struct { value: Payload(op), retried: bool } {
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
             const lease = try self.acquire(attempt > 0);
             const result = @call(.auto, op, .{lease.conn} ++ args);
             if (result) |v| {
                 self.release(lease, true);
-                return v;
+                return .{ .value = v, .retried = attempt > 0 };
             } else |err| {
                 self.release(lease, err != error.ConnectionLost);
                 if (err == error.ConnectionLost and attempt == 0) continue;
@@ -248,7 +262,7 @@ pub const Db = struct {
         return self.run(findUploadByIdOp, .{ arena, user_id, id });
     }
     pub fn deleteUpload(self: *Db, id: u64, user_id: u64) !bool {
-        return self.run(deleteUploadOp, .{ id, user_id });
+        return self.runChange(deleteUploadOp, .{ id, user_id }, upload_gone, id);
     }
     pub fn maxUploadId(self: *Db, user_id: u64) !u64 {
         return self.run(maxUploadIdOp, .{user_id});
@@ -275,13 +289,13 @@ pub const Db = struct {
         return self.run(findAccountOp, .{ arena, id });
     }
     pub fn setBanned(self: *Db, actor_id: u64, target_id: u64, banned: bool, now: []const u8) !bool {
-        return self.run(setBannedOp, .{ actor_id, target_id, banned, now });
+        return self.runChange(setBannedOp, .{ actor_id, target_id, banned, now }, if (banned) user_banned else user_not_banned, target_id);
     }
     pub fn deleteUser(self: *Db, actor_id: u64, target_id: u64) !bool {
-        return self.run(deleteUserOp, .{ actor_id, target_id });
+        return self.runChange(deleteUserOp, .{ actor_id, target_id }, user_gone, target_id);
     }
     pub fn adminDeleteUpload(self: *Db, actor_id: u64, target_id: u64, upload_id: u64) !bool {
-        return self.run(adminDeleteUploadOp, .{ actor_id, target_id, upload_id });
+        return self.runChange(adminDeleteUploadOp, .{ actor_id, target_id, upload_id }, upload_gone, upload_id);
     }
     pub fn countRequests(self: *Db, require_confirmed: bool) !u64 {
         return self.run(countRequestsOp, .{require_confirmed});
@@ -290,10 +304,10 @@ pub const Db = struct {
         return self.run(listRequestsOp, .{ arena, require_confirmed, limit, offset });
     }
     pub fn acceptUser(self: *Db, actor_id: u64, target_id: u64, require_confirmed: bool, now: []const u8) !bool {
-        return self.run(acceptUserOp, .{ actor_id, target_id, require_confirmed, now });
+        return self.runChange(acceptUserOp, .{ actor_id, target_id, require_confirmed, now }, user_accepted, target_id);
     }
     pub fn rejectUser(self: *Db, actor_id: u64, target_id: u64, require_confirmed: bool) !bool {
-        return self.run(rejectUserOp, .{ actor_id, target_id, require_confirmed });
+        return self.runChange(rejectUserOp, .{ actor_id, target_id, require_confirmed }, user_gone, target_id);
     }
 };
 
@@ -1045,7 +1059,14 @@ fn deleteUploadOp(conn: *c.MYSQL, id_in: u64, user_id_in: u64) Error!bool {
     return st.affected() > 0;
 }
 
-/// One number from a statement whose only parameter is a user id.
+// What `runChange` asks after a retry that changed no row: 1 when the row is as wanted.
+const upload_gone = "SELECT CAST(COUNT(*) = 0 AS UNSIGNED) FROM uploads WHERE id = ?";
+const user_gone = "SELECT CAST(COUNT(*) = 0 AS UNSIGNED) FROM users WHERE id = ?";
+const user_banned = "SELECT COUNT(*) FROM users WHERE id = ? AND banned = 1";
+const user_not_banned = "SELECT COUNT(*) FROM users WHERE id = ? AND banned = 0";
+const user_accepted = "SELECT COUNT(*) FROM users WHERE id = ? AND enabled = 1 AND banned = 0";
+
+/// One number from a statement whose only parameter is an id.
 fn countByUser(conn: *c.MYSQL, sql: []const u8, user_id_in: u64) Error!u64 {
     const st = try Stmt.open(conn, sql);
     defer st.close();
