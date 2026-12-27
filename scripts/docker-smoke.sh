@@ -25,6 +25,8 @@ sql() { "$HERE/test-db.sh" sql "$1" 2>&1 | grep -v 'Using a password'; }
 mkdir -p "$ST"
 
 [ -z "${ZUP_IMAGE:-}" ] && docker build -q -t "$IMAGE" "$HERE/.." >/dev/null
+# Everything below runs on the CPU that may have built the image; other machines have older ones.
+check_contains "the binary starts on the oldest CPU of its architecture (emulated)" "invalid configuration: MissingSetting" "$("$HERE/docker-cpu-check.sh" "$IMAGE" 2>&1)"
 docker network create "$NET" >/dev/null && docker network connect "$NET" "$DB"
 # A hash as PHP writes it (`password_hash('correct horse', PASSWORD_BCRYPT, ['cost' => 4])`, PHP 8.5).
 PWHASH='$2y$04$t2ineQWtS3RL9.YJ9fJvmOkL3GTuc8zsTNqKjttx9pHTaQzvJ4tt2'
