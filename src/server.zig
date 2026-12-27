@@ -57,6 +57,8 @@ pub fn App(comptime Db: type) type {
         pub fn serve(self: *Self, address: Io.net.IpAddress, announce: []const u8) !void {
             var watchdog = try self.io.concurrent(conn_guard.Guard.run, .{ self.guard_io.guard.?, self.io });
             defer watchdog.cancel(self.io) catch {};
+            var writer = try self.io.concurrent(conn_guard.Guard.runWriter, .{ self.guard_io.guard.?, self.io });
+            defer writer.cancel(self.io) catch {};
 
             var server = dusty.Server(Self).init(self.gpa, self.io, .{
                 .listeners = &.{.{ .address = .{ .ip = address } }},
