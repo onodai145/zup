@@ -549,6 +549,7 @@ test "calendar: needs a session, takes only GET, and keeps the base path" {
         "data-src=\"/z/u/uploads/1/thumbnail\"",
         "href=\"/z/u/uploads/calendar?month=2026-12\"",
         "href=\"/z/u/uploads\">Back to My Uploads",
+        "<script src=\"/z/assets/calendar.js\"></script>",
     }) |part| {
         try testing.expect(has(r.body, part));
     }

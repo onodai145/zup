@@ -191,5 +191,6 @@ pub templ Calendar(shell: pages.Shell, v: uploads_pages.CalendarView) {
                 }
             </tbody>
         </table>
+        <script src="{shell.ctx.base}/assets/calendar.js"></script>
     }
 }
