@@ -10,6 +10,7 @@ const FakeDb = @import("fake_db.zig").FakeDb;
 const logging = @import("logging.zig");
 const password = @import("web/password.zig");
 const proxy = @import("proxy.zig");
+const refused = @import("refused.zig");
 const server = @import("server.zig");
 const conn_guard = @import("conn_guard.zig");
 const GuardIo = @import("guard_io.zig").GuardIo;
@@ -59,6 +60,10 @@ pub fn main(init: std.process.Init) !void {
             cfg.trusted_proxies = try proxy.parseCidrList(init.arena.allocator(), value);
             continue;
         }
+        if (std.mem.eql(u8, key, "ACCESS_LOG")) {
+            cfg.access_log = !std.mem.eql(u8, value, "false");
+            continue;
+        }
         const n = try std.fmt.parseInt(u32, value, 10);
         if (std.mem.eql(u8, key, "PER_UPLOAD_LIMIT")) cfg.per_upload_limit = @as(u64, n) * 1_000_000 //
         else if (std.mem.eql(u8, key, "HEADER_TIMEOUT")) cfg.header_timeout = n //
@@ -96,6 +101,8 @@ pub fn main(init: std.process.Init) !void {
         .max_per_client = cfg.max_requests_per_ip,
     });
     defer guard.deinit();
+    var refusals: refused.Log = .{};
+    if (cfg.access_log) guard.refusals = &refusals;
     guard_io.watch(&guard, cfg.trusted_proxies, cfg.client_ip_header);
     var uploads = upload_limit.UploadLimits.init(init.gpa, cfg.upload_rate_limit, cfg.upload_failure_limit);
     defer uploads.deinit();

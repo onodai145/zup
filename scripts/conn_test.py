@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Connection guard against the in-memory dev server: zig build dev-build && scripts/conn_test.py"""
-import os, shutil, socket, subprocess, sys, tempfile, time
+import os, re, shutil, socket, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.environ.get("ZUP_DEV_BIN", os.path.join(HERE, "..", "zig-out", "bin", "zup-dev"))
@@ -608,6 +608,93 @@ def caps():
             s.close()
 
 
+def refused_lines(srv, pattern=""):
+    return [l for l in srv.output().splitlines() if re.search(r" scope=access refused=" + pattern, l)]
+
+
+def refusals():
+    """The lines for what is turned away before the handlers (spec 2026-12-27-zup-refused-log)."""
+    host = b"Host: files.localhost\r\n"
+    peer = r" peer=127\.0\.0\.1"
+    with Server(*TIMES) as srv:
+        ask(b"NOT A REQUEST\r\n\r\n")
+        ask(b"GET /login?key=s3cr3tK3y HTTP/1.1\r\n" + host + b"Bad Header\r\n\r\n")
+        ask(b"GET /nothing.txt HTTP/1.1\r\n" + host + b"Expect: nothing\r\n\r\n")
+        s = conn()
+        s.sendall(b"GET / HTTP/1.1\r\nHos")
+        s.close()
+        s = conn()
+        s.sendall(b"GET / HTTP/1.1\r\nHos")
+        closed_within(s, 8)
+        closed_within(conn(), 8)
+        s = conn()
+        get(s, "/nothing.txt")
+        read_response(s)
+        s.close()
+        time.sleep(2.5)  # the watchdog's lines wait up to a second to be written
+        for label, pattern, want in (
+                ("two malformed heads", "invalid" + peer + " status=400$", 2),
+                ("an unknown Expect", "invalid" + peer + " status=417$", 1),
+                ("a head the client gave up", "incomplete" + peer + "$", 1),
+                ("a head that never ended", "header_timeout" + peer + "$", 1),
+                ("a silent connection", "no_data_timeout" + peer + "$", 1),
+                ("and nothing else", "", 6)):
+            got = refused_lines(srv, pattern)
+            check("refused: " + label, len(got) == want, (got, srv.output()[-800:]))
+        check("refused: no key in any line", "s3cr3tK3y" not in srv.output(), srv.output()[-800:])
+
+    with Server("MAX_CONNECTIONS_PER_IP=3", "TRUSTED_PROXIES=") as srv:
+        time.sleep(0.2)
+        held = [conn() for _ in range(3)]
+        time.sleep(0.2)
+        closed_within(conn(), 3)
+        time.sleep(2.5)  # a line waits up to a second to be written
+        got = refused_lines(srv, "max_connections_per_ip" + peer + "$")
+        check("refused: over the cap of a source", len(got) == 1, refused_lines(srv))
+        for s in held:
+            s.close()
+
+    with Server("MAX_CONNECTIONS=3") as srv:
+        time.sleep(0.2)
+        held = []
+        for _ in range(3):
+            s = conn()
+            get(s, "/nothing.txt")
+            read_response(s)
+            held.append(s)
+            time.sleep(0.1)
+        alive()
+        time.sleep(2.5)
+        check("refused: an idle connection evicted", len(refused_lines(srv, "evicted" + peer + "$")) == 1, refused_lines(srv))
+        for s in held:
+            s.close()
+        time.sleep(0.3)
+        busy = [conn() for _ in range(3)]
+        time.sleep(0.2)
+        closed_within(conn(), 3)
+        time.sleep(2.5)
+        got = refused_lines(srv, "max_connections" + peer + "$")
+        check("refused: over the total cap", len(got) == 1, refused_lines(srv))
+        for s in busy:
+            s.close()
+
+    with Server(*TIMES) as srv:
+        held = [conn() for _ in range(40)]
+        time.sleep(6)  # the timeout, the watchdog's second and the writer's
+        got = refused_lines(srv, "no_data_timeout")
+        check("refused: ten lines for forty timeouts", len(got) == 10, len(got))
+        time.sleep(62)
+        got = refused_lines(srv, "no_data_timeout suppressed=30$")
+        check("refused: then the count of the rest", len(got) == 1, refused_lines(srv)[-3:])
+        for s in held:
+            s.close()
+
+    with Server("ACCESS_LOG=false") as srv:
+        ask(b"NOT A REQUEST\r\n\r\n")
+        time.sleep(2.5)  # long enough for a line to have been written
+        check("refused: ACCESS_LOG=false writes none", " scope=access " not in srv.output(), srv.output()[-500:])
+
+
 unread_bodies()
 http()
 bounds()
@@ -617,5 +704,6 @@ limits()
 clients()
 refused_flood()
 unnamed_clients()
+refusals()
 print(f"{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

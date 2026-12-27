@@ -11,6 +11,7 @@ const outbox = @import("mail/outbox.zig");
 const server = @import("server.zig");
 const conn_guard = @import("conn_guard.zig");
 const GuardIo = @import("guard_io.zig").GuardIo;
+const refused = @import("refused.zig");
 const upload_limit = @import("upload_limit.zig");
 const smtp_curl = @import("mail/smtp_curl.zig");
 const verify_curl = @import("captcha/verify_curl.zig");
@@ -174,6 +175,8 @@ pub fn main(init: std.process.Init) !void {
         .max_per_client = cfg.max_requests_per_ip,
     });
     defer guard.deinit();
+    var refusals: refused.Log = .{};
+    if (cfg.access_log) guard.refusals = &refusals;
     guard_io.watch(&guard, cfg.trusted_proxies, cfg.client_ip_header);
     var uploads = upload_limit.UploadLimits.init(init.gpa, cfg.upload_rate_limit, cfg.upload_failure_limit);
     defer uploads.deinit();

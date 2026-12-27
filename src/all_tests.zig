@@ -26,6 +26,7 @@ comptime {
     _ = @import("multipart.zig");
     _ = @import("names.zig");
     _ = @import("proxy.zig");
+    _ = @import("refused.zig");
     _ = @import("server.zig");
     _ = @import("slug.zig");
     _ = @import("storage.zig");

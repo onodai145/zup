@@ -3,6 +3,8 @@
 //! is registered with the guard, its waits are reported to it, and it is released just before it is closed.
 const std = @import("std");
 const Io = std.Io;
+const access = @import("access.zig");
+const refused = @import("refused.zig");
 const conn_guard = @import("conn_guard.zig");
 const proxy = @import("proxy.zig");
 const throttle = @import("web/throttle.zig");
@@ -58,6 +60,18 @@ pub const GuardIo = struct {
     pub fn requestDone(self: *GuardIo, handle: Io.net.Socket.Handle) void {
         const conn = self.connOf(handle) orelse return;
         self.guard.?.requestDone(self.base(), conn);
+    }
+
+    /// A request on this socket has reached the middleware.
+    pub fn answerBegins(self: *GuardIo, handle: Io.net.Socket.Handle) void {
+        const conn = self.connOf(handle) orelse return;
+        self.guard.?.answerBegins(self.base(), conn);
+    }
+
+    /// Its answer is out, or has failed.
+    pub fn answerDone(self: *GuardIo, handle: Io.net.Socket.Handle) void {
+        const conn = self.connOf(handle) orelse return;
+        self.guard.?.answerDone(self.base(), conn);
     }
 
     /// Names the client of the request on this socket, for the cap on one client behind a trusted proxy.
@@ -145,7 +159,10 @@ pub const GuardIo = struct {
                 break :removed self.conns.fetchRemove(socket.handle);
             };
             // Released before the close: the watchdog must never shut down a reused descriptor.
-            if (removed) |kv| self.guard.?.release(self.base(), kv.value);
+            if (removed) |kv| {
+                self.guard.?.closing(self.base(), self.now(), kv.value);
+                self.guard.?.release(self.base(), kv.value);
+            }
         }
         self.base_vtable.netClose(userdata, sockets);
     }
@@ -158,12 +175,19 @@ pub const GuardIo = struct {
                 guard.readBegins(self.base(), conn, self.now());
                 var got = false;
                 defer guard.readEnds(self.base(), conn, self.now(), got);
-                const result = try self.base_vtable.operate(userdata, operation);
+                const result = self.base_vtable.operate(userdata, operation) catch |err| {
+                    // Only a cancel comes this way, and today only a stopping server cancels: dusty has no
+                    // deadlines here and no zio. With either, its cancel would come here too and hide a real
+                    // `incomplete`.
+                    guard.abandoned(self.base(), conn);
+                    return err;
+                };
                 got = if (result.net_read) |r| r.data_len > 0 else |_| false;
                 return result;
             },
             .net_write => |write| if (self.connOf(write.socket_handle)) |conn| {
                 const guard = self.guard.?;
+                if (statusLine(write)) |status| guard.responding(self.base(), self.now(), conn, status);
                 guard.writeBegins(self.base(), conn, self.now());
                 defer guard.writeEnds(self.base(), conn);
                 const result = try self.base_vtable.operate(userdata, operation);
@@ -188,6 +212,20 @@ pub const GuardIo = struct {
         return self.base_vtable.netWriteFile(userdata, handle, header, file_reader, limit);
     }
 };
+
+/// The status of a write that begins an HTTP/1.1 response, or null. dusty writes every status line so.
+fn statusLine(write: Io.Operation.NetWrite) ?u16 {
+    var head: ["HTTP/1.1 400".len]u8 = undefined;
+    var n: usize = 0;
+    const parts = [_][]const []const u8{ &.{write.header}, write.data };
+    for (parts) |part| for (part) |bytes| {
+        const take = @min(bytes.len, head.len - n);
+        @memcpy(head[n..][0..take], bytes[0..take]);
+        n += take;
+    };
+    if (n < head.len or !std.mem.startsWith(u8, &head, "HTTP/1.1 ")) return null;
+    return std.fmt.parseInt(u16, head["HTTP/1.1 ".len..], 10) catch null;
+}
 
 const testing = std.testing;
 const dusty = @import("dusty");
@@ -401,4 +439,176 @@ test "dusty serves a request over the guard, which sees the connection come and 
     var waited: u32 = 0;
     while (guard.count != 0 and waited < 500) : (waited += 1) try io.sleep(.fromMilliseconds(10), .awake);
     try testing.expectEqual(@as(u32, 0), guard.count);
+}
+
+test "the status of a write that begins a response" {
+    const Case = struct { header: []const u8 = "", data: []const []const u8, want: ?u16 };
+    for ([_]Case{
+        .{ .data = &.{"HTTP/1.1 400 Bad Request\r\n"}, .want = 400 },
+        .{ .header = "HTTP/1.1 ", .data = &.{"431 x\r\n"}, .want = 431 },
+        .{ .data = &.{"HTTP/1.1"}, .want = null },
+        .{ .data = &.{"a body with HTTP/1.1 400"}, .want = null },
+        .{ .data = &.{"HTTP/1.1 abc\r\n"}, .want = null },
+    }) |case| {
+        try testing.expectEqual(case.want, statusLine(.{ .socket_handle = 0, .header = case.header, .data = case.data }));
+    }
+}
+
+const Seen = struct {
+    records: [4]refused.Record = undefined,
+    len: usize = 0,
+
+    fn add(context: ?*anyopaque, r: refused.Record) void {
+        const self: *Seen = @ptrCast(@alignCast(context.?));
+        if (self.len < self.records.len) self.records[self.len] = r;
+        self.len += 1;
+    }
+};
+
+const Probe = struct {
+    guard_io: *GuardIo,
+
+    pub const RequestContext = access.Context;
+
+    fn handle(self: *Probe, _: *dusty.Request, res: *dusty.Response) !void {
+        defer self.guard_io.requestDone(res.conn.stream.socket.handle);
+        res.body = "pong\n";
+    }
+};
+
+/// Waits until the server has closed every connection, then writes what the guard has queued.
+fn settle(io: Io, guard: *conn_guard.Guard) !void {
+    var waited: u32 = 0;
+    while (guard.count != 0 and waited < 500) : (waited += 1) try io.sleep(.fromMilliseconds(10), .awake);
+    try testing.expectEqual(@as(u32, 0), guard.count);
+    guard.writeDeferred(io);
+}
+
+test "dusty's own refusals are recorded once; nothing a handler answers is" {
+    var guard = testGuard();
+    defer guard.deinit();
+    var seen: Seen = .{};
+    var refusals: refused.Log = .{ .sink = .{ .context = &seen, .recordFn = Seen.add } };
+    guard.refusals = &refusals;
+    var guard_io: GuardIo = .init(testing.allocator, .{});
+    defer guard_io.deinit();
+    guard_io.watch(&guard, &.{}, "X-Forwarded-For");
+    const io = guard_io.io();
+
+    var probe: Probe = .{ .guard_io = &guard_io };
+    var server = dusty.Server(Probe).init(testing.allocator, io, .{
+        .listeners = &.{.{ .address = .{ .ip = try Io.net.IpAddress.parse("127.0.0.1", 0) } }},
+        .timeout = .{ .request = null, .keepalive = null },
+        .max_connections = null,
+        // As `server.serve` has them, with fewer headers.
+        .request = .{ .max_header_count = 8, .max_body_size = 0, .keep_buffers_between_requests = false },
+    }, &probe);
+    defer server.deinit();
+    const middlewares = [_]dusty.Middleware(Probe){
+        try server.middleware(access.Middleware, .{ .io = io, .enabled = false, .guard_io = &guard_io }),
+    };
+    server.router.middlewares = &middlewares;
+    server.router.any("/", Probe.handle);
+    server.router.any("/*path", Probe.handle);
+    var running = try io.concurrent(dusty.Server(Probe).run, .{&server});
+    defer running.cancel(io) catch {};
+    try server.ready.wait(io);
+
+    const get = "GET /a HTTP/1.1\r\nHost: a\r\n";
+    const three = "X: 1\r\nX: 1\r\nX: 1\r\n";
+    const Case = struct { request: []const u8, want: ?refused.Reason = null, status: ?u16 = null };
+    for ([_]Case{
+        .{ .request = get ++ "\r\n" },
+        .{ .request = "GET /a HTTP/1.0\r\n\r\n" },
+        .{ .request = get ++ "\r\n" ++ get ++ "\r\n" },
+        .{ .request = "" },
+        .{ .request = "OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n" },
+        .{ .request = "NOT A REQUEST\r\n\r\n", .want = .invalid, .status = 400 },
+        .{ .request = get ++ three ++ three ++ three ++ "\r\n", .want = .invalid, .status = 431 },
+        .{ .request = get ++ "Expect: nothing\r\n\r\n", .want = .invalid, .status = 417 },
+        .{ .request = get ++ "\r\nNOT A REQUEST\r\n\r\n", .want = .invalid, .status = 400 },
+        .{ .request = "GET /a HTTP/1.1\r\nHos", .want = .incomplete },
+    }) |case| {
+        var client = try server.address.ip.connect(io, .{ .mode = .stream });
+        var write_buffer: [256]u8 = undefined;
+        var writer = client.writer(io, &write_buffer);
+        try writer.interface.writeAll(case.request);
+        try writer.interface.flush();
+        try client.shutdown(io, .send);
+        var read_buffer: [1024]u8 = undefined;
+        var reader = client.reader(io, &read_buffer);
+        _ = try reader.interface.discardRemaining();
+        client.close(io);
+        try settle(io, &guard);
+        errdefer std.debug.print("request: {s}\n", .{case.request});
+        try testing.expectEqual(@as(usize, if (case.want == null) 0 else 1), seen.len);
+        if (case.want) |want| {
+            try testing.expectEqual(want, seen.records[0].reason);
+            try testing.expectEqual(case.status, seen.records[0].status);
+        }
+        seen.len = 0;
+    }
+
+    // A body nobody reads, still being sent after the answer, while the server is hanging up.
+    {
+        var client = try server.address.ip.connect(io, .{ .mode = .stream });
+        var write_buffer: [256]u8 = undefined;
+        var writer = client.writer(io, &write_buffer);
+        try writer.interface.writeAll("POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n");
+        try writer.interface.flush();
+        var read_buffer: [1024]u8 = undefined;
+        var reader = client.reader(io, &read_buffer);
+        _ = try reader.interface.discardRemaining();
+        try writer.interface.writeAll("more");
+        try writer.interface.flush();
+        client.close(io);
+        try settle(io, &guard);
+        try testing.expectEqual(@as(usize, 0), seen.len);
+    }
+}
+
+test "a header still coming when the server stops is not one the peer gave up" {
+    var guard = testGuard();
+    defer guard.deinit();
+    var seen: Seen = .{};
+    var refusals: refused.Log = .{ .sink = .{ .context = &seen, .recordFn = Seen.add } };
+    guard.refusals = &refusals;
+    var guard_io: GuardIo = .init(testing.allocator, .{});
+    defer guard_io.deinit();
+    guard_io.watch(&guard, &.{}, "X-Forwarded-For");
+    const io = guard_io.io();
+
+    var probe: Probe = .{ .guard_io = &guard_io };
+    var server = dusty.Server(Probe).init(testing.allocator, io, .{
+        .listeners = &.{.{ .address = .{ .ip = try Io.net.IpAddress.parse("127.0.0.1", 0) } }},
+        .timeout = .{ .request = null, .keepalive = null },
+        .max_connections = null,
+    }, &probe);
+    defer server.deinit();
+    server.router.any("/*path", Probe.handle);
+    var running = try io.concurrent(dusty.Server(Probe).run, .{&server});
+    defer running.cancel(io) catch {};
+    try server.ready.wait(io);
+
+    var client = try server.address.ip.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    var write_buffer: [64]u8 = undefined;
+    var writer = client.writer(io, &write_buffer);
+    try writer.interface.writeAll("GET /a HTTP/1.1\r\nHos");
+    try writer.interface.flush();
+    // Until the server has the bytes and waits for the rest.
+    var waiting = false;
+    var waited: u32 = 0;
+    while (!waiting and waited < 500) : (waited += 1) {
+        try io.sleep(.fromMilliseconds(10), .awake);
+        guard.mutex.lockUncancelable(io);
+        defer guard.mutex.unlock(io);
+        const node = guard.list.first orelse continue;
+        const conn: *conn_guard.Conn = @fieldParentPtr("node", node);
+        waiting = conn.received and conn.waiting == .read;
+    }
+    try testing.expect(waiting);
+    running.cancel(io) catch {};
+    try settle(io, &guard);
+    try testing.expectEqual(@as(usize, 0), seen.len);
 }
