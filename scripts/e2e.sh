@@ -211,7 +211,6 @@ check "a name instead of an IP in LISTEN is refused for that reason" "1" "$(env 
 # ---- web UI (spec 2a) ----------------------------------------------------------------------------
 JAR="$WORK/ui-jar"
 hdrs() { curl -s -m 5 -D - -o /dev/null -H "$H" "$@" | tr -d '\r'; }
-token_of() { sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -1; }
 # ui_login jar email password [port [path prefix]] -> prints "<status> <location>"; the jar keeps the cookies
 ui_login() {
   rm -f "$1"
@@ -332,9 +331,12 @@ check_contains "search: lists the match" "one.png" "$S"
 check "search: leaves the others out" "0" "$(printf '%s' "$S" | grep -c 'two\.txt')"
 # The day the database stored (UTC, and the zone is still the default here).
 TODAY=$(sql "SELECT DATE(created_at) FROM uploads WHERE name='$P1'" | tail -1)
-CAL=$(page /u/uploads/calendar)
+# Counted on that day in the database: the three uploads may lie on both sides of midnight.
+N=$(sql "SELECT COUNT(*) FROM uploads WHERE user_id = 4 AND DATE(created_at) = '$TODAY'" | tail -1)
+[ "$N" = 1 ] && FILES="1 file" || FILES="$N files"
+CAL=$(page "/u/uploads/calendar?month=${TODAY%-*}")
 check_contains "calendar: today links to the search of today" "href=\"/u/uploads?from=$TODAY&amp;to=$TODAY\"" "$CAL"
-check_contains "calendar: counts today's uploads" ">3 files<" "$CAL"
+check_contains "calendar: counts today's uploads" ">$FILES<" "$CAL"
 check_contains "calendar: a picture waits for the script" "data-src=\"/u/uploads/$(sql "SELECT id FROM uploads WHERE name='$P1'" | tail -1)/thumbnail\"" "$CAL"
 check "calendar: the script is served" "200" "$(code /assets/calendar.js)"
 b=$(views_of "$P1")

@@ -93,6 +93,7 @@ pub fn group(rows: []const model.UploadRow, starts: []const i64, isPicture: *con
                 day.pictures[day.shown] = r.id;
                 day.shown += 1;
             }
+            break; // The days do not overlap.
         }
     }
     return days;
