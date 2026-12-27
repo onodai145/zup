@@ -7,6 +7,7 @@ const Io = std.Io;
 const Config = @import("config.zig").Config;
 const debounce_mod = @import("debounce.zig");
 const FakeDb = @import("fake_db.zig").FakeDb;
+const logging = @import("logging.zig");
 const password = @import("web/password.zig");
 const proxy = @import("proxy.zig");
 const server = @import("server.zig");
@@ -16,7 +17,10 @@ const upload_limit = @import("upload_limit.zig");
 const web = @import("web/ui.zig");
 
 /// dusty's debug lines hold the request's URL, and with it `?key=` (web framework spec, section 5).
-pub const std_options: std.Options = .{ .log_scope_levels = &.{.{ .scope = .dusty, .level = .info }} };
+pub const std_options: std.Options = .{
+    .log_scope_levels = &.{.{ .scope = .dusty, .level = .info }},
+    .logFn = logging.logFn,
+};
 
 pub fn main(init: std.process.Init) !void {
     var guard_io: GuardIo = .init(init.gpa, .{ .argv0 = .init(init.minimal.args), .environ = init.minimal.environ });

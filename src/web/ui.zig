@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const account_ui = @import("account_ui.zig");
 const admin_ui = @import("admin_ui.zig");
 const assets = @import("assets.zig");
+const audit = @import("../audit.zig");
 const captcha = @import("../captcha.zig");
 const clock = @import("../clock.zig");
 const Config = @import("../config.zig").Config;
@@ -125,6 +126,8 @@ pub const Response = struct {
     retry_after: ?[]const u8 = null,
     /// The page carries the widget of this provider: its CSP lets the provider in (3b spec, section 5.2).
     captcha: ?captcha.Provider = null,
+    /// Who the request was from, when a session said so: the `access` line's `user`.
+    user: ?u64 = null,
 
     /// The six fixed headers of `headers` and its six optional ones.
     pub const max_headers = 12;
@@ -163,7 +166,7 @@ pub const Response = struct {
 };
 
 /// A signed-in request on its way to a page under `/u`.
-pub const Viewer = struct { user: model.LoginUser, csrf: []const u8 };
+pub const Viewer = struct { user: model.LoginUser, csrf: []const u8, ip: []const u8 = "" };
 
 /// Who may see a page. `.admin` answers 404 to everyone else.
 const Access = enum { public, login, admin };
@@ -368,6 +371,8 @@ pub const State = struct {
     thumbs: ?*thumbnails.Service = null,
     /// The captcha of the registration and of the reset request (3b spec); null when it is off. main.zig sets it.
     captcha: ?*const captcha.Checker = null,
+    /// Where the audit records go (spec 2026-12-27-zup-access-log, section 4.1). Uploads use it too.
+    audit: audit.Sink = .{},
     io: Io,
     routes: Routes,
 
@@ -548,17 +553,26 @@ pub fn Ui(comptime Db: type) type {
             if (!admin) if (methodRefusal(row.methods, req.method)) |no| return no;
             const a = try self.authenticate(arena, req, call.now_ms);
             const user = a.user orelse return self.toLogin(arena, a, req.secure);
-            if (admin) {
+            // Whatever is answered from here on, refusals included, the session has told who asked.
+            var resp = try self.userRoute(row, call, user, a.session.?);
+            resp.user = user.id;
+            return resp;
+        }
+
+        /// The rest of `signedRoute`, for the account its session named.
+        fn userRoute(self: Self, row: Row, call: Call, user: model.LoginUser, s: session.Session) !Response {
+            const arena = call.arena;
+            const req = call.req;
+            if (row.access == .admin) {
                 if (!user.isPrivileged()) return self.notFound(arena);
                 if (methodRefusal(row.methods, req.method)) |no| return no;
             }
-            const s = a.session.?;
             if (req.method == .POST) {
                 if (!csrf.originOk(req.origin, req.host)) return self.forbidden(arena, .{}, req.secure);
                 if (!csrf.tokenMatches(&s.csrf, try forms.field(arena, req.body, "csrf"))) return self.forbidden(arena, .{}, req.secure);
             }
             var signed_call = call;
-            signed_call.viewer = .{ .user = user, .csrf = try arena.dupe(u8, &s.csrf) };
+            signed_call.viewer = .{ .user = user, .csrf = try arena.dupe(u8, &s.csrf), .ip = req.client_ip };
             return self.answer(signed_call);
         }
 
@@ -719,7 +733,11 @@ pub fn Ui(comptime Db: type) type {
         /// account page instead.
         pub fn visitorPage(self: Self, arena: Allocator, req: Request, now_ms: i64) !Entry {
             const a = try self.authenticate(arena, req, now_ms);
-            if (a.user != null) return .{ .answer = try self.redirect(arena, .see_other, "/") };
+            if (a.user) |u| {
+                var r = try self.redirect(arena, .see_other, "/");
+                r.user = u.id;
+                return .{ .answer = r };
+            }
 
             // The form's token comes from a cookie of its own and the server keeps nothing, so
             // opening this page any number of times cannot get in anybody's way (spec section 17).
@@ -741,7 +759,11 @@ pub fn Ui(comptime Db: type) type {
         /// The post of such a form: `Origin` and the token are checked before anything is read.
         pub fn visitorPost(self: Self, arena: Allocator, req: Request, now_ms: i64) !Entry {
             const a = try self.authenticate(arena, req, now_ms);
-            if (a.user != null) return .{ .answer = try self.redirect(arena, .see_other, "/") };
+            if (a.user) |u| {
+                var r = try self.redirect(arena, .see_other, "/");
+                r.user = u.id;
+                return .{ .answer = r };
+            }
             if (!csrf.originOk(req.origin, req.host)) return .{ .answer = try self.forbidden(arena, a, req.secure) };
             const value = loginCookie(req) orelse return .{ .answer = try self.forbidden(arena, a, req.secure) };
             const token = csrf.loginToken(&self.state.login_key, &value);
@@ -782,6 +804,17 @@ pub fn Ui(comptime Db: type) type {
             return r;
         }
 
+        fn loginFailed(self: Self, req: Request, reason: audit.Reason, user: ?u64) void {
+            self.state.audit.record(.{ .event = .login_failed, .reason = reason, .user = user, .ip = req.client_ip });
+        }
+
+        /// The audit reason for what `refusal` said.
+        fn reasonOf(why: []const u8) audit.Reason {
+            if (std.mem.eql(u8, why, msg_not_confirmed)) return .not_confirmed;
+            if (std.mem.eql(u8, why, msg_not_activated)) return .not_approved;
+            return .banned;
+        }
+
         fn loginSubmit(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
             const v = switch (try self.visitorPost(arena, req, now_ms)) {
                 .answer => |r| return r,
@@ -794,10 +827,14 @@ pub fn Ui(comptime Db: type) type {
             // First what the source may send at all: it never reaches the database, the password
             // check or the table below (spec section 18).
             const source = throttle.sourceKey(req.client_ip);
-            if (self.state.sources.tryAcquire(self.io, now_ms, source)) |seconds| return self.tooMany(arena, &token, email, seconds);
+            if (self.state.sources.tryAcquire(self.io, now_ms, source)) |seconds| {
+                self.loginFailed(req, .rate_limited, null);
+                return self.tooMany(arena, &token, email, seconds);
+            }
             // Then a place in the line for the password check. Waiting has an end: a flood from
             // many sources is turned away instead of piling up.
             if (!self.state.takePlace()) {
+                self.loginFailed(req, .busy, null);
                 var r = try self.loginAgain(arena, &token, email, .service_unavailable, msg_busy);
                 r.retry_after = "5";
                 return r;
@@ -806,7 +843,10 @@ pub fn Ui(comptime Db: type) type {
             const key = throttle.keyFor(email, &source);
             // The attempt is counted here, before the password is checked: attempts still in flight
             // count against the limit too.
-            if (self.state.throttle.tryAcquire(self.io, now_ms, key)) |seconds| return self.tooMany(arena, &token, email, seconds);
+            if (self.state.throttle.tryAcquire(self.io, now_ms, key)) |seconds| {
+                self.loginFailed(req, .rate_limited, null);
+                return self.tooMany(arena, &token, email, seconds);
+            }
 
             const found: ?model.LoginUser = if (email.len == 0 or email.len > max_email_len or pw.len > max_password_len)
                 null
@@ -821,11 +861,15 @@ pub fn Ui(comptime Db: type) type {
             if (!usable) _ = self.state.dummy_verifies.fetchAdd(1, .monotonic);
             const stored_hash: []const u8 = if (usable) found.?.password else &self.state.dummy_hash;
             const matched = self.checkPassword(stored_hash, pw) and usable;
-            if (!matched) return self.loginAgain(arena, &token, email, .unauthorized, msg_bad_credentials);
+            if (!matched) {
+                self.loginFailed(req, .bad_credentials, if (found) |u| u.id else null);
+                return self.loginAgain(arena, &token, email, .unauthorized, msg_bad_credentials);
+            }
             const user = found.?;
             // Only now, with the right password in hand, is the state of the account told.
             if (self.refusal(user)) |why| {
                 self.state.throttle.release(self.io, key); // not a guess at the password
+                self.loginFailed(req, reasonOf(why), user.id);
                 return self.loginAgain(arena, &token, email, .forbidden, why);
             }
 
@@ -846,17 +890,19 @@ pub fn Ui(comptime Db: type) type {
             }
 
             self.state.throttle.succeed(self.io, key);
-            return self.signIn(arena, req, now_ms, v.sid, user.id, stored);
+            return self.signIn(arena, req, now_ms, v.sid, user.id, stored, .password);
         }
 
         /// A new session for `user_id`, whose stored hash is `stored`, and the way to the account
         /// page. `old` is the id the browser held before: a new one at every sign-in (session
         /// fixation), and the old one is gone.
-        pub fn signIn(self: Self, arena: Allocator, req: Request, now_ms: i64, old: ?[]const u8, user_id: u64, stored: []const u8) !Response {
+        pub fn signIn(self: Self, arena: Allocator, req: Request, now_ms: i64, old: ?[]const u8, user_id: u64, stored: []const u8, via: audit.Via) !Response {
             if (old) |sid| self.state.sessions.destroy(self.io, sid);
             const created = try self.state.sessions.create(self.io, now_ms, user_id, password.fingerprint(stored));
+            self.state.audit.record(.{ .event = .login, .via = via, .user = user_id, .ip = req.client_ip });
             var r = try self.redirect(arena, .see_other, "/");
             r.set_cookie = try newCookie(arena, cookieName(req.secure), &created.id, req.secure);
+            r.user = user_id;
             return r;
         }
 
@@ -886,11 +932,16 @@ pub fn Ui(comptime Db: type) type {
         fn logout(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
             const sid = forms.cookie(req.cookie, cookieName(req.secure)) orelse return self.toLogin(arena, .{}, req.secure);
             const s = self.state.sessions.lookup(self.io, now_ms, sid, false) orelse return self.toLogin(arena, .{ .stale_cookie = true }, req.secure);
-            if (!csrf.originOk(req.origin, req.host)) return self.forbidden(arena, .{}, req.secure);
-            if (!csrf.tokenMatches(&s.csrf, try forms.field(arena, req.body, "csrf"))) return self.forbidden(arena, .{}, req.secure);
+            if (!csrf.originOk(req.origin, req.host) or !csrf.tokenMatches(&s.csrf, try forms.field(arena, req.body, "csrf"))) {
+                var no = try self.forbidden(arena, .{}, req.secure);
+                no.user = s.user_id;
+                return no;
+            }
             self.state.sessions.destroy(self.io, sid);
+            self.state.audit.record(.{ .event = .logout, .user = s.user_id, .ip = req.client_ip });
             var r = try self.redirect(arena, .see_other, "/login?msg=loggedout");
             r.set_cookie = clearCookie(req.secure);
+            r.user = s.user_id;
             return r;
         }
 
@@ -1180,8 +1231,10 @@ test "five failures lock the key: 429 with Retry-After, even for the right passw
         const r = try fx.post("/login", try fx.form(page.token, "me%40example.com", "bad"), page.cookie, t0 + 1000);
         try testing.expectEqual(http.Status.unauthorized, r.status);
     }
+    _ = try fx.takeAudit();
     const locked = try fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0 + 2000);
     try testing.expectEqual(http.Status.too_many_requests, locked.status);
+    try testing.expectEqualStrings("level=warn scope=audit event=login_failed reason=rate_limited ip=203.0.113.5\n", try fx.takeAudit());
     try testing.expectEqualStrings("59", locked.retry_after.?);
     try testing.expect(has(locked.body, "Please try again in 59 seconds."));
     try testing.expect(locked.set_cookie == null);
@@ -1199,6 +1252,7 @@ test "one source may post only LOGIN_RATE_LIMIT times a window, successes includ
     fx.cfg.login_rate_limit = 3;
     fx.state.deinit();
     fx.state = try State.init(testing.allocator, testing.io, &fx.cfg);
+    fx.state.audit = fx.trail.sink();
     const page = try fx.loginPage("/login", t0);
     const good = try fx.form(page.token, "me%40example.com", "correct+horse");
     const bad = try fx.form(page.token, "me%40example.com", "wrong");
@@ -1348,6 +1402,7 @@ test "the login form has no expiry of its own, and ends with the process" {
     // a restart makes a new key: the open form is refused, a reload of the page works
     fx.state.deinit();
     fx.state = try State.init(testing.allocator, testing.io, &fx.cfg);
+    fx.state.audit = fx.trail.sink();
     try testing.expectEqual(http.Status.forbidden, (try fx.post("/login", good, page.cookie, t0 + 7 * day)).status);
     const reloaded = try fx.get("/login", page.cookie, t0 + 7 * day);
     const again = try fx.form(tokenIn(reloaded.body), "me%40example.com", "correct+horse");
@@ -1849,4 +1904,96 @@ test "paths are taken as written: a doubled or trailing slash, or a percent sign
     for ([_][]const u8{ "//login", "/login/", "/%6Cogin", "/u/uploads/", "/u//uploads", "/u/uploads/a%2Fb/delete", "/assets//pico.min.css" }) |path| {
         try testing.expectEqual(http.Status.not_found, (try fx.get(path, null, t0)).status);
     }
+}
+
+test "a response names the signed-in user, for the access line" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try testing.expect((try fx.get("/login", null, t0)).user == null);
+    const page = try fx.loginPage("/login", t0);
+    const bad = try fx.post("/login", try fx.form(page.token, "me%40example.com", "wrong"), page.cookie, t0);
+    try testing.expect(bad.user == null);
+    const good = try fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0);
+    try testing.expectEqual(@as(?u64, 7), good.user);
+    const me = cookiePair(good.set_cookie.?);
+    try testing.expectEqual(@as(?u64, 7), (try fx.get("/", me, t0)).user);
+    try testing.expectEqual(@as(?u64, 7), (try fx.get("/login", me, t0)).user);
+    const out = try fx.signedPost("/logout", me, "", t0);
+    try testing.expectEqual(@as(?u64, 7), out.user);
+}
+
+test "a refused request of a signed-in user names them too" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try fx.addAccount(2, "boss", "boss@example.com", true);
+    const me = try fx.signIn(t0);
+    const token = try fx.csrfOf(me, t0);
+    const good = try std.fmt.allocPrint(fx.arena(), "csrf={s}", .{token});
+
+    // Not an admin: the pages under /a are not there.
+    const hidden = try fx.get("/a/users", me, t0);
+    try testing.expectEqual(http.Status.not_found, hidden.status);
+    try testing.expectEqual(@as(?u64, 7), hidden.user);
+    // An admin, with a method the page does not take.
+    const boss = try fx.signInAs("boss%40example.com", t0);
+    const method = try fx.get("/a/users/7/ban", boss, t0);
+    try testing.expectEqual(http.Status.method_not_allowed, method.status);
+    try testing.expectEqual(@as(?u64, 2), method.user);
+
+    // A wrong token, then another origin with the right one. Logout looks up the session itself.
+    for ([_][]const u8{ "/u/resetkey", "/logout" }) |path| {
+        const bad = try fx.post(path, "csrf=nope", me, t0 + 1);
+        try testing.expectEqual(http.Status.forbidden, bad.status);
+        try testing.expectEqual(@as(?u64, 7), bad.user);
+        const foreign = try fx.call(.{ .method = .POST, .path = path, .host = host, .cookie = me, .body = good, .client_ip = "1.2.3.4", .origin = "https://evil.example" }, t0 + 2);
+        try testing.expectEqual(http.Status.forbidden, foreign.status);
+        try testing.expectEqual(@as(?u64, 7), foreign.user);
+    }
+}
+
+test "sign-in, sign-out and refused sign-ins are recorded, without what was typed" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const page = try fx.loginPage("/login", t0);
+    _ = try fx.post("/login", try fx.form(page.token, "me%40example.com", "wrong"), page.cookie, t0);
+    try testing.expectEqualStrings("level=warn scope=audit event=login_failed reason=bad_credentials user=7 ip=203.0.113.5\n", try fx.takeAudit());
+    _ = try fx.post("/login", try fx.form(page.token, "nobody%40example.com", "wrong"), page.cookie, t0);
+    try testing.expectEqualStrings("level=warn scope=audit event=login_failed reason=bad_credentials ip=203.0.113.5\n", try fx.takeAudit());
+    const me = try fx.signIn(t0);
+    try testing.expectEqualStrings("level=info scope=audit event=login via=password user=7 ip=203.0.113.5\n", try fx.takeAudit());
+    _ = try fx.signedPost("/logout", me, "", t0);
+    try testing.expectEqualStrings("level=info scope=audit event=logout user=7 ip=203.0.113.5\n", try fx.takeAudit());
+}
+
+test "a refused account and a full limit say why" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const page = try fx.loginPage("/login", t0);
+    const good = try fx.form(page.token, "me%40example.com", "correct+horse");
+    const states = [_]struct { confirmed: bool, enabled: bool, banned: bool, reason: []const u8 }{
+        .{ .confirmed = false, .enabled = true, .banned = false, .reason = "not_confirmed" },
+        .{ .confirmed = true, .enabled = false, .banned = false, .reason = "not_approved" },
+        .{ .confirmed = true, .enabled = true, .banned = true, .reason = "banned" },
+    };
+    for (states) |s| {
+        fx.db.logins.items[0].confirmed = s.confirmed;
+        fx.db.logins.items[0].enabled = s.enabled;
+        fx.db.logins.items[0].banned = s.banned;
+        _ = try fx.post("/login", good, page.cookie, t0);
+        const want = try std.fmt.allocPrint(fx.arena(), "level=warn scope=audit event=login_failed reason={s} user=7 ip=203.0.113.5\n", .{s.reason});
+        try testing.expectEqualStrings(want, try fx.takeAudit());
+    }
+    // The limit is reached before anybody is looked up: no user. (This source has its entry already,
+    // so a limit of 0 refuses it.)
+    fx.state.sources.max = 0;
+    _ = try fx.post("/login", good, page.cookie, t0);
+    try testing.expectEqualStrings("level=warn scope=audit event=login_failed reason=rate_limited ip=203.0.113.5\n", try fx.takeAudit());
+    fx.state.sources.max = 100;
+    fx.state.max_places = 0;
+    _ = try fx.post("/login", good, page.cookie, t0);
+    try testing.expectEqualStrings("level=warn scope=audit event=login_failed reason=busy ip=203.0.113.5\n", try fx.takeAudit());
 }

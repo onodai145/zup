@@ -271,7 +271,7 @@ pub const Checker = struct {
     pub fn check(self: *const Checker, arena: Allocator, token: ?[]const u8, client_ip: []const u8) Verdict {
         const t = token orelse "";
         if (t.len == 0 or t.len > max_token_len) {
-            log.warn("captcha: a post without a usable token from {f}", .{std.zig.fmtString(client_ip)});
+            log.debug("captcha: a post without a usable token from {f}", .{std.zig.fmtString(client_ip)});
             return .rejected;
         }
         const body = requestBody(arena, self.settings, t, client_ip) catch return .unavailable;

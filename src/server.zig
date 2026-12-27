@@ -5,6 +5,8 @@ const std = @import("std");
 const Io = std.Io;
 const http = std.http;
 const dusty = @import("dusty");
+const access = @import("access.zig");
+const audit = @import("audit.zig");
 const clock = @import("clock.zig");
 const conn_guard = @import("conn_guard.zig");
 const Config = @import("config.zig").Config;
@@ -47,6 +49,9 @@ pub fn App(comptime Db: type) type {
         warned_untrusted_forwarding: std.atomic.Value(bool) = .init(false),
         warned_unnamed_client: std.atomic.Value(bool) = .init(false),
 
+        /// What dusty keeps for one request, for the `access` line.
+        pub const RequestContext = access.Context;
+
         /// Serves `address` until cancelled. `announce` is logged once the socket listens.
         /// `guard_io.watch` comes first.
         pub fn serve(self: *Self, address: Io.net.IpAddress, announce: []const u8) !void {
@@ -66,6 +71,11 @@ pub fn App(comptime Db: type) type {
                 .request = .{ .decompress = false, .max_header_count = max_header_count, .max_body_size = 0, .keep_buffers_between_requests = false },
             }, self);
             defer server.deinit();
+            // Before the routes: a route takes the router's middlewares when it is added.
+            const middlewares = [_]dusty.Middleware(Self){
+                try server.middleware(access.Middleware, .{ .io = self.io, .enabled = self.cfg.access_log }),
+            };
+            server.router.middlewares = &middlewares;
             // Every method and every path: the routing is `route`.
             server.router.any("/", handler);
             server.router.any("/*path", handler);
@@ -102,8 +112,9 @@ pub fn App(comptime Db: type) type {
         }
 
         fn route(self: *Self, req: *dusty.Request, res: *dusty.Response, socket: Io.net.Socket.Handle) !void {
-            const method = methodOf(req.method) orelse return refuse(res, .bad_request, "Bad Request\n");
             const headers = try self.copyHeaders(res.arena, req, res.conn.stream.socket.address);
+            req.ctx(Self).ip = headers.client_ip;
+            const method = methodOf(req.method) orelse return refuse(res, .bad_request, "Bad Request\n");
             // The path as it was sent: `req.path` is decoded.
             const q = std.mem.indexOfScalar(u8, req.url, '?');
             const path = if (q) |i| req.url[0..i] else req.url;
@@ -234,6 +245,7 @@ pub fn App(comptime Db: type) type {
             };
             var hbuf: [ui.Response.max_headers]http.Header = undefined;
             for (resp.headers(&hbuf)) |hd| try addHeader(res, hd.name, hd.value);
+            req.ctx(Self).user = resp.user;
             res.status = statusOf(resp.status);
             res.body = resp.body;
         }
@@ -248,6 +260,7 @@ pub fn App(comptime Db: type) type {
             const source = switch (self.uploads.begin(self.io, now_ms, headers.client_ip)) {
                 .ok => |key| key,
                 .retry_after => |seconds| {
+                    self.ui.audit.record(.{ .event = .upload_refused, .reason = .rate_limited, .ip = headers.client_ip });
                     try addHeader(res, "retry-after", try std.fmt.allocPrint(arena, "{d}", .{seconds}));
                     return reply(res, .too_many_requests, try json.errorArray(arena, "Too Many Requests"));
                 },
@@ -295,6 +308,8 @@ pub fn App(comptime Db: type) type {
                 break :blk upload.Reply{ .status = 500, .body = try json.errorArray(arena, "Internal Server Error") };
             };
             status = result.status;
+            req.ctx(Self).user = result.user;
+            if (audit.ofUpload(result.user, result.refused, result.file, headers.client_ip)) |r| self.ui.audit.record(r);
             reply(res, @fromBackingInt(@intCast(result.status)), result.body);
         }
 

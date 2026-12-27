@@ -4,9 +4,11 @@ const std = @import("std");
 const http = std.http;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
+const audit = @import("../audit.zig");
 const captcha = @import("../captcha.zig");
 const Config = @import("../config.zig").Config;
 const FakeDb = @import("../fake_db.zig").FakeDb;
+const logging = @import("../logging.zig");
 const outbox = @import("../mail/outbox.zig");
 const Recorder = @import("../mail/recorder.zig").Recorder;
 const password = @import("password.zig");
@@ -17,6 +19,21 @@ const ui = @import("ui.zig");
 pub const t0: i64 = 1_800_000_000_000;
 pub const host = "files.example.com";
 
+/// Keeps the audit records of a test as their logfmt lines.
+pub const Trail = struct {
+    out: std.Io.Writer.Allocating,
+
+    pub fn sink(self: *Trail) audit.Sink {
+        return .{ .context = self, .recordFn = take };
+    }
+
+    fn take(context: ?*anyopaque, r: audit.Record) void {
+        const self: *Trail = @ptrCast(@alignCast(context.?));
+        var buf: [audit.max_fields]logging.Field = undefined;
+        logging.writeRecord(&self.out.writer, .logfmt, 0, r.event.level(), "audit", audit.fields(r, &buf)) catch unreachable;
+    }
+};
+
 /// A user "me@example.com" (id 7, password "correct horse") behind the handler, at bcrypt cost 4.
 pub const Fx = struct {
     arena_state: std.heap.ArenaAllocator,
@@ -26,6 +43,8 @@ pub const Fx = struct {
     hash: password.Hash,
     /// STORAGE_PATH of this test.
     tmp: testing.TmpDir,
+    /// The audit records `state` has made.
+    trail: Trail,
 
     pub fn setup(self: *Fx, base: []const u8) !void {
         self.arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -52,6 +71,8 @@ pub const Fx = struct {
             .password_hash_rounds = 4,
         };
         self.state = try ui.State.init(testing.allocator, testing.io, &self.cfg);
+        self.trail = .{ .out = .init(testing.allocator) };
+        self.state.audit = self.trail.sink();
         self.hash = try password.hash(testing.io, "correct horse", 4);
         try self.db.addLogin(.{ .id = 7, .name = "me", .email = "me@example.com", .apikey = "APIKEY7", .password = &self.hash });
     }
@@ -60,11 +81,19 @@ pub const Fx = struct {
         self.state.deinit();
         self.db.deinit();
         self.tmp.cleanup();
+        self.trail.out.deinit();
         self.arena_state.deinit();
     }
 
     pub fn arena(self: *Fx) Allocator {
         return self.arena_state.allocator();
+    }
+
+    /// The audit records since the last call, each line without its time.
+    pub fn takeAudit(self: *Fx) ![]const u8 {
+        const out = try std.mem.replaceOwned(u8, self.arena(), self.trail.out.written(), "time=1970-01-01T00:00:00.000Z ", "");
+        self.trail.out.clearRetainingCapacity();
+        return out;
     }
 
     pub fn call(self: *Fx, req: ui.Request, now_ms: i64) !ui.Response {

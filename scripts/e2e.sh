@@ -4,6 +4,9 @@
 #   zig build --release=safe && scripts/e2e.sh   (the production build mode; needs libmariadb and its
 #                                                  auth plugins, see docs/ops.md)
 set -u
+# The checks read the log: pin its form, whatever the caller's environment says. The JSON and the
+# ACCESS_LOG=false instances set their own.
+export LOG_FORMAT=logfmt ACCESS_LOG=true
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/lib.sh"
 BIN="${ZUP_BIN:-$HERE/../zig-out/bin/zup}"
@@ -380,7 +383,7 @@ check "delete: ... and still there" "200" "$(public old.txt)"
 # A row whose name zup does not open: the row goes, the file cannot be found by it, and that is logged.
 sql "INSERT INTO uploads (user_id,hash,name,size,original_name,original_hash) VALUES (4,'h','bad\\nname.txt',1,'x','xh');" >/dev/null
 check "delete all" "303 /u/uploads?done=deleted_all" "$(upost /u/uploads/delete)"
-check "delete all: a file left behind is logged, on one line" "1" "$(grep -c 'left the file of a deleted upload: user 4, name "bad\\nname.txt"' "$WORK/server.log")"
+check "delete all: a file left behind is logged, on one line" "1" "$(grep -c -F 'left the file of a deleted upload: user 4, name \"bad\nname.txt\"' "$WORK/server.log")"
 check "delete all: no rows left" "0" "$(sql "SELECT COUNT(*) FROM uploads WHERE user_id = 4" | tail -1)"
 check "delete all: files and PHP's thumbnail are gone" "0" "$(ls "$ST/uploads/$(dir_of "$P1")/$P1" "$ST/uploads/$(dir_of "$P3")/$P3" "$ST/thumbnails/$(dir_of "$P3")/$P3" 2>/dev/null | wc -l | tr -d ' ')"
 check "delete all: others keep theirs" "200" "$(public old.txt)"
@@ -498,11 +501,11 @@ check "admin: a press on a row that is already gone is a 404" "404 " "$(apost /a
 check "admin: ... and clears what was left" "no no" "$([ -e "$ST/uploads/$(md5 7)" ] && echo yes || echo no) $([ -e "$ST/thumbnails/$(md5 7)" ] && echo yes || echo no)"
 
 # The name has a line break: each line of the log still carries it whole.
-check "admin: the ban is logged once" "1" "$(grep -c 'admin 5 banned user 6 "go\\nne"' "$WORK/server.log")"
-check "admin: the unban is logged" "1" "$(grep -c 'admin 5 unbanned user 6 "go\\nne"' "$WORK/server.log")"
-check "admin: the upload deletion is logged" "1" "$(grep -c "admin 5 deleted the upload $G2 of user 6" "$WORK/server.log")"
-check "admin: the user deletion is logged" "1" "$(grep -c 'admin 5 deleted user 6 "go\\nne"' "$WORK/server.log")"
-check "admin: refusals are logged" "3" "$(grep -c 'refused an admin action: by user 5' "$WORK/server.log")"
+check "admin: the ban is logged once" "1" "$(grep -c -E ' event=user_banned user=5 ip=[^ ]+ target=6 target_name="go\\nne"' "$WORK/server.log")"
+check "admin: the unban is logged" "1" "$(grep -c -E ' event=user_unbanned user=5 ip=[^ ]+ target=6 target_name="go\\nne"' "$WORK/server.log")"
+check "admin: the upload deletion is logged" "1" "$(grep -c -E " event=upload_deleted user=5 ip=[^ ]+ target=6 target_name=\"go\\\\nne\" file=$G2" "$WORK/server.log")"
+check "admin: the user deletion is logged" "1" "$(grep -c -E ' event=user_deleted user=5 ip=[^ ]+ target=6 target_name="go\\nne"' "$WORK/server.log")"
+check "admin: refusals are logged" "3" "$(grep -c ' event=admin_refused user=5 ' "$WORK/server.log")"
 check "admin: a row that was already gone is logged" "1" "$(grep -c 'admin 5: user 7 was already gone' "$WORK/server.log")"
 check "admin: no address in the log" "0" "$(grep -c 'gone@example.com\|adm@example.com' "$WORK/server.log")"
 
@@ -560,8 +563,8 @@ if "$HERE/test-mail.sh" running; then
   check "reset: the old password fails" "401 " "$(ui_login "$WORK/reset-jar" mailer@example.com 'correct horse' 18088 /z)"
   check "reset: the new one signs in" "303 /z/" "$(ui_login "$WORK/reset-jar" mailer@example.com 'battery staple' 18088 /z)"
   check "reset: the link works once" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$R/password/reset/$RTOKEN")"
-  check "reset: the request is logged" "1" "$(grep -c 'password reset: link requested for user 90' "$WORK/server-18088.log")"
-  check "reset: the reset is logged" "1" "$(grep -c 'password reset: user 90 set a new password' "$WORK/server-18088.log")"
+  check "reset: the request is logged" "1" "$(grep -c ' event=password_reset_requested user=90 ' "$WORK/server-18088.log")"
+  check "reset: the reset is logged" "1" "$(grep -c ' event=password_reset user=90 ' "$WORK/server-18088.log")"
   check "reset: neither the token nor an address is in the log" "0" "$(grep -c -e "$RTOKEN" -e 'mailer@example.com' -e 'nobody@example.com' "$WORK/server-18088.log")"
   stop_extra
   check "reset: without the mail settings the page is not there" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/password/email")"
@@ -643,10 +646,10 @@ if "$HERE/test-mail.sh" running; then
   check_contains "reject: with the IRC line" "come by #zup on irc.example.com" "$(printf '%s' "$MAILJ" | jq -r '.Text')"
   check "reject: a second press is 404" "404" "$(curl -s -m 20 -b "$AJ" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "csrf=$ATK" "$G/a/users/9091/reject")"
   # the logs: ids, never an address, a code or a password
-  check "log: the account is logged" "1" "$(grep -c "register: user $GNEW created" "$WORK/server-18089.log")"
-  check "log: the confirmation is logged" "1" "$(grep -c "register: user $GNEW confirmed" "$WORK/server-18089.log")"
-  check "log: the approval and the rejection are logged" "2" "$(grep -c -e "admin 5: accepted user $GNEW" -e 'admin 5: rejected user 9091' "$WORK/server-18089.log")"
-  check "log: the refused posts are logged, with the source only" "yes" "$([ "$(grep -c -e 'register: the honeypot was filled in by' -e 'register: a form that was' "$WORK/server-18089.log")" -ge 2 ] && echo yes || echo no)"
+  check "log: the account is logged" "1" "$(grep -c " event=register user=$GNEW " "$WORK/server-18089.log")"
+  check "log: the confirmation is logged" "1" "$(grep -c " event=register_confirmed user=$GNEW " "$WORK/server-18089.log")"
+  check "log: the approval and the rejection are logged" "2" "$(grep -c -E " event=user_accepted user=5 ip=[^ ]+ target=$GNEW | event=user_rejected user=5 ip=[^ ]+ target=9091 " "$WORK/server-18089.log")"
+  check "log: the refused posts are logged, with the source only" "yes" "$([ "$(grep -c -E ' event=register_refused reason=(honeypot|form) ip=' "$WORK/server-18089.log")" -ge 2 ] && echo yes || echo no)"
   check "log: no address, code or password" "0" "$(grep -c -e 'newbie@example.com' -e 'nope@example.com' -e "$GCODE" -e 'battery staple' "$WORK/server-18089.log")"
   # more than five posts from one source in a minute: one of them is limited
   GLIM=0
@@ -732,6 +735,85 @@ else
   echo "skip - mail: the test mail servers are not running (scripts/test-mail.sh start)"
 fi
 
+# ---- the log (spec 2026-12-27-zup-access-log) -------------------------------------------------------
+lines() { wc -l < "$WORK/server.log" | tr -d ' '; }
+in_log() { grep -c -E "$1" "$WORK/server.log"; }
+# A line is written after its response is sent: these wait for it (up to 30 s) instead of guessing how long that
+# takes. They only wait; the check after them fails if the line never came.
+wait_log() { # pattern, how many lines must match it
+  i=0
+  while [ "$(in_log "$1")" -lt "$2" ] && [ "$i" -lt 300 ]; do i=$((i + 1)); sleep 0.1; done
+}
+wait_lines() { # how many lines the log must have
+  i=0
+  while [ "$(lines)" -lt "$1" ] && [ "$i" -lt 300 ]; do i=$((i + 1)); sleep 0.1; done
+}
+settle() { # until the log stays the same for 1 s: what earlier requests still had to write is in it
+  i=0 quiet=0 last=$(lines)
+  while [ "$quiet" -lt 10 ] && [ "$i" -lt 300 ]; do
+    sleep 0.1
+    i=$((i + 1)) n=$(lines)
+    if [ "$n" = "$last" ]; then quiet=$((quiet + 1)); else quiet=0 last=$n; fi
+  done
+}
+settle
+before=$(lines)
+curl -s -m 5 -o /dev/null -H "$H" -A "$(printf 'x" user=1 \\ a=b \200\377')" "$U/log-ua"
+wait_lines $((before + 1))
+settle
+check "log: a forged user agent adds one line" "1" "$(($(lines) - before))"
+check "log: and stays one field" "1" "$(grep -c -F "$(printf 'ua="x\\" user=1 \\\\ a=b \357\277\275\357\277\275"')" "$WORK/server.log")"
+
+before=$(lines)
+curl -s -m 5 -o /dev/null -H "$H" "$U/%0A/password/reset/sekrit-token-123"
+wait_lines $((before + 1))
+settle
+check "log: a path with a newline in it adds one line" "1" "$(($(lines) - before))"
+check "log: with the token hidden" "1" "$(grep -c -F 'path="/\n/password/reset/-"' "$WORK/server.log")"
+
+printf '0123456789\n' > "$WORK/logged"
+R=$(curl -s -m 10 -A zup-e2e-log-upload -F key=E2EKEY -F "file=@$WORK/logged;filename=logged.txt" "$U/api/upload")
+LOGGED=$(json_name "$R")
+curl -s -m 5 -o /dev/null -I -H "$H" "$U/$LOGGED"
+curl -s -m 5 -o /dev/null -H "$H" -H 'Range: bytes=0-3' "$U/$LOGGED"
+wait_log " method=HEAD path=/$LOGGED " 1
+wait_log " method=GET path=/$LOGGED " 1
+wait_log " user=1 method=POST path=/api/upload .* ua=zup-e2e-log-upload\$" 1
+check "log: HEAD counts no body" "yes" "$(grep -q -E " method=HEAD path=/$LOGGED status=200 bytes=0 " "$WORK/server.log" && echo yes || echo no)"
+check "log: a range counts its own length" "yes" "$(grep -q -E " method=GET path=/$LOGGED status=206 bytes=4 " "$WORK/server.log" && echo yes || echo no)"
+
+check "log: the upload is recorded, with its user and file" "1" "$(in_log " level=info scope=audit event=upload user=1 ip=127\.0\.0\.1 file=$LOGGED\$")"
+check "log: the access line of an API upload names the user" "1" "$(in_log " scope=access ip=127\.0\.0\.1 user=1 method=POST path=/api/upload status=201 .* ua=zup-e2e-log-upload\$")"
+# A wrong key, in the query string: refused and recorded, and the key is in no line.
+REFUSED=' level=warn scope=audit event=upload_refused reason=invalid_api_key ip=127\.0\.0\.1$'
+before=$(in_log "$REFUSED")
+curl -s -m 10 -o /dev/null -F "file=@$WORK/logged;filename=logged.txt" "$U/api/upload?key=E2EWRONGKEY"
+wait_log "$REFUSED" $((before + 1))
+check "log: a wrong key is recorded with its reason" "1" "$(($(in_log "$REFUSED") - before))"
+
+start_extra 18096 LOG_FORMAT=json
+J="http://127.0.0.1:18096"
+seq 1 40 | xargs -P 20 -I{} curl -s -m 120 -o /dev/null -w '%{http_code}\n' -A 'x" y={}' -F key=E2EKEY -F "file=@$WORK/rand.bin;filename=j{}.bin" "$J/api/upload?key=E2EKEY" > "$WORK/json-codes"
+check "log: 40 uploads at once, all answered 201" "40" "$(grep -c '^201$' "$WORK/json-codes")"
+# A line is written after its response is sent, so wait for the 40 of them before the instance is stopped; give
+# up after 30 s and let the check below fail.
+json_access() { jq -R -c 'fromjson? | select(.scope == "access" and .path == "/api/upload")' "$WORK/server-18096.log" 2>/dev/null | wc -l | tr -d ' '; }
+i=0
+while [ "$(json_access)" -lt 40 ] && [ "$i" -lt 300 ]; do i=$((i + 1)); sleep 0.1; done
+stop_extra
+check "log: every JSON line parses" "ok" "$(jq -n -R -e '[inputs | fromjson | type == "object"] | length > 0 and all' "$WORK/server-18096.log" >/dev/null 2>&1 && echo ok || echo bad)"
+check "log: 40 uploads at once, 40 access lines" "40" "$(json_access)"
+check "log: the JSON has no API key" "0" "$(grep -c 'E2EKEY' "$WORK/server-18096.log")"
+
+start_extra 18097 ACCESS_LOG=false
+printf 'quiet' > "$WORK/quiet"
+curl -s -m 10 -o /dev/null -F key=E2EKEY -F "file=@$WORK/quiet;filename=quiet.txt" "http://127.0.0.1:18097/api/upload"
+sleep 1 # a line that must not come cannot be waited for
+stop_extra
+check "log: ACCESS_LOG=false writes no access line" "0" "$(grep -c ' scope=access ' "$WORK/server-18097.log")"
+check "log: and still records the upload" "1" "$(grep -c ' event=upload ' "$WORK/server-18097.log")"
+check "log: no API key and no token in any server log" "0" "$(cat "$WORK"/server*.log | grep -c -e 'E2EKEY' -e 'E2EWRONGKEY' -e 'BADKEY' -e 'WAITKEY' -e 'WEBKEY' -e 'ADMKEY' -e 'GONEKEY' -e 'MAILKEY' -e "$NEWKEY" -e 'sekrit-token-123' -e '?key=')"
+
 # Outage: the database goes away, zup answers 503 (not 500, not a hang), and recovers by itself.
 printf 'z' > "$WORK/three"
 "$HERE/test-db.sh" down
@@ -744,5 +826,5 @@ check "no temp files after the outage" "0" "$(ls "$ST/tmp" 2>/dev/null | wc -l |
 
 check "server is still alive" "alive" "$(kill -0 "$PID" 2>/dev/null && echo alive || echo dead)"
 check "no panic in the server log" "0" "$(grep -c -E 'panic' "$WORK/server.log")"
-check "only the outage produced error lines" "0" "$(grep -E '\(err\)' "$WORK/server.log" | grep -v -c -E 'database unavailable')"
+check "only the outage produced error lines" "0" "$(grep -E '^time=[^ ]* level=error ' "$WORK/server.log" | grep -v -c -E 'database unavailable')"
 summary

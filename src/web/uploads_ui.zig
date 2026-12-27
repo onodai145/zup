@@ -3,6 +3,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const audit = @import("../audit.zig");
 const format = @import("../format.zig");
 const forms = @import("forms.zig");
 const model = @import("../model.zig");
@@ -109,8 +110,8 @@ fn unlink(io: Io, root: Io.Dir, rel: []const u8) void {
 /// one could make a concurrent upload into it fail (2b spec, section 5).
 pub fn removeFiles(io: Io, root: Io.Dir, user_id: u64, name: []const u8) void {
     if (!names.isValidName(name)) {
-        // The name comes from the database as it is: escaped, so that it stays on one line.
-        log.warn("left the file of a deleted upload: user {d}, name \"{f}\"", .{ user_id, std.zig.fmtString(name) });
+        // The name comes from the database as it is: the log escapes it, so it stays on one line.
+        log.warn("left the file of a deleted upload: user {d}, name \"{s}\"", .{ user_id, name });
         return;
     }
     var a: [160]u8 = undefined;
@@ -129,12 +130,13 @@ pub fn deleteOne(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer,
         return .{ .body = try view.confirmDelete(arena, self.ctx(), .{ .signed = try self.signed(v), .name = up.name, .original_name = up.original_name }) };
     }
     try self.db.deleteUpload(up.id, v.user.id);
+    self.state.audit.record(.{ .event = .delete, .user = v.user.id, .ip = v.ip, .file = up.name });
     removeFiles(self.io, self.root, v.user.id, up.name);
     return self.redirect(arena, .see_other, "/u/uploads?done=deleted");
 }
 
 /// Deletes the uploads `user_id` had when this started, a batch at a time: the row with
-/// `rows.delete(id)`, then, when that says a row went, the files.
+/// `rows.delete(id, name)`, then, when that says a row went, the files.
 pub fn deleteExisting(self: anytype, arena: Allocator, user_id: u64, rows: anytype) !void {
     const max_id = try self.db.maxUploadId(user_id);
     var batch_arena = std.heap.ArenaAllocator.init(arena);
@@ -145,7 +147,7 @@ pub fn deleteExisting(self: anytype, arena: Allocator, user_id: u64, rows: anyty
         const batch = try self.db.listUploadsBetween(batch_arena.allocator(), user_id, after, max_id, delete_batch);
         if (batch.len == 0) break;
         for (batch) |up| {
-            if (try rows.delete(up.id)) removeFiles(self.io, self.root, user_id, up.name);
+            if (try rows.delete(up.id, up.name)) removeFiles(self.io, self.root, user_id, up.name);
             after = up.id;
         }
     }
@@ -159,12 +161,15 @@ pub fn deleteAll(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer)
     const Own = struct {
         db: Db,
         user_id: u64,
-        pub fn delete(own: @This(), id: u64) !bool {
+        sink: audit.Sink,
+        ip: []const u8,
+        pub fn delete(own: @This(), id: u64, name: []const u8) !bool {
             try own.db.deleteUpload(id, own.user_id);
+            own.sink.record(.{ .event = .delete, .user = own.user_id, .ip = own.ip, .file = name });
             return true;
         }
     };
-    try deleteExisting(self, arena, v.user.id, Own{ .db = self.db, .user_id = v.user.id });
+    try deleteExisting(self, arena, v.user.id, Own{ .db = self.db, .user_id = v.user.id, .sink = self.state.audit, .ip = v.ip });
     return self.redirect(arena, .see_other, "/u/uploads?done=deleted_all");
 }
 
@@ -519,7 +524,7 @@ test "deleteExisting removes the files only of the rows the given delete removed
     const Rows = struct {
         db: *FakeDb,
         keep: u64,
-        pub fn delete(rows: @This(), id: u64) !bool {
+        pub fn delete(rows: @This(), id: u64, _: []const u8) !bool {
             if (id == rows.keep) return false; // a guard refused: the row stays
             try rows.db.deleteUpload(id, 8);
             return true;
@@ -653,4 +658,19 @@ test "thumbnail: with no service, or when none can be made, the answer is the fi
         try testing.expectEqualStrings("/aaa.png", failed.location.?);
     }
     try testing.expect(!fx.hasFile(rel));
+}
+
+test "a deletion is recorded, and delete all records every file" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    for ([_][]const u8{ "aaa.png", "bbb.png", "ccc.png" }) |name| try fx.db.seedUploadAt(7, name, name, 4, 1);
+    const me = try fx.signIn(t0);
+    _ = try fx.takeAudit();
+    _ = try fx.signedPost("/u/uploads/aaa.png/delete", me, "", t0);
+    try testing.expectEqualStrings("level=info scope=audit event=delete user=7 ip=203.0.113.5 file=aaa.png\n", try fx.takeAudit());
+    _ = try fx.signedPost("/u/uploads/delete", me, "", t0);
+    const all = try fx.takeAudit();
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, all, "level=info scope=audit event=delete user=7 ip=203.0.113.5 file="));
+    for ([_][]const u8{ "file=bbb.png\n", "file=ccc.png\n" }) |line| try testing.expect(std.mem.indexOf(u8, all, line) != null);
 }

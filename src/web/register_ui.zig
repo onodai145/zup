@@ -5,6 +5,7 @@ const std = @import("std");
 const http = std.http;
 const Allocator = std.mem.Allocator;
 const account_ui = @import("account_ui.zig");
+const audit = @import("../audit.zig");
 const captcha = @import("../captcha.zig");
 const clock = @import("../clock.zig");
 const message = @import("../mail/message.zig");
@@ -19,8 +20,6 @@ const password = @import("password.zig");
 const throttle = @import("throttle.zig");
 const fixture = @import("ui_fixture.zig");
 const ui = @import("ui.zig");
-
-const log = std.log.scoped(.ui);
 
 const msg_try_again = "Something went wrong. Please try again.";
 const msg_name_required = "The name field is required.";
@@ -52,7 +51,7 @@ pub fn handle(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, pag
         },
         // GET only: a HEAD, which a program may send to look at a link, must not confirm anything.
         .verify => |code| return switch (req.method) {
-            .GET => verify(self, arena, now_ms, mail, code),
+            .GET => verify(self, arena, req.client_ip, now_ms, mail, code),
             else => ui.methodNotAllowed("GET"),
         },
     }
@@ -115,6 +114,10 @@ fn freshCode(self: anytype) ![code_len]u8 {
     }
 }
 
+fn refusedPost(self: anytype, req: ui.Request, reason: audit.Reason) void {
+    self.state.audit.record(.{ .event = .register_refused, .reason = reason, .ip = req.client_ip });
+}
+
 fn submit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail: *outbox.Outbox) !ui.Response {
     const v = switch (try self.visitorPost(arena, req, now_ms)) {
         .answer => |r| return r,
@@ -130,19 +133,19 @@ fn submit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail: *
     // First what the source may send at all: before the bcrypt cost, and for every kind of post.
     const source = throttle.sourceKey(req.client_ip);
     if (self.state.register_posts.tryAcquire(self.io, now_ms, source)) |seconds| {
-        log.warn("register: rate limited a post from {f}", .{std.zig.fmtString(req.client_ip)});
+        refusedPost(self, req, .rate_limited);
         var r = try again(self, arena, &v.token, now_ms, .too_many_requests, name, email, null, try std.fmt.allocPrint(arena, "Too many attempts. Please try again in {d} seconds.", .{seconds}));
         r.retry_after = try std.fmt.allocPrint(arena, "{d}", .{seconds});
         return r;
     }
     // Then the two traps. What failed is not told.
     if (honey.len != 0) {
-        log.warn("register: the honeypot was filled in by {f}", .{std.zig.fmtString(req.client_ip)});
+        refusedPost(self, req, .honeypot);
         return again(self, arena, &v.token, now_ms, .unprocessable_entity, name, email, null, msg_try_again);
     }
     const verdict = csrf.checkTime(&self.state.login_key, my_time, @divFloor(now_ms, 1000));
     if (verdict != .ok) {
-        log.warn("register: a form that was {s}, from {f}", .{ @tagName(verdict), std.zig.fmtString(req.client_ip) });
+        refusedPost(self, req, .form);
         return again(self, arena, &v.token, now_ms, .unprocessable_entity, name, email, null, msg_try_again);
     }
     const kept = my_time.?;
@@ -155,8 +158,14 @@ fn submit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail: *
         const token = try forms.field(arena, req.body, captcha.info(checker.settings.provider).field);
         switch (checker.check(arena, token, req.client_ip)) {
             .passed => {},
-            .rejected => return again(self, arena, &v.token, now_ms, .unprocessable_entity, name, email, kept, msg_captcha),
-            .unavailable => return again(self, arena, &v.token, now_ms, .service_unavailable, name, email, kept, msg_captcha_unavailable),
+            .rejected => {
+                refusedPost(self, req, .captcha);
+                return again(self, arena, &v.token, now_ms, .unprocessable_entity, name, email, kept, msg_captcha);
+            },
+            .unavailable => {
+                refusedPost(self, req, .captcha);
+                return again(self, arena, &v.token, now_ms, .service_unavailable, name, email, kept, msg_captcha_unavailable);
+            },
         }
     }
     // Registration tells that a name or an address is taken: it cannot do otherwise, and the limit
@@ -191,16 +200,16 @@ fn submit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail: *
             continue;
         };
     };
-    log.info("register: user {d} created", .{registered.id});
+    self.state.audit.record(.{ .event = .register, .user = registered.id, .ip = req.client_ip });
 
-    if (registered.first) return self.signIn(arena, req, now_ms, v.sid, registered.id, &hash);
+    if (registered.first) return self.signIn(arena, req, now_ms, v.sid, registered.id, &hash, .register);
     if (!registered.confirmed) {
         try sendConfirmation(self, arena, mail, registered.id, name, email, &code);
         return self.redirect(arena, .see_other, "/login?msg=registered_confirm");
     }
     try notifyOwner(self, arena, mail, registered.id, name, email);
     if (!registered.enabled) return self.redirect(arena, .see_other, "/login?msg=registered_pending");
-    return self.signIn(arena, req, now_ms, v.sid, registered.id, &hash);
+    return self.signIn(arena, req, now_ms, v.sid, registered.id, &hash, .register);
 }
 
 /// The link goes to the address that was given, and nowhere else. It carries the code: it is not logged.
@@ -243,13 +252,13 @@ fn noPending(self: anytype, arena: Allocator) !ui.Response {
 /// The link of the confirmation mail. The update names the code, so a second press finds nothing.
 /// It signs nobody in and ends no session: a link can be sent to anyone, who would then be working
 /// in the sender's account without noticing.
-fn verify(self: anytype, arena: Allocator, now_ms: i64, mail: *outbox.Outbox, code: []const u8) !ui.Response {
+fn verify(self: anytype, arena: Allocator, ip: []const u8, now_ms: i64, mail: *outbox.Outbox, code: []const u8) !ui.Response {
     if (!wellFormedCode(code)) return self.notFound(arena);
     const user = (try self.db.findUserByCode(arena, code)) orelse return noPending(self, arena);
     var ts_buf: [19]u8 = undefined;
     const now = clock.formatUtc(&ts_buf, @intCast(@divFloor(now_ms, 1000)));
     if (!try self.db.confirmUser(user.id, code, now)) return noPending(self, arena);
-    log.info("register: user {d} confirmed", .{user.id});
+    self.state.audit.record(.{ .event = .register_confirmed, .user = user.id, .ip = ip });
     try notifyOwner(self, arena, mail, user.id, user.name, user.email);
     // What to say next (2d spec, section 7). The row is read again: an admin may have banned or
     // approved the account since the code was looked up.
@@ -618,8 +627,12 @@ test "approval alone: the owner is told, there is no session; nothing wanted: th
     try testing.expect(has(box.mail(0).body, "Check pending requests at https://app.example.com/z/a/users/requests"));
 
     fx.cfg.require_user_approval = false;
+    _ = try fx.takeAudit();
     const open = try send(&fx, form, .{ .name = "carol", .email = "carol%40example.com" }, "203.0.113.5", waited);
     try testing.expectEqualStrings("/z/", open.location.?);
+    const carol = fx.db.logins.items[2].id;
+    const trail = try std.fmt.allocPrint(fx.arena(), "level=info scope=audit event=register user={d} ip=203.0.113.5\nlevel=info scope=audit event=login via=register user={d} ip=203.0.113.5\n", .{ carol, carol });
+    try testing.expectEqualStrings(trail, try fx.takeAudit());
     try testing.expect(open.set_cookie != null);
     try testing.expect(fx.db.logins.items[2].confirmed and fx.db.logins.items[2].enabled);
     try testing.expectEqual(@as(usize, 2), try box.sent());
@@ -987,4 +1000,66 @@ test "the whole way: register, follow the link from the mail, the account waits 
     try testing.expectEqualStrings("/z/login?msg=confirmed_pending", r.location.?);
     try testing.expectEqual(@as(usize, 2), try box.sent());
     try testing.expectEqual(.new_user, box.mail(1).kind);
+}
+
+test "registrations and refused posts are recorded" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const form = try openForm(&fx, t0);
+    _ = try send(&fx, form, .{ .honey = "bot" }, "203.0.113.5", waited);
+    try testing.expectEqualStrings("level=warn scope=audit event=register_refused reason=honeypot ip=203.0.113.5\n", try fx.takeAudit());
+    _ = try send(&fx, form, .{}, "203.0.113.5", t0 + 2_000);
+    try testing.expectEqualStrings("level=warn scope=audit event=register_refused reason=form ip=203.0.113.5\n", try fx.takeAudit());
+    // A mistake in the form is not recorded.
+    _ = try send(&fx, form, .{ .name = "me" }, "203.0.113.5", waited);
+    try testing.expectEqualStrings("", try fx.takeAudit());
+
+    _ = try send(&fx, form, .{}, "203.0.113.5", waited);
+    const id = fx.db.logins.items[1].id;
+    const made = try std.fmt.allocPrint(fx.arena(), "level=info scope=audit event=register user={d} ip=203.0.113.5\n", .{id});
+    try testing.expectEqualStrings(made, try fx.takeAudit());
+    _ = try box.sent();
+    const link = try std.fmt.allocPrint(fx.arena(), "/z/register/verify/{s}", .{codeOf(box.mail(0).body)});
+    _ = try fx.get(link, null, waited);
+    const confirmed = try std.fmt.allocPrint(fx.arena(), "level=info scope=audit event=register_confirmed user={d} ip=203.0.113.5\n", .{id});
+    try testing.expectEqualStrings(confirmed, try fx.takeAudit());
+
+    // Four posts so far: the sixth of the minute is over the limit.
+    _ = try send(&fx, form, .{ .honey = "bot" }, "203.0.113.5", waited);
+    _ = try fx.takeAudit();
+    _ = try send(&fx, form, .{}, "203.0.113.5", waited);
+    try testing.expectEqualStrings("level=warn scope=audit event=register_refused reason=rate_limited ip=203.0.113.5\n", try fx.takeAudit());
+}
+
+test "a post the captcha stops is recorded" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    var fc: fixture.FakeCaptcha = .{ .reply = refused_reply };
+    fc.install(&fx);
+    const form = try openForm(&fx, t0);
+    _ = try send(&fx, form, .{ .token = "bad" }, "203.0.113.5", waited);
+    try testing.expectEqualStrings("level=warn scope=audit event=register_refused reason=captcha ip=203.0.113.5\n", try fx.takeAudit());
+}
+
+test "the first account: the registration, then the sign-in it starts" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    fx.db.logins.clearRetainingCapacity();
+    const form = try openForm(&fx, t0);
+    _ = try send(&fx, form, .{}, "203.0.113.5", waited);
+    const id = fx.db.logins.items[0].id;
+    const want = try std.fmt.allocPrint(fx.arena(), "level=info scope=audit event=register user={d} ip=203.0.113.5\nlevel=info scope=audit event=login via=register user={d} ip=203.0.113.5\n", .{ id, id });
+    try testing.expectEqualStrings(want, try fx.takeAudit());
 }

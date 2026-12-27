@@ -16,8 +16,6 @@ const uploads_ui = @import("uploads_ui.zig");
 const view = @import("requests_pages.zig");
 const fixture = @import("ui_fixture.zig");
 
-const log = std.log.scoped(.ui);
-
 fn requireConfirmed(self: anytype) bool {
     return self.cfg.require_email_verification;
 }
@@ -79,7 +77,7 @@ pub fn accept(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, now_ms: i6
         .subject = texts.subject_accepted,
         .body = try texts.accepted(arena, self.cfg.site_name, target.name, login_url),
     });
-    log.info("admin {d}: accepted user {d}", .{ v.user.id, id });
+    self.state.audit.record(.{ .event = .user_accepted, .user = v.user.id, .ip = v.ip, .target = id, .target_name = target.name });
     return self.redirect(arena, .see_other, "/a/users/requests?done=accepted");
 }
 
@@ -107,7 +105,7 @@ pub fn reject(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer, id
         .subject = texts.subject_rejected,
         .body = try texts.rejected(arena, self.cfg.site_name, target.name, self.cfg.irc_channel, self.cfg.irc_server),
     });
-    log.info("admin {d}: rejected user {d}", .{ v.user.id, id });
+    self.state.audit.record(.{ .event = .user_rejected, .user = v.user.id, .ip = v.ip, .target = id, .target_name = target.name });
     return self.redirect(arena, .see_other, "/a/users/requests?done=rejected");
 }
 
@@ -456,4 +454,20 @@ test "reject: a request that is approved or removed meanwhile is neither deleted
     fx.db.during_admin_write = .{ .ctx = &meanwhile, .run = Meanwhile.run };
     try testing.expectEqual(http.Status.not_found, (try fx.signedPost("/a/users/9/reject", me, "", t0)).status);
     try testing.expectEqual(@as(usize, 0), try box.sent());
+}
+
+test "accepting and rejecting a request are recorded" {
+    var fx: Fx = undefined;
+    var box: Mailbox = undefined;
+    try cast(&fx, &box, "/z");
+    defer fx.deinit();
+    defer box.deinit();
+    const me = try fx.signIn(t0);
+    _ = try fx.takeAudit();
+    _ = try fx.get("/z/a/users/9/reject", me, t0);
+    try testing.expectEqualStrings("", try fx.takeAudit());
+    _ = try fx.signedPost("/z/a/users/8/accept", me, "", t0);
+    try testing.expectEqualStrings("level=info scope=audit event=user_accepted user=7 ip=203.0.113.5 target=8 target_name=waiting\n", try fx.takeAudit());
+    _ = try fx.signedPost("/z/a/users/9/reject", me, "", t0);
+    try testing.expectEqualStrings("level=info scope=audit event=user_rejected user=7 ip=203.0.113.5 target=9 target_name=later\n", try fx.takeAudit());
 }

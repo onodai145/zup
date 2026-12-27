@@ -1,4 +1,6 @@
 comptime {
+    _ = @import("access.zig");
+    _ = @import("audit.zig");
     _ = @import("captcha.zig");
     _ = @import("clock.zig");
     _ = @import("config.zig");
@@ -17,6 +19,7 @@ comptime {
     _ = @import("image/thumbnails.zig");
     _ = @import("json.zig");
     _ = @import("listen.zig");
+    _ = @import("logging.zig");
     _ = @import("mail/message.zig");
     _ = @import("mail/outbox.zig");
     _ = @import("mail/texts.zig");

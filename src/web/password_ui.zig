@@ -7,6 +7,7 @@ const Io = std.Io;
 const http = std.http;
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const audit = @import("../audit.zig");
 const captcha = @import("../captcha.zig");
 const clock = @import("../clock.zig");
 const model = @import("../model.zig");
@@ -73,8 +74,8 @@ fn tokenHash(token: []const u8) Token {
 }
 
 /// The source only: never the address that was asked for.
-fn logLimited(client_ip: []const u8) void {
-    log.warn("password reset: rate limited a request from {f}", .{std.zig.fmtString(client_ip)});
+fn refusedPost(self: anytype, client_ip: []const u8, reason: audit.Reason) void {
+    self.state.audit.record(.{ .event = .password_reset_refused, .reason = reason, .ip = client_ip });
 }
 
 fn tooManyText(arena: Allocator, seconds: u32) Allocator.Error![]const u8 {
@@ -126,7 +127,7 @@ fn setSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64) !ui.
     const token = (try forms.field(arena, req.body, "token")) orelse "";
     const source = throttle.sourceKey(req.client_ip);
     if (self.state.reset_posts.tryAcquire(self.io, now_ms, source)) |seconds| {
-        logLimited(req.client_ip);
+        refusedPost(self, req.client_ip, .rate_limited);
         return .{
             .status = .too_many_requests,
             .body = try pages.set(arena, self.ctx(), .{ .csrf = &v.token, .token = token, .message = .{ .is_error = true, .text = try tooManyText(arena, seconds) } }),
@@ -151,9 +152,9 @@ fn setSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64) !ui.
         return err;
     };
     _ = self.state.sessions.destroyAllForUser(self.io, user.id);
-    log.info("password reset: user {d} set a new password", .{user.id});
+    self.state.audit.record(.{ .event = .password_reset, .user = user.id, .ip = req.client_ip });
     if (self.refusal(user) != null) return self.redirect(arena, .see_other, "/login?msg=reset_done");
-    return self.signIn(arena, req, now_ms, v.sid, user.id, &hash);
+    return self.signIn(arena, req, now_ms, v.sid, user.id, &hash, .password_reset);
 }
 
 fn requestForm(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64) !ui.Response {
@@ -191,7 +192,7 @@ fn requestSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, 
     const email = (try forms.field(arena, req.body, "email")) orelse "";
     const source = throttle.sourceKey(req.client_ip);
     if (self.state.reset_requests.tryAcquire(self.io, now_ms, source)) |seconds| {
-        logLimited(req.client_ip);
+        refusedPost(self, req.client_ip, .rate_limited);
         var r = try requestAgain(self, arena, &v.token, email, .too_many_requests, try tooManyText(arena, seconds));
         r.retry_after = try std.fmt.allocPrint(arena, "{d}", .{seconds});
         return r;
@@ -203,8 +204,14 @@ fn requestSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, 
         const token = try forms.field(arena, req.body, captcha.info(checker.settings.provider).field);
         switch (checker.check(arena, token, req.client_ip)) {
             .passed => {},
-            .rejected => return requestAgain(self, arena, &v.token, email, .unprocessable_entity, msg_captcha),
-            .unavailable => return requestAgain(self, arena, &v.token, email, .service_unavailable, msg_captcha_unavailable),
+            .rejected => {
+                refusedPost(self, req.client_ip, .captcha);
+                return requestAgain(self, arena, &v.token, email, .unprocessable_entity, msg_captcha);
+            },
+            .unavailable => {
+                refusedPost(self, req.client_ip, .captcha);
+                return requestAgain(self, arena, &v.token, email, .service_unavailable, msg_captcha_unavailable);
+            },
         }
     }
     try sendLink(self, arena, req, now_ms, mail, email);
@@ -216,7 +223,7 @@ fn requestSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, 
 fn sendLink(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail: *outbox.Outbox, email: []const u8) !void {
     const key = throttle.emailKey(email);
     // Counted for every address, with an account or not, before the database is asked.
-    if (self.state.reset_mails.tryAcquire(self.io, now_ms, key) != null) return logLimited(req.client_ip);
+    if (self.state.reset_mails.tryAcquire(self.io, now_ms, key) != null) return refusedPost(self, req.client_ip, .rate_limited);
     const found = self.db.findUserByEmail(arena, email) catch |err| {
         self.state.reset_mails.release(self.io, key);
         return err;
@@ -244,7 +251,7 @@ fn sendLink(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail:
         self.state.reset_mails.release(self.io, key);
         return;
     }
-    log.info("password reset: link requested for user {d}", .{user.id});
+    self.state.audit.record(.{ .event = .password_reset_requested, .user = user.id, .ip = req.client_ip });
 }
 
 const testing = std.testing;
@@ -626,9 +633,11 @@ test "reset: the new password works, every old session ends and a new one starts
     const old_a = try fx.signIn(t0);
     const old_b = try fx.signIn(t0);
     const token = try mailedToken(&fx, &box, t0);
+    _ = try fx.takeAudit();
     const r = try setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", t0);
     try testing.expectEqual(http.Status.see_other, r.status);
     try testing.expectEqualStrings("/z/", r.location.?);
+    try testing.expect(has(try fx.takeAudit(), "level=info scope=audit event=login via=password_reset user=7 ip=203.0.113.5\n"));
     const stored = fx.db.passwordOf(7).?;
     try testing.expect(std.mem.startsWith(u8, stored, "$2y$04$")); // what PHP can verify, at the configured cost
     try testing.expect(password.verify(stored, "battery staple"));
@@ -987,4 +996,53 @@ test "captcha on: setting the new password from a mailed link asks for no captch
     try testing.expectEqual(http.Status.see_other, r.status);
     try testing.expect(password.verify(fx.db.passwordOf(7).?, "battery staple"));
     try testing.expectEqual(@as(usize, 0), fc.calls);
+}
+
+test "reset requests are recorded for accounts, and refusals for anybody" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    _ = try ask(&fx, "nobody%40example.com", "203.0.113.5", t0);
+    try testing.expectEqualStrings("", try fx.takeAudit());
+    _ = try ask(&fx, "me%40example.com", "203.0.113.5", t0);
+    try testing.expectEqualStrings("level=info scope=audit event=password_reset_requested user=7 ip=203.0.113.5\n", try fx.takeAudit());
+    // Two posts so far: the sixth of the minute is over the source's limit.
+    for (0..3) |i| _ = try ask(&fx, try std.fmt.allocPrint(fx.arena(), "u{d}%40example.com", .{i}), "203.0.113.5", t0);
+    _ = try ask(&fx, "me%40example.com", "203.0.113.5", t0);
+    try testing.expectEqualStrings("level=warn scope=audit event=password_reset_refused reason=rate_limited ip=203.0.113.5\n", try fx.takeAudit());
+    // The address has had one mail of its three.
+    _ = try ask(&fx, "me%40example.com", "203.0.113.6", t0);
+    _ = try ask(&fx, "me%40example.com", "203.0.113.6", t0);
+    _ = try fx.takeAudit();
+    _ = try ask(&fx, "me%40example.com", "203.0.113.6", t0);
+    try testing.expectEqualStrings("level=warn scope=audit event=password_reset_refused reason=rate_limited ip=203.0.113.6\n", try fx.takeAudit());
+}
+
+test "a request the captcha stops is recorded" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    var fc: fixture.FakeCaptcha = .{ .reply = refused_reply };
+    fc.install(&fx);
+    _ = try askWith(&fx, "me%40example.com", "bad", "203.0.113.5", t0);
+    try testing.expectEqualStrings("level=warn scope=audit event=password_reset_refused reason=captcha ip=203.0.113.5\n", try fx.takeAudit());
+}
+
+test "a new password is recorded, then the sign-in it starts" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const token = try mailedToken(&fx, &box, t0);
+    _ = try fx.takeAudit();
+    _ = try setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", t0);
+    try testing.expectEqualStrings("level=info scope=audit event=password_reset user=7 ip=203.0.113.5\nlevel=info scope=audit event=login via=password_reset user=7 ip=203.0.113.5\n", try fx.takeAudit());
 }
