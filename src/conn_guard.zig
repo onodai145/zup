@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
+const refused = @import("refused.zig");
 const throttle = @import("web/throttle.zig");
 
 const log = std.log.scoped(.zup);
@@ -48,6 +49,14 @@ pub const Conn = struct {
     client: ?throttle.Key = null,
     /// The server has shut its side and the task waits before it closes (see `mayLinger`).
     lingering: bool = false,
+    /// Bytes have come in for a request that has not been answered.
+    received: bool = false,
+    /// A request reached the middleware and its answer is not out yet: what is written is that answer.
+    answering: bool = false,
+    /// The server has shut its sending side: what still comes in is thrown away.
+    hung_up: bool = false,
+    /// The one refusal of this connection has been noted.
+    reported: bool = false,
 };
 
 pub const Guard = struct {
@@ -63,6 +72,8 @@ pub const Guard = struct {
     shutdown_fn: *const fn (Io, Io.net.Stream) void = osShutdown,
     outq_fn: *const fn (Io.net.Socket.Handle) ?u32 = osOutq,
     warn_fn: *const fn (*Guard, Cap) void = logCap,
+    /// Null: refusals are not logged.
+    refusals: ?*refused.Log = null,
 
     pub fn init(gpa: std.mem.Allocator, limits: Limits) Guard {
         return .{ .gpa = gpa, .limits = limits };
@@ -76,11 +87,13 @@ pub const Guard = struct {
     pub fn admit(self: *Guard, io: Io, now_ms: i64, stream: Io.net.Stream, source: ?throttle.Key) ?*Conn {
         var source_full = false;
         var total_full = false;
+        var lines: refused.Batch = .{};
         // Declared before the unlock so that it runs after it: a blocked stderr must not stall
         // every read and write that needs the registry.
         defer {
             if (source_full) self.warn_fn(self, .source);
             if (total_full) self.warn_fn(self, .total);
+            self.writeRefused(&lines);
         }
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -88,12 +101,18 @@ pub const Guard = struct {
             const n = self.per_source.get(k) orelse 0;
             if (self.limits.max_per_source != 0 and n >= self.limits.max_per_source) {
                 source_full = due(&self.warned_source_ms, now_ms);
-                if (!self.evictIdle(io, k)) return null;
+                if (!self.evictIdle(io, k, now_ms, &lines)) {
+                    self.note(io, now_ms, .{ .reason = .max_connections_per_ip, .peer = stream.socket.address }, &lines);
+                    return null;
+                }
             }
         }
         if (self.limits.max_total != 0 and self.count >= self.limits.max_total) {
             total_full = due(&self.warned_total_ms, now_ms);
-            if (!self.evictIdle(io, null)) return null;
+            if (!self.evictIdle(io, null, now_ms, &lines)) {
+                self.note(io, now_ms, .{ .reason = .max_connections, .peer = stream.socket.address }, &lines);
+                return null;
+            }
         }
         const conn = self.gpa.create(Conn) catch return null;
         conn.* = .{ .stream = stream, .source = source, .phase_start_ms = now_ms, .since_ms = now_ms };
@@ -153,6 +172,7 @@ pub const Guard = struct {
     pub fn mayLinger(self: *Guard, io: Io, conn: *Conn) bool {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        conn.hung_up = true;
         if (self.limits.max_total == 0) return true;
         var n: u32 = 0;
         var it = self.list.first;
@@ -172,6 +192,44 @@ pub const Guard = struct {
         conn.phase = .idle;
     }
 
+    /// A request on `conn` has reached the middleware: what is written from now is its answer.
+    pub fn answerBegins(self: *Guard, io: Io, conn: *Conn) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        conn.answering = true;
+    }
+
+    /// That answer is out, or has failed. A request the router sent to no handler has had no `requestDone`.
+    pub fn answerDone(self: *Guard, io: Io, conn: *Conn) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        conn.answering = false;
+        conn.received = false;
+        conn.phase = .idle;
+    }
+
+    /// The server writes a response of `status`. With no request being answered it is refusing one that never
+    /// reached the handlers.
+    pub fn responding(self: *Guard, io: Io, now_ms: i64, conn: *Conn, status: u16) void {
+        var lines: refused.Batch = .{};
+        defer self.writeRefused(&lines);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (!conn.answering) self.report(io, now_ms, conn, .invalid, status, &lines);
+    }
+
+    /// The task is about to close `conn`. A request that began, and that nothing answered or cut, was given up
+    /// by the peer.
+    pub fn closing(self: *Guard, io: Io, now_ms: i64, conn: *Conn) void {
+        var lines: refused.Batch = .{};
+        defer self.writeRefused(&lines);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (conn.answering or conn.hung_up or conn.cut or !conn.received) return;
+        if (conn.phase != .first and conn.phase != .header) return;
+        self.report(io, now_ms, conn, .incomplete, null, &lines);
+    }
+
     pub fn bodyStarts(self: *Guard, io: Io, conn: *Conn, now_ms: i64) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -187,6 +245,7 @@ pub const Guard = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         conn.waiting = .none;
+        if (got) conn.received = true;
         if (got and conn.phase == .idle) {
             conn.phase = .header;
             conn.phase_start_ms = now_ms;
@@ -211,8 +270,10 @@ pub const Guard = struct {
         return conn.cut;
     }
 
-    /// Shuts down every connection that is past its deadline.
+    /// Shuts down every connection that is past its deadline, and writes the counts of the windows now over.
     pub fn sweep(self: *Guard, io: Io, now_ms: i64) void {
+        var lines: refused.Batch = .{};
+        defer self.writeRefused(&lines);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         var it = self.list.first;
@@ -222,8 +283,14 @@ pub const Guard = struct {
             if (!self.expired(c, now_ms)) continue;
             log.debug("closing a connection that timed out ({s}, {s})", .{ @tagName(c.phase), @tagName(c.waiting) });
             c.cut = true;
+            // A header that did not arrive in time; anything later has its access line, or is a quiet keep-alive.
+            if (c.waiting == .read and !c.answering and !c.hung_up and (c.phase == .first or c.phase == .header)) {
+                const reason: refused.Reason = if (c.phase == .first and !c.received) .no_data_timeout else .header_timeout;
+                self.report(io, now_ms, c, reason, null, &lines);
+            }
             self.shutdown_fn(io, c.stream);
         }
+        if (self.refusals) |l| l.flush(io, now_ms, &lines);
     }
 
     /// The watchdog: once a second until cancelled.
@@ -269,7 +336,7 @@ pub const Guard = struct {
 
     /// Makes room: the longest waiting keep-alive connection with nothing left to send goes.
     /// With `source`, only one of that source's.
-    fn evictIdle(self: *Guard, io: Io, source: ?throttle.Key) bool {
+    fn evictIdle(self: *Guard, io: Io, source: ?throttle.Key, now_ms: i64, out: *refused.Batch) bool {
         var best: ?*Conn = null;
         var it = self.list.first;
         while (it) |node| : (it = node.next) {
@@ -284,9 +351,26 @@ pub const Guard = struct {
         }
         const c = best orelse return false;
         c.cut = true;
+        self.report(io, now_ms, c, .evicted, null, out);
         self.shutdown_fn(io, c.stream);
         self.uncount(c);
         return true;
+    }
+
+    /// Counts `r` for the log; the lines go into `out`, to be written once the registry is unlocked.
+    fn note(self: *Guard, io: Io, now_ms: i64, r: refused.Record, out: *refused.Batch) void {
+        if (self.refusals) |l| l.note(io, now_ms, r, out);
+    }
+
+    /// `note` for a connection of the registry, at most once for each.
+    fn report(self: *Guard, io: Io, now_ms: i64, c: *Conn, reason: refused.Reason, status: ?u16, out: *refused.Batch) void {
+        if (c.reported) return;
+        c.reported = true;
+        self.note(io, now_ms, .{ .reason = reason, .peer = c.stream.socket.address, .status = status }, out);
+    }
+
+    fn writeRefused(self: *Guard, batch: *const refused.Batch) void {
+        if (self.refusals) |l| l.write(batch);
     }
 
     fn uncount(self: *Guard, c: *Conn) void {
@@ -693,4 +777,210 @@ test "mayLinger: a place is free again when a waiting connection is released" {
     try t.expect(!g.mayLinger(t.io, c));
     g.release(t.io, a);
     try t.expect(g.mayLinger(t.io, c));
+}
+
+var seen: [32]refused.Record = undefined;
+var seen_len: usize = 0;
+var seen_locked: bool = false;
+fn fakeRecord(context: ?*anyopaque, r: refused.Record) void {
+    const g: *Guard = @ptrCast(@alignCast(context.?));
+    if (g.mutex.tryLock()) g.mutex.unlock(t.io) else seen_locked = true;
+    seen[seen_len] = r;
+    seen_len += 1;
+}
+
+fn watchRefusals(g: *Guard, l: *refused.Log) void {
+    seen_len = 0;
+    seen_locked = false;
+    l.sink = .{ .context = g, .recordFn = fakeRecord };
+    g.refusals = l;
+}
+
+/// The reasons written since the last call, each written with the registry unlocked.
+fn expectSeen(reasons: []const refused.Reason) !void {
+    try t.expectEqual(reasons.len, seen_len);
+    for (reasons, seen[0..seen_len]) |want, got| try t.expectEqual(want, got.reason);
+    try t.expect(!seen_locked);
+    seen_len = 0;
+}
+
+/// A read that brings bytes in.
+fn receive(g: *Guard, c: *Conn, now_ms: i64) void {
+    g.readBegins(t.io, c, now_ms);
+    g.readEnds(t.io, c, now_ms, true);
+}
+
+test "refusals: a silent connection and a slow header are told apart" {
+    var g = testGuard();
+    defer g.deinit();
+    var l: refused.Log = .{};
+    watchRefusals(&g, &l);
+    const silent = accept(&g, 1);
+    defer g.release(t.io, silent);
+    const slow = accept(&g, 2);
+    defer g.release(t.io, slow);
+    g.readBegins(t.io, silent, 0);
+    receive(&g, slow, 1);
+    g.readBegins(t.io, slow, 2);
+    g.sweep(t.io, 10);
+    try expectSeen(&.{ .no_data_timeout, .header_timeout });
+    g.closing(t.io, 11, silent);
+    g.closing(t.io, 11, slow);
+    try expectSeen(&.{});
+}
+
+test "refusals: a header the peer gave up, but not a connection that sent nothing" {
+    var g = testGuard();
+    defer g.deinit();
+    var l: refused.Log = .{};
+    watchRefusals(&g, &l);
+    {
+        const c = accept(&g, 1);
+        defer g.release(t.io, c);
+        receive(&g, c, 0);
+        g.closing(t.io, 1, c);
+        try expectSeen(&.{.incomplete});
+    }
+    {
+        const c = accept(&g, 1);
+        defer g.release(t.io, c);
+        g.readBegins(t.io, c, 0);
+        g.readEnds(t.io, c, 0, false);
+        g.closing(t.io, 1, c);
+        try expectSeen(&.{});
+    }
+    { // a keep-alive connection closed between requests, then one closed in the middle of the next
+        const c = accept(&g, 1);
+        defer g.release(t.io, c);
+        receive(&g, c, 0);
+        g.answerBegins(t.io, c);
+        g.requestDone(t.io, c);
+        g.answerDone(t.io, c);
+        g.readBegins(t.io, c, 1);
+        g.readEnds(t.io, c, 1, false);
+        g.closing(t.io, 2, c);
+        try expectSeen(&.{});
+        receive(&g, c, 3);
+        g.closing(t.io, 4, c);
+        try expectSeen(&.{.incomplete});
+    }
+    { // gone in mid-upload: the request has its access line
+        const c = accept(&g, 1);
+        defer g.release(t.io, c);
+        receive(&g, c, 0);
+        g.answerBegins(t.io, c);
+        g.bodyStarts(t.io, c, 0);
+        g.closing(t.io, 1, c);
+        try expectSeen(&.{});
+    }
+}
+
+test "refusals: what comes in after the server hung up is not a request" {
+    var g = testGuard();
+    defer g.deinit();
+    var l: refused.Log = .{};
+    watchRefusals(&g, &l);
+    const c = accept(&g, 1);
+    defer g.release(t.io, c);
+    receive(&g, c, 0);
+    g.answerBegins(t.io, c);
+    g.requestDone(t.io, c);
+    g.answerDone(t.io, c);
+    try t.expect(g.mayLinger(t.io, c));
+    receive(&g, c, 1);
+    g.readBegins(t.io, c, 2);
+    g.sweep(t.io, 1000);
+    g.closing(t.io, 1001, c);
+    try expectSeen(&.{});
+}
+
+test "refusals: keep-alive timeouts and timeouts while answering are not refusals" {
+    var g = testGuard();
+    defer g.deinit();
+    var l: refused.Log = .{};
+    watchRefusals(&g, &l);
+    const idle = accept(&g, 1);
+    defer g.release(t.io, idle);
+    receive(&g, idle, 0);
+    g.answerBegins(t.io, idle);
+    g.answerDone(t.io, idle);
+    g.readBegins(t.io, idle, 0);
+    const body = accept(&g, 2);
+    defer g.release(t.io, body);
+    receive(&g, body, 0);
+    g.answerBegins(t.io, body);
+    g.bodyStarts(t.io, body, 0);
+    g.readBegins(t.io, body, 0);
+    g.sweep(t.io, 1000);
+    try t.expect(idle.cut and body.cut);
+    try expectSeen(&.{});
+}
+
+test "refusals: a status written with no request being answered is a refusal, once per connection" {
+    var g = testGuard();
+    defer g.deinit();
+    var l: refused.Log = .{};
+    watchRefusals(&g, &l);
+    const bad = accept(&g, 1);
+    defer g.release(t.io, bad);
+    receive(&g, bad, 0);
+    g.responding(t.io, 1, bad, 431);
+    g.responding(t.io, 1, bad, 431);
+    try t.expectEqual(@as(?u16, 431), seen[0].status);
+    try expectSeen(&.{.invalid});
+    g.writeBegins(t.io, bad, 1);
+    g.sweep(t.io, 1000); // the refusal is not taken: cut, and not recorded again
+    g.closing(t.io, 1001, bad);
+    try expectSeen(&.{});
+
+    const piped = accept(&g, 2);
+    defer g.release(t.io, piped);
+    g.answerBegins(t.io, piped);
+    g.responding(t.io, 0, piped, 200);
+    try expectSeen(&.{});
+    g.answerDone(t.io, piped);
+    g.responding(t.io, 0, piped, 400);
+    try expectSeen(&.{.invalid});
+}
+
+test "refusals: the caps say who was turned away and who made room" {
+    var g = testGuard();
+    defer g.deinit();
+    var l: refused.Log = .{};
+    watchRefusals(&g, &l);
+    g.warn_fn = fakeWarn;
+    const key: throttle.Key = @splat(7);
+    const a = g.admit(t.io, 0, fakeStream(1), key).?;
+    defer g.release(t.io, a);
+    const b = g.admit(t.io, 0, fakeStream(2), key).?;
+    defer g.release(t.io, b);
+    try t.expect(g.admit(t.io, 0, fakeStream(3), key) == null);
+    try expectSeen(&.{.max_connections_per_ip});
+    const c = accept(&g, 3);
+    defer g.release(t.io, c);
+    try t.expect(g.admit(t.io, 0, fakeStream(4), null) == null);
+    try expectSeen(&.{.max_connections});
+    g.requestDone(t.io, c);
+    g.readBegins(t.io, c, 1);
+    const d = accept(&g, 4);
+    defer g.release(t.io, d);
+    try expectSeen(&.{.evicted});
+}
+
+test "refusals: the watchdog writes the count a window left out" {
+    var g = testGuard();
+    defer g.deinit();
+    var l: refused.Log = .{};
+    watchRefusals(&g, &l);
+    for (0..12) |_| {
+        const c = accept(&g, 1);
+        defer g.release(t.io, c);
+        g.readBegins(t.io, c, 0);
+        g.sweep(t.io, 10);
+    }
+    try t.expectEqual(@as(usize, 10), seen_len);
+    seen_len = 0;
+    g.sweep(t.io, 60_010);
+    try t.expectEqual(@as(?u64, 2), seen[0].suppressed);
+    try expectSeen(&.{.no_data_timeout});
 }
