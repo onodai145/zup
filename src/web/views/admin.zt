@@ -21,7 +21,7 @@ pub templ Users(shell: pages.Shell, v: admin_pages.UsersView) {
                 </tbody>
             </table>
         </div>
-        @uploads.Pagination(shell.ctx, "/a/users", v.page, v.last_page)
+        @uploads.Pagination(shell.ctx, "/a/users", v.page, v.last_page, "")
     }
 }
 
@@ -63,7 +63,7 @@ pub templ UserUploads(shell: pages.Shell, v: admin_pages.UserUploadsView) {
         } else {
             @uploads.Table(shell.ctx, v.table)
         }
-        @uploads.Pagination(shell.ctx, v.table.delete_under, v.page, v.last_page)
+        @uploads.Pagination(shell.ctx, v.table.delete_under, v.page, v.last_page, "")
     }
 }
 

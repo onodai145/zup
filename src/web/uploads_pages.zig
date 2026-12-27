@@ -2,6 +2,7 @@
 const std = @import("std");
 const names = @import("../names.zig");
 const pages = @import("pages.zig");
+const upload_filter = @import("upload_filter.zig");
 const views = @import("views/uploads.zig");
 
 pub const Row = struct {
@@ -14,6 +15,15 @@ pub const Row = struct {
     uploaded: []const u8,
 };
 
+/// The search form above the list (Issue #37).
+pub const Search = struct {
+    fields: upload_filter.Fields = .{},
+    /// The conditions for the pager's links (upload_filter.Parsed.query).
+    query: []const u8 = "",
+    /// How many uploads match; null without a condition.
+    matches: ?u64 = null,
+};
+
 pub const ListView = struct {
     signed: pages.Signed,
     message: ?pages.Message = null,
@@ -22,6 +32,7 @@ pub const ListView = struct {
     rows: []const Row,
     page: u64,
     last_page: u64,
+    search: Search = .{},
 };
 
 /// Shown as a picture in the list. By the extension only; the browser decides what it can draw.
@@ -131,6 +142,19 @@ test "list: pagination links, and the empty list" {
     try testing.expect(!has(empty, "<table") and !has(empty, "/u/uploads/delete"));
 }
 
+test "list: the search form posts nothing, keeps the values and sits under the base path" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var v = view(&.{}, 1, 1);
+    v.search = .{ .fields = .{ .q = "cat", .ext = "png", .min = "1", .max = "2", .from = "2026-01-01", .to = "2026-02-01" }, .query = "&q=cat", .matches = 0 };
+    const page = try list(a, test_ctx, v);
+    try testing.expect(has(page, "<form method=\"get\" action=\"/z/u/uploads\">"));
+    for ([_][]const u8{ "name=\"q\"", "value=\"cat\"", "value=\"png\"", "value=\"1\"", "value=\"2\"", "value=\"2026-01-01\"", "value=\"2026-02-01\"", "href=\"/z/u/uploads\">Clear the search" }) |part| {
+        try testing.expect(has(page, part));
+    }
+}
+
 test "confirmations: the name is escaped, the form posts with the token" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -166,6 +190,6 @@ test "table: another base for the forms, unserved files without link or picture,
     kept.can_delete = false;
     try testing.expect(!has(try pages.render(a, views.Table, .{ test_ctx, kept }), "<form"));
 
-    const pager = try pages.render(a, views.Pagination, .{ test_ctx, "/a/users", 2, 3 });
+    const pager = try pages.render(a, views.Pagination, .{ test_ctx, "/a/users", 2, 3, "" });
     try testing.expect(has(pager, "href=\"/z/a/users?page=1\"") and has(pager, "href=\"/z/a/users?page=3\""));
 }
