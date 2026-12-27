@@ -560,6 +560,10 @@ def timeouts():
         check("server still answers and logged no panic", alive() and "panic" not in srv.output(), srv.output()[-500:])
         errors = [l for l in srv.output().splitlines() if " level=error " in l]
         check("cutting a slow client logs no error", not errors, errors[:3])
+        # The download's own line: the uploads cut above have theirs.
+        cut_lines = [l for l in srv.output().splitlines()
+                     if " scope=access " in l and " method=GET path=/%s " % name in l and " error=" in l]
+        check("a cut download has one access line with the error", len(cut_lines) == 1, cut_lines[:3])
 
 
 def caps():

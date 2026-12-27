@@ -3,7 +3,9 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const dusty = @import("dusty");
 const logging = @import("logging.zig");
+const proxy = @import("proxy.zig");
 
 /// What a secret follows in a path (spec, section 3.1).
 const token_paths = [_][]const u8{ "/password/reset", "/register/verify" };
@@ -76,6 +78,60 @@ pub fn fields(r: Record, buf: *[max_fields]logging.Field) []const logging.Field 
     if (r.err) |e| list.appendAssumeCapacity(.{ .key = "error", .value = .{ .str = e } });
     return list.items;
 }
+
+/// What the `access` line needs beyond the request and the response. dusty keeps one per request
+/// (`req.ctx`): `server.zig` puts the client and the user in it.
+pub const Context = struct {
+    /// `.awake` milliseconds when the request reached the middleware.
+    start_ms: ?i64 = null,
+    ip: []const u8 = proxy.unknown,
+    user: ?u64 = null,
+    /// The size of the body to be sent. Taken before the send, which closes a file and forgets it.
+    bytes: u64 = 0,
+};
+
+/// The dusty middleware that writes the line once the answer has been sent, or has failed. Neither
+/// it nor its hooks fail: for an error that reaches dusty it logs the URL, `?key=` and all.
+pub const Middleware = struct {
+    pub const Config = struct { io: Io, enabled: bool };
+
+    config: Config,
+
+    pub fn init(config: Config) !Middleware {
+        return .{ .config = config };
+    }
+
+    pub fn execute(self: *Middleware, _: *dusty.Request, _: *dusty.Response, executor: anytype) !void {
+        executor.ctx.start_ms = self.now();
+        return executor.next();
+    }
+
+    pub fn onHeaders(_: *Middleware, _: *dusty.Request, res: *dusty.Response, ctx: *Context) void {
+        ctx.bytes = if (res.file) |f| f.size else res.body.len;
+    }
+
+    pub fn onComplete(self: *Middleware, req: *dusty.Request, res: *dusty.Response, ctx: *Context, err: ?anyerror) void {
+        if (!self.config.enabled) return;
+        const start = ctx.start_ms orelse return;
+        var buf: [max_fields]logging.Field = undefined;
+        logging.emit(.info, "access", fields(.{
+            .ip = ctx.ip,
+            .user = ctx.user,
+            .method = req.method.name(),
+            // Out of memory: no path rather than one that was not looked at.
+            .path = redact(res.arena, req.url) catch "-",
+            .status = @backingInt(res.status),
+            .bytes = if (req.method == .head) 0 else ctx.bytes,
+            .ms = @intCast(@max(self.now() - start, 0)),
+            .ua = req.headers.get("user-agent"),
+            .err = if (err) |e| @errorName(e) else null,
+        }, &buf));
+    }
+
+    fn now(self: *const Middleware) i64 {
+        return Io.Timestamp.now(self.config.io, .awake).toMilliseconds();
+    }
+};
 
 const testing = std.testing;
 

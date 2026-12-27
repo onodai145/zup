@@ -125,6 +125,8 @@ pub const Response = struct {
     retry_after: ?[]const u8 = null,
     /// The page carries the widget of this provider: its CSP lets the provider in (3b spec, section 5.2).
     captcha: ?captcha.Provider = null,
+    /// Who the request was from, when a session said so: the `access` line's `user`.
+    user: ?u64 = null,
 
     /// The six fixed headers of `headers` and its six optional ones.
     pub const max_headers = 12;
@@ -559,7 +561,9 @@ pub fn Ui(comptime Db: type) type {
             }
             var signed_call = call;
             signed_call.viewer = .{ .user = user, .csrf = try arena.dupe(u8, &s.csrf) };
-            return self.answer(signed_call);
+            var resp = try self.answer(signed_call);
+            resp.user = user.id;
+            return resp;
         }
 
         fn answer(self: Self, c: Call) !Response {
@@ -719,7 +723,11 @@ pub fn Ui(comptime Db: type) type {
         /// account page instead.
         pub fn visitorPage(self: Self, arena: Allocator, req: Request, now_ms: i64) !Entry {
             const a = try self.authenticate(arena, req, now_ms);
-            if (a.user != null) return .{ .answer = try self.redirect(arena, .see_other, "/") };
+            if (a.user) |u| {
+                var r = try self.redirect(arena, .see_other, "/");
+                r.user = u.id;
+                return .{ .answer = r };
+            }
 
             // The form's token comes from a cookie of its own and the server keeps nothing, so
             // opening this page any number of times cannot get in anybody's way (spec section 17).
@@ -741,7 +749,11 @@ pub fn Ui(comptime Db: type) type {
         /// The post of such a form: `Origin` and the token are checked before anything is read.
         pub fn visitorPost(self: Self, arena: Allocator, req: Request, now_ms: i64) !Entry {
             const a = try self.authenticate(arena, req, now_ms);
-            if (a.user != null) return .{ .answer = try self.redirect(arena, .see_other, "/") };
+            if (a.user) |u| {
+                var r = try self.redirect(arena, .see_other, "/");
+                r.user = u.id;
+                return .{ .answer = r };
+            }
             if (!csrf.originOk(req.origin, req.host)) return .{ .answer = try self.forbidden(arena, a, req.secure) };
             const value = loginCookie(req) orelse return .{ .answer = try self.forbidden(arena, a, req.secure) };
             const token = csrf.loginToken(&self.state.login_key, &value);
@@ -857,6 +869,7 @@ pub fn Ui(comptime Db: type) type {
             const created = try self.state.sessions.create(self.io, now_ms, user_id, password.fingerprint(stored));
             var r = try self.redirect(arena, .see_other, "/");
             r.set_cookie = try newCookie(arena, cookieName(req.secure), &created.id, req.secure);
+            r.user = user_id;
             return r;
         }
 
@@ -891,6 +904,7 @@ pub fn Ui(comptime Db: type) type {
             self.state.sessions.destroy(self.io, sid);
             var r = try self.redirect(arena, .see_other, "/login?msg=loggedout");
             r.set_cookie = clearCookie(req.secure);
+            r.user = s.user_id;
             return r;
         }
 
@@ -1849,4 +1863,21 @@ test "paths are taken as written: a doubled or trailing slash, or a percent sign
     for ([_][]const u8{ "//login", "/login/", "/%6Cogin", "/u/uploads/", "/u//uploads", "/u/uploads/a%2Fb/delete", "/assets//pico.min.css" }) |path| {
         try testing.expectEqual(http.Status.not_found, (try fx.get(path, null, t0)).status);
     }
+}
+
+test "a response names the signed-in user, for the access line" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try testing.expect((try fx.get("/login", null, t0)).user == null);
+    const page = try fx.loginPage("/login", t0);
+    const bad = try fx.post("/login", try fx.form(page.token, "me%40example.com", "wrong"), page.cookie, t0);
+    try testing.expect(bad.user == null);
+    const good = try fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0);
+    try testing.expectEqual(@as(?u64, 7), good.user);
+    const me = cookiePair(good.set_cookie.?);
+    try testing.expectEqual(@as(?u64, 7), (try fx.get("/", me, t0)).user);
+    try testing.expectEqual(@as(?u64, 7), (try fx.get("/login", me, t0)).user);
+    const out = try fx.signedPost("/logout", me, "", t0);
+    try testing.expectEqual(@as(?u64, 7), out.user);
 }
