@@ -30,13 +30,15 @@ WORKDIR /src
 COPY build.zig build.zig.zon ./
 COPY src ./src
 # Debian puts curl/curl.h and jconfig.h under the multiarch directory, which Zig's translate-c does not search by itself.
+# -Dcpu=baseline: without it Zig compiles for the CPU of the build machine, and the image dies with SIGILL on an older
+# one (scripts/docker-cpu-check.sh catches that).
 RUN set -eu; \
     case "${TARGETARCH:-amd64}" in \
       amd64) triplet=x86_64-linux-gnu ;; \
       arm64) triplet=aarch64-linux-gnu ;; \
       *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    /opt/zig/zig build --release=safe -Dcurl-include="/usr/include/${triplet}" -Dimage-include="/usr/include/${triplet}"
+    /opt/zig/zig build --release=safe -Dcpu=baseline -Dcurl-include="/usr/include/${triplet}" -Dimage-include="/usr/include/${triplet}"
 
 FROM ${DEBIAN_IMAGE}
 RUN apt-get update \
