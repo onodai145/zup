@@ -323,6 +323,10 @@ LIST=$(page /u/uploads)
 check_contains "list: shows the original name" "one.png" "$LIST"
 check_contains "list: a picture is the thumbnail of the upload, from the same origin" "src=\"/u/uploads/$(sql "SELECT id FROM uploads WHERE name='$P1'" | tail -1)/thumbnail\"" "$LIST"
 check_contains "list: usage in the header" "Uploads: 3 (11 B)" "$LIST"
+S=$(page '/u/uploads?q=ONE&ext=PNG&max=1&from=1970-01-01')
+check_contains "search: counts the matches" "Matching uploads: 1." "$S"
+check_contains "search: lists the match" "one.png" "$S"
+check "search: leaves the others out" "0" "$(printf '%s' "$S" | grep -c 'two\.txt')"
 b=$(views_of "$P1")
 curl -s -m 5 -o /dev/null -b "$B" -H "$H" -H 'X-Forwarded-For: 198.51.100.1' "$U/$P1"
 check "list: the owner's image load is not a view" "$b" "$(views_of "$P1")"
