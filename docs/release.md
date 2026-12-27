@@ -5,12 +5,12 @@ zup の Docker イメージは、バージョンタグ(`v0.1.0` など)を push 
 ## 取得と検証(使う側)
 
 ```sh
-docker pull ghcr.io/onodai145/zup:0.1.0
-gh attestation verify oci://ghcr.io/onodai145/zup:0.1.0 --repo onodai145/zup
+docker pull ghcr.io/onodai145/zup:0.2.1
+gh attestation verify oci://ghcr.io/onodai145/zup:0.2.1 --repo onodai145/zup
 ```
 
-- 付くタグ: 安定版は `0.1.0`、`0.1`、`latest`。プレリリースは `0.1.0-rc.1` だけ(`0.1` と `latest` は動かない)。
-- **本番は、完全な版(`0.1.0`)か、digest(`@sha256:…`)で固定する**。`0.1` と `latest` は、動くタグ。ghcr.io のタグは、あとから上書きできる。
+- 付くタグ: 安定版は `0.2.1`、`0.2`、`latest`。プレリリースは `0.2.1-rc.1` だけ(`0.2` と `latest` は動かない)。
+- **本番は、完全な版(`0.2.1`)か、digest(`@sha256:…`)で固定する**。`0.2` と `latest` は、動くタグ。ghcr.io のタグは、あとから上書きできる。
 - `linux/amd64` と `linux/arm64` の両方が入った 1 つのタグ。どちらも、公開の前に、実機のランナーで `scripts/docker-smoke.sh` を通している。
 - 起動ログの最初に `zup <版>` が出る(`docker logs`)。
 - SBOM(SPDX)も、同じ方法(`--predicate-type https://spdx.dev/Document/v2.3`)で確かめられる。**SBOM は linux/amd64 のものだけ**(Syft が、index を、実行したランナーのプラットフォームで読むため)。

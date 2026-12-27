@@ -37,7 +37,7 @@ cp deploy/docker/zup.env.example deploy/docker/zup.env   # DB と URL などを�
 docker compose -f deploy/docker/compose.example.yml up -d --build
 ```
 
-ビルドせずに公開イメージを使う場合は、compose の `build:` を消して `image: ghcr.io/onodai145/zup:<版>` を指定します。版の一覧は [Releases](https://github.com/onodai145/zup/releases) にあります。取得に認証は要りません。本番は、完全な版(`0.1.0`)か digest で固定してください。
+ビルドせずに公開イメージを使う場合は、compose の `build:` を消して `image: ghcr.io/onodai145/zup:<版>` を指定します。版の一覧は [Releases](https://github.com/onodai145/zup/releases) にあります。取得に認証は要りません。本番は、完全な版(`0.2.1`)か digest で固定してください。
 
 zup 用の DB ユーザーの権限は `docs/ops.md`、イメージと構成の詳細は `docs/docker.md` を見てください。
 
