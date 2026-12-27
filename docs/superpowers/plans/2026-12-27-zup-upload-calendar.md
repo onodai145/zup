@@ -915,7 +915,8 @@ Expected: `exit=0` for both. This pins behaviour that should already hold; if a 
 In `scripts/e2e.sh`, after the line `check "search: leaves the others out" ...`:
 
 ```sh
-TODAY=$(date -u +%F)
+# The day the database stored (UTC, and the zone is still the default here).
+TODAY=$(sql "SELECT DATE(created_at) FROM uploads WHERE name='$P1'" | tail -1)
 CAL=$(page /u/uploads/calendar)
 check_contains "calendar: today links to the search of today" "href=\"/u/uploads?from=$TODAY&amp;to=$TODAY\"" "$CAL"
 check_contains "calendar: counts today's uploads" ">3 files<" "$CAL"
@@ -1006,6 +1007,8 @@ Start the release build against the test database as in Task 4's script (keep it
 3. Console: no Content-Security-Policy violation, no script error.
 4. Network: no more than two `/thumbnail` requests are in flight at once.
 5. A failing picture: move one uploaded file out of the storage directory (so its thumbnail answers with an error), remove its stored thumbnail, reload; the pictures after it still load. Put the file back.
+
+If the Chrome tools have no connected browser, do not wait for one: take the 1200px and 400px screenshots with headless `chromium` (run it with `--enable-logging=stderr` to see CSP violations and script errors), and use the times of the `/thumbnail` lines in the server log to see that no more than two overlap.
 
 Send a screenshot of 1 and 2 to the user.
 
