@@ -72,17 +72,17 @@ dusty は改造しない。
 - `sweep`: `first` か `header` の段階で、読み取り待ちのまま期限を過ぎたら、`received` なら `header_timeout`、そうでなければ `no_data_timeout`。
 - `release`: `received` で、`first` か `header` の段階で、`answering`、`hung_up`、`cut`、`reported` のどれでもなければ `incomplete`。
 
-`hung_up` が要るのは、dusty が閉じる前に読み残しを受信するため。これがないと、本文を読まずに断ったアップロードが `incomplete` になる。
+`hung_up` は、閉じる途中の受信を次の要求と数えないための守り。zup の今の設定(dusty 側の期限なし、zio なし)では、dusty は送信側を閉じた後に 1 秒待つだけで受信しないので、働くことはない。dusty が読み残しを受信する設定になっても、本文を読まずに断ったアップロードが `incomplete` にならない。
 
 ### 4.3 `guard_io.zig`
 
 - `operate` の `net_write`: `answering` でない接続に、`HTTP/1.1 NNN` で始まる書き込みがあれば、`invalid` と `status=NNN` を記録する。`answering` でないときに応答を書くのは、dusty の手前の拒否だけ。バイト列は `header` と `data` にまたがりうる。
 - `netShutdown(.send)`: `hung_up` を立てる。
-- `answerBegins`、`answerDone` を足す。`answerDone` は、接続の段階も「次の要求待ち」にする(処理関数を通らない要求は `requestDone` を通らないため)。
+- `answerBegins`、`answerDone` を足す。`answerDone` は、接続の段階も「次の要求待ち」にする(`requestDone` を通らない応答があっても、次の待ちを keep-alive と扱うため。今は `router.any` がすべての要求を処理関数に届けるので、そういう応答はない)。
 
 ### 4.4 `access.zig`
 
-ミドルウェアの `execute` で `answerBegins`、`onComplete` で `answerDone` を呼ぶ(`ACCESS_LOG=false` でも呼ぶ)。`onComplete` は応答を書き終えた後に呼ばれる。処理関数ではなくミドルウェアで呼ぶのは、ルートに一致しない要求(`OPTIONS *` など)もミドルウェアは通るため(`router.any` は全メソッドを受けるので、`/` で始まるパスはすべて処理関数に届く)。`Config` に `GuardIo` を足す。
+ミドルウェアの `execute` で `answerBegins`、`onComplete` で `answerDone` を呼ぶ(`ACCESS_LOG=false` でも呼ぶ)。`onComplete` は応答を書き終えた後に呼ばれる。処理関数ではなくミドルウェアで呼ぶのは、応答が処理関数から戻った後に書かれ、書き終えた後に呼ばれるのはミドルウェアの `onComplete` だけだから。`Config` に `GuardIo` を足す。
 
 ### 4.5 `server.zig`、`main.zig`、`dev_main.zig`
 
@@ -100,7 +100,7 @@ dusty は改造しない。
 
 - **単体(`refused`)**: 10 件目と 11 件目の境目、窓の終わりの集計、理由ごとに独立していること、出力先がないこと。
 - **単体(`conn_guard`)**: 各理由が出る条件と出ない条件(keep-alive の時間切れ、何も送らずに相手が閉じる、`header_timeout` と `no_data_timeout` の区別、`hung_up` の後の受信、切った接続の `release`)。書き出しが台帳の mutex の外であること。
-- **実物の dusty(`guard_io`)**: 不正なヘッダ(400)、大きすぎるヘッダ(431)、未知の `Expect`(417)で 1 件ずつ出る。正常な要求、ルートに一致しない要求(`OPTIONS *`。keep-alive のまま `HEADER_TIMEOUT` を超えて待っても出ないこと)、本文を読まずに断る要求では出ない。
+- **実物の dusty(`guard_io`)**: 不正なヘッダ(400)、大きすぎるヘッダ(431)、未知の `Expect`(417)で 1 件ずつ出る。正常な要求、`OPTIONS *`、本文を読まずに答える要求では出ない。
 - **e2e(`scripts/conn_test.py`)**: 各理由の行が出る。`?key=` を含む壊れた要求でキーが出ない。大量の時間切れで行数が上限を超えず、`suppressed` が出る。`ACCESS_LOG=false` で消える。
 - 既存のスクリプトで `scope=access` の行を数えたり解析したりしている箇所が、新しい行で壊れないこと。
 

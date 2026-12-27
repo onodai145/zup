@@ -4,6 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const dusty = @import("dusty");
+const GuardIo = @import("guard_io.zig").GuardIo;
 const logging = @import("logging.zig");
 const proxy = @import("proxy.zig");
 
@@ -93,7 +94,7 @@ pub const Context = struct {
 /// The dusty middleware that writes the line once the answer has been sent, or has failed. Neither
 /// it nor its hooks fail: for an error that reaches dusty it logs the URL, `?key=` and all.
 pub const Middleware = struct {
-    pub const Config = struct { io: Io, enabled: bool };
+    pub const Config = struct { io: Io, enabled: bool, guard_io: *GuardIo };
 
     config: Config,
 
@@ -101,7 +102,9 @@ pub const Middleware = struct {
         return .{ .config = config };
     }
 
-    pub fn execute(self: *Middleware, _: *dusty.Request, _: *dusty.Response, executor: anytype) !void {
+    pub fn execute(self: *Middleware, _: *dusty.Request, res: *dusty.Response, executor: anytype) !void {
+        // Also with the log off: the guard tells dusty's own refusals from answers by this.
+        self.config.guard_io.answerBegins(res.conn.stream.socket.handle);
         executor.ctx.start_ms = self.now();
         return executor.next();
     }
@@ -111,6 +114,7 @@ pub const Middleware = struct {
     }
 
     pub fn onComplete(self: *Middleware, req: *dusty.Request, res: *dusty.Response, ctx: *Context, err: ?anyerror) void {
+        self.config.guard_io.answerDone(res.conn.stream.socket.handle);
         if (!self.config.enabled) return;
         const start = ctx.start_ms orelse return;
         var buf: [max_fields]logging.Field = undefined;

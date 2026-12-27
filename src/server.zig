@@ -73,7 +73,7 @@ pub fn App(comptime Db: type) type {
             defer server.deinit();
             // Before the routes: a route takes the router's middlewares when it is added.
             const middlewares = [_]dusty.Middleware(Self){
-                try server.middleware(access.Middleware, .{ .io = self.io, .enabled = self.cfg.access_log }),
+                try server.middleware(access.Middleware, .{ .io = self.io, .enabled = self.cfg.access_log, .guard_io = self.guard_io }),
             };
             server.router.middlewares = &middlewares;
             // Every method and every path: the routing is `route`.
