@@ -648,7 +648,7 @@ def refusals():
         held = [conn() for _ in range(3)]
         time.sleep(0.2)
         closed_within(conn(), 3)
-        time.sleep(0.2)
+        time.sleep(2.5)  # a line waits up to a second to be written
         got = refused_lines(srv, "max_connections_per_ip" + peer + "$")
         check("refused: over the cap of a source", len(got) == 1, refused_lines(srv))
         for s in held:
@@ -664,7 +664,7 @@ def refusals():
             held.append(s)
             time.sleep(0.1)
         alive()
-        time.sleep(0.2)
+        time.sleep(2.5)
         check("refused: an idle connection evicted", len(refused_lines(srv, "evicted" + peer + "$")) == 1, refused_lines(srv))
         for s in held:
             s.close()
@@ -672,7 +672,7 @@ def refusals():
         busy = [conn() for _ in range(3)]
         time.sleep(0.2)
         closed_within(conn(), 3)
-        time.sleep(0.2)
+        time.sleep(2.5)
         got = refused_lines(srv, "max_connections" + peer + "$")
         check("refused: over the total cap", len(got) == 1, refused_lines(srv))
         for s in busy:
@@ -691,7 +691,7 @@ def refusals():
 
     with Server("ACCESS_LOG=false") as srv:
         ask(b"NOT A REQUEST\r\n\r\n")
-        time.sleep(0.3)
+        time.sleep(2.5)  # long enough for a line to have been written
         check("refused: ACCESS_LOG=false writes none", " scope=access " not in srv.output(), srv.output()[-500:])
 
 

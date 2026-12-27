@@ -79,7 +79,8 @@ pub const Guard = struct {
     warn_fn: *const fn (*Guard, Cap) void = logCap,
     /// Null: refusals are not logged.
     refusals: ?*refused.Log = null,
-    /// Lines the watchdog has counted, for `writeDeferred`: it must not itself wait on stderr.
+    /// Lines counted and not yet written. Only `writeDeferred` writes them: they stay in the order they were
+    /// counted in, and neither the watchdog nor a task that serves a connection waits on stderr for them.
     deferred: refused.Batch = .{},
     /// The watchdog's debug lines, for `writeDeferred` too.
     cuts: Cuts = no_cuts,
@@ -97,13 +98,11 @@ pub const Guard = struct {
     pub fn admit(self: *Guard, io: Io, now_ms: i64, stream: Io.net.Stream, source: ?throttle.Key) ?*Conn {
         var source_full = false;
         var total_full = false;
-        var lines: refused.Batch = .{};
         // Declared before the unlock so that it runs after it: a blocked stderr must not stall
         // every read and write that needs the registry.
         defer {
             if (source_full) self.warn_fn(self, .source);
             if (total_full) self.warn_fn(self, .total);
-            self.writeRefused(&lines);
         }
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -111,16 +110,16 @@ pub const Guard = struct {
             const n = self.per_source.get(k) orelse 0;
             if (self.limits.max_per_source != 0 and n >= self.limits.max_per_source) {
                 source_full = due(&self.warned_source_ms, now_ms);
-                if (!self.evictIdle(io, k, now_ms, &lines)) {
-                    self.note(io, now_ms, .{ .reason = .max_connections_per_ip, .peer = stream.socket.address }, &lines);
+                if (!self.evictIdle(io, k, now_ms)) {
+                    self.note(io, now_ms, .{ .reason = .max_connections_per_ip, .peer = stream.socket.address });
                     return null;
                 }
             }
         }
         if (self.limits.max_total != 0 and self.count >= self.limits.max_total) {
             total_full = due(&self.warned_total_ms, now_ms);
-            if (!self.evictIdle(io, null, now_ms, &lines)) {
-                self.note(io, now_ms, .{ .reason = .max_connections, .peer = stream.socket.address }, &lines);
+            if (!self.evictIdle(io, null, now_ms)) {
+                self.note(io, now_ms, .{ .reason = .max_connections, .peer = stream.socket.address });
                 return null;
             }
         }
@@ -228,24 +227,20 @@ pub const Guard = struct {
     /// The server writes a response of `status`. With no request being answered it is refusing one that never
     /// reached the handlers.
     pub fn responding(self: *Guard, io: Io, now_ms: i64, conn: *Conn, status: u16) void {
-        var lines: refused.Batch = .{};
-        defer self.writeRefused(&lines);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         // dusty's one 503 of its own answers a request that came in while it was stopping: not a bad request.
-        if (!conn.answering and status != 503) self.report(io, now_ms, conn, .invalid, status, &lines);
+        if (!conn.answering and status != 503) self.report(io, now_ms, conn, .invalid, status);
     }
 
     /// The task is about to close `conn`. A request that began, and that nothing answered or cut, was given up
     /// by the peer.
     pub fn closing(self: *Guard, io: Io, now_ms: i64, conn: *Conn) void {
-        var lines: refused.Batch = .{};
-        defer self.writeRefused(&lines);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (conn.answering or conn.hung_up or conn.cut or !conn.received) return;
         if (conn.phase != .first and conn.phase != .header) return;
-        self.report(io, now_ms, conn, .incomplete, null, &lines);
+        self.report(io, now_ms, conn, .incomplete, null);
     }
 
     pub fn bodyStarts(self: *Guard, io: Io, conn: *Conn, now_ms: i64) void {
@@ -303,7 +298,7 @@ pub const Guard = struct {
             // A header that did not arrive in time; anything later has its access line, or is a quiet keep-alive.
             if (c.waiting == .read and !c.answering and !c.hung_up and (c.phase == .first or c.phase == .header)) {
                 const reason: refused.Reason = if (c.phase == .first and !c.received) .no_data_timeout else .header_timeout;
-                self.report(io, now_ms, c, reason, null, &self.deferred);
+                self.report(io, now_ms, c, reason, null);
             }
             self.shutdown_fn(io, c.stream);
         }
@@ -334,7 +329,7 @@ pub const Guard = struct {
             const n = cuts.get(phase).get(waiting);
             if (n != 0) self.cut_fn(self, phase, waiting, n);
         };
-        self.writeRefused(&lines);
+        if (self.refusals) |l| l.write(&lines);
     }
 
     /// `writeDeferred` once a second until cancelled, in a task of its own: a stalled stderr stops this one only.
@@ -380,7 +375,7 @@ pub const Guard = struct {
 
     /// Makes room: the longest waiting keep-alive connection with nothing left to send goes.
     /// With `source`, only one of that source's.
-    fn evictIdle(self: *Guard, io: Io, source: ?throttle.Key, now_ms: i64, out: *refused.Batch) bool {
+    fn evictIdle(self: *Guard, io: Io, source: ?throttle.Key, now_ms: i64) bool {
         var best: ?*Conn = null;
         var it = self.list.first;
         while (it) |node| : (it = node.next) {
@@ -395,26 +390,22 @@ pub const Guard = struct {
         }
         const c = best orelse return false;
         c.cut = true;
-        self.report(io, now_ms, c, .evicted, null, out);
+        self.report(io, now_ms, c, .evicted, null);
         self.shutdown_fn(io, c.stream);
         self.uncount(c);
         return true;
     }
 
-    /// Counts `r` for the log; the lines go into `out`, to be written once the registry is unlocked.
-    fn note(self: *Guard, io: Io, now_ms: i64, r: refused.Record, out: *refused.Batch) void {
-        if (self.refusals) |l| l.note(io, now_ms, r, out);
+    /// Counts `r` for the log and queues what is to be written for it. The registry is locked.
+    fn note(self: *Guard, io: Io, now_ms: i64, r: refused.Record) void {
+        if (self.refusals) |l| l.note(io, now_ms, r, &self.deferred);
     }
 
     /// `note` for a connection of the registry, at most once for each.
-    fn report(self: *Guard, io: Io, now_ms: i64, c: *Conn, reason: refused.Reason, status: ?u16, out: *refused.Batch) void {
+    fn report(self: *Guard, io: Io, now_ms: i64, c: *Conn, reason: refused.Reason, status: ?u16) void {
         if (c.reported) return;
         c.reported = true;
-        self.note(io, now_ms, .{ .reason = reason, .peer = c.stream.socket.address, .status = status }, out);
-    }
-
-    fn writeRefused(self: *Guard, batch: *const refused.Batch) void {
-        if (self.refusals) |l| l.write(batch);
+        self.note(io, now_ms, .{ .reason = reason, .peer = c.stream.socket.address, .status = status });
     }
 
     fn uncount(self: *Guard, c: *Conn) void {
@@ -845,7 +836,8 @@ fn watchRefusals(g: *Guard, l: *refused.Log) void {
 }
 
 /// The reasons written since the last call, each written with the registry unlocked.
-fn expectSeen(reasons: []const refused.Reason) !void {
+fn expectSeen(g: *Guard, reasons: []const refused.Reason) !void {
+    g.writeDeferred(t.io);
     try t.expectEqual(reasons.len, seen_len);
     for (reasons, seen[0..seen_len]) |want, got| try t.expectEqual(want, got.reason);
     try t.expect(!seen_locked);
@@ -872,10 +864,10 @@ test "refusals: a silent connection and a slow header are told apart" {
     g.readBegins(t.io, slow, 2);
     g.sweep(t.io, 10);
     g.writeDeferred(t.io);
-    try expectSeen(&.{ .no_data_timeout, .header_timeout });
+    try expectSeen(&g, &.{ .no_data_timeout, .header_timeout });
     g.closing(t.io, 11, silent);
     g.closing(t.io, 11, slow);
-    try expectSeen(&.{});
+    try expectSeen(&g, &.{});
 }
 
 test "refusals: a header the peer gave up, but not a connection that sent nothing" {
@@ -888,7 +880,7 @@ test "refusals: a header the peer gave up, but not a connection that sent nothin
         defer g.release(t.io, c);
         receive(&g, c, 0);
         g.closing(t.io, 1, c);
-        try expectSeen(&.{.incomplete});
+        try expectSeen(&g, &.{.incomplete});
     }
     {
         const c = accept(&g, 1);
@@ -896,7 +888,7 @@ test "refusals: a header the peer gave up, but not a connection that sent nothin
         g.readBegins(t.io, c, 0);
         g.readEnds(t.io, c, 0, false);
         g.closing(t.io, 1, c);
-        try expectSeen(&.{});
+        try expectSeen(&g, &.{});
     }
     { // a keep-alive connection closed between requests, then one closed in the middle of the next
         const c = accept(&g, 1);
@@ -908,10 +900,10 @@ test "refusals: a header the peer gave up, but not a connection that sent nothin
         g.readBegins(t.io, c, 1);
         g.readEnds(t.io, c, 1, false);
         g.closing(t.io, 2, c);
-        try expectSeen(&.{});
+        try expectSeen(&g, &.{});
         receive(&g, c, 3);
         g.closing(t.io, 4, c);
-        try expectSeen(&.{.incomplete});
+        try expectSeen(&g, &.{.incomplete});
     }
     { // gone in mid-upload: the request has its access line
         const c = accept(&g, 1);
@@ -920,7 +912,7 @@ test "refusals: a header the peer gave up, but not a connection that sent nothin
         g.answerBegins(t.io, c);
         g.bodyStarts(t.io, c, 0);
         g.closing(t.io, 1, c);
-        try expectSeen(&.{});
+        try expectSeen(&g, &.{});
     }
 }
 
@@ -941,7 +933,7 @@ test "refusals: what comes in after the server hung up is not a request" {
     g.sweep(t.io, 1000);
     g.writeDeferred(t.io);
     g.closing(t.io, 1001, c);
-    try expectSeen(&.{});
+    try expectSeen(&g, &.{});
 }
 
 test "refusals: keep-alive timeouts and timeouts while answering are not refusals" {
@@ -964,7 +956,7 @@ test "refusals: keep-alive timeouts and timeouts while answering are not refusal
     g.sweep(t.io, 1000);
     g.writeDeferred(t.io);
     try t.expect(idle.cut and body.cut);
-    try expectSeen(&.{});
+    try expectSeen(&g, &.{});
 }
 
 test "refusals: a status written with no request being answered is a refusal, once per connection" {
@@ -977,22 +969,23 @@ test "refusals: a status written with no request being answered is a refusal, on
     receive(&g, bad, 0);
     g.responding(t.io, 1, bad, 431);
     g.responding(t.io, 1, bad, 431);
+    g.writeDeferred(t.io);
     try t.expectEqual(@as(?u16, 431), seen[0].status);
-    try expectSeen(&.{.invalid});
+    try expectSeen(&g, &.{.invalid});
     g.writeBegins(t.io, bad, 1);
     g.sweep(t.io, 1000); // the refusal is not taken: cut, and not recorded again
     g.writeDeferred(t.io);
     g.closing(t.io, 1001, bad);
-    try expectSeen(&.{});
+    try expectSeen(&g, &.{});
 
     const piped = accept(&g, 2);
     defer g.release(t.io, piped);
     g.answerBegins(t.io, piped);
     g.responding(t.io, 0, piped, 200);
-    try expectSeen(&.{});
+    try expectSeen(&g, &.{});
     g.answerDone(t.io, piped);
     g.responding(t.io, 0, piped, 400);
-    try expectSeen(&.{.invalid});
+    try expectSeen(&g, &.{.invalid});
 }
 
 test "refusals: the caps say who was turned away and who made room" {
@@ -1007,16 +1000,16 @@ test "refusals: the caps say who was turned away and who made room" {
     const b = g.admit(t.io, 0, fakeStream(2), key).?;
     defer g.release(t.io, b);
     try t.expect(g.admit(t.io, 0, fakeStream(3), key) == null);
-    try expectSeen(&.{.max_connections_per_ip});
+    try expectSeen(&g, &.{.max_connections_per_ip});
     const c = accept(&g, 3);
     defer g.release(t.io, c);
     try t.expect(g.admit(t.io, 0, fakeStream(4), null) == null);
-    try expectSeen(&.{.max_connections});
+    try expectSeen(&g, &.{.max_connections});
     g.requestDone(t.io, c);
     g.readBegins(t.io, c, 1);
     const d = accept(&g, 4);
     defer g.release(t.io, d);
-    try expectSeen(&.{.evicted});
+    try expectSeen(&g, &.{.evicted});
 }
 
 test "refusals: the watchdog writes the count a window left out" {
@@ -1036,7 +1029,7 @@ test "refusals: the watchdog writes the count a window left out" {
     g.sweep(t.io, 60_010);
     g.writeDeferred(t.io);
     try t.expectEqual(@as(?u64, 2), seen[0].suppressed);
-    try expectSeen(&.{.no_data_timeout});
+    try expectSeen(&g, &.{.no_data_timeout});
 }
 
 test "refusals: the 503 of a server that is stopping is not a refusal" {
@@ -1048,7 +1041,7 @@ test "refusals: the 503 of a server that is stopping is not a refusal" {
     defer g.release(t.io, c);
     receive(&g, c, 0);
     g.responding(t.io, 1, c, 503);
-    try expectSeen(&.{});
+    try expectSeen(&g, &.{});
 }
 
 test "refusals: the watchdog counts, and leaves the writing to another task" {
@@ -1060,11 +1053,10 @@ test "refusals: the watchdog counts, and leaves the writing to another task" {
     defer g.release(t.io, c);
     g.readBegins(t.io, c, 0);
     g.sweep(t.io, 10);
-    try expectSeen(&.{});
+    try t.expectEqual(@as(usize, 0), seen_len);
+    try expectSeen(&g, &.{.no_data_timeout});
     g.writeDeferred(t.io);
-    try expectSeen(&.{.no_data_timeout});
-    g.writeDeferred(t.io);
-    try expectSeen(&.{});
+    try expectSeen(&g, &.{});
 }
 
 var cut_count: u32 = 0;
@@ -1096,4 +1088,30 @@ test "a connection that timed out is logged by the writer, not by the watchdog" 
     try t.expect(cut_unlocked);
     g.writeDeferred(t.io);
     try t.expectEqual(@as(u32, 2), cut_count);
+}
+
+test "refusals: every line waits for the writer, so a count stays ahead of the next window's lines" {
+    var g = testGuard();
+    defer g.deinit();
+    var l: refused.Log = .{};
+    watchRefusals(&g, &l);
+    for (0..12) |_| {
+        const c = accept(&g, 1);
+        defer g.release(t.io, c);
+        receive(&g, c, 0);
+        g.closing(t.io, 1, c);
+    }
+    try t.expectEqual(@as(usize, 0), seen_len);
+    g.writeDeferred(t.io);
+    try t.expectEqual(@as(usize, 10), seen_len);
+    seen_len = 0;
+    const c = accept(&g, 1);
+    defer g.release(t.io, c);
+    receive(&g, c, 60_001);
+    g.closing(t.io, 60_001, c);
+    try t.expectEqual(@as(usize, 0), seen_len);
+    g.writeDeferred(t.io);
+    try t.expectEqual(@as(?u64, 2), seen[0].suppressed);
+    try t.expect(seen[1].suppressed == null);
+    try expectSeen(&g, &.{ .incomplete, .incomplete });
 }

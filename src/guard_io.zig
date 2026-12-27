@@ -476,11 +476,12 @@ const Probe = struct {
     }
 };
 
-/// Waits until the server has closed every connection.
+/// Waits until the server has closed every connection, then writes what the guard has queued.
 fn settle(io: Io, guard: *conn_guard.Guard) !void {
     var waited: u32 = 0;
     while (guard.count != 0 and waited < 500) : (waited += 1) try io.sleep(.fromMilliseconds(10), .awake);
     try testing.expectEqual(@as(u32, 0), guard.count);
+    guard.writeDeferred(io);
 }
 
 test "dusty's own refusals are recorded once; nothing a handler answers is" {

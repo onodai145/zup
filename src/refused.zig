@@ -28,9 +28,10 @@ pub const Record = struct {
     suppressed: ?u64 = null,
 };
 
-/// Lines waiting to be written. It holds the most one moment can yield: each reason's count and its budget.
+/// Lines waiting to be written. It holds the most one second can yield: for each reason the end of a window and
+/// the start of the next, each with its budget and a count.
 pub const Batch = struct {
-    pub const capacity = std.enums.values(Reason).len * (per_window + 1);
+    pub const capacity = std.enums.values(Reason).len * (per_window + 1) * 2;
 
     items: [capacity]Record = undefined,
     len: usize = 0,
@@ -53,7 +54,7 @@ pub const Sink = struct {
 };
 
 /// Counting and writing are apart: `note` and `flush` only count, so they may be called with a lock held;
-/// `write` is called once that lock is released.
+/// `write` is called without it.
 pub const Log = struct {
     sink: Sink = .{},
     mutex: Io.Mutex = .init,
@@ -177,4 +178,17 @@ test "each reason has its own budget, and a window that left nothing out says no
     l.flush(testing.io, 60_000, &out);
     try testing.expectEqual(@as(usize, 1), out.len);
     try testing.expectEqual(Reason.no_data_timeout, out.items[0].reason);
+}
+
+test "a batch holds what the second around the end of the windows can yield" {
+    var l: Log = .{};
+    var out: Batch = .{};
+    for (std.enums.values(Reason)) |reason| l.note(testing.io, 0, .{ .reason = reason }, &out);
+    out.len = 0;
+    for (std.enums.values(Reason)) |reason| {
+        for (0..10) |_| l.note(testing.io, 59_999, .{ .reason = reason }, &out);
+        for (0..10) |_| l.note(testing.io, 60_000, .{ .reason = reason }, &out);
+    }
+    // Each reason: nine lines, the count of the one left out, ten lines.
+    try testing.expectEqual(std.enums.values(Reason).len * 20, out.len);
 }
