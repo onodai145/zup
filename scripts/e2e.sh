@@ -775,7 +775,7 @@ J="http://127.0.0.1:18096"
 seq 1 40 | xargs -P 20 -I{} curl -s -m 20 -o /dev/null -A 'x" y={}' -F key=E2EKEY -F "file=@$WORK/rand.bin;filename=j{}.bin" "$J/api/upload?key=E2EKEY"
 sleep 0.5
 stop_extra
-check "log: every JSON line parses" "ok" "$(jq -R 'fromjson' "$WORK/server-18096.log" >/dev/null 2>&1 && echo ok || echo bad)"
+check "log: every JSON line parses" "ok" "$(jq -n -R -e '[inputs | fromjson | type == "object"] | length > 0 and all' "$WORK/server-18096.log" >/dev/null 2>&1 && echo ok || echo bad)"
 check "log: 40 uploads at once, 40 access lines" "40" "$(jq -c 'select(.scope == "access" and .path == "/api/upload")' "$WORK/server-18096.log" 2>/dev/null | wc -l | tr -d ' ')"
 check "log: the JSON has no API key" "0" "$(grep -c 'E2EKEY' "$WORK/server-18096.log")"
 
