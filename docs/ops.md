@@ -84,6 +84,8 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
 
 zup のログは、標準エラー出力に、1 行 1 記録で出る。この形式の外は、起動に失敗したときの Zig の `error: …` と、異常終了のスタックトレースだけ。
 
+ログの行は、1 行ずつ同期して書く。標準エラー出力を読む側が止まると、パイプが詰まり、すべてのリクエストが待たされる。
+
 - `LOG_FORMAT`: `logfmt`(既定)か `json`(1 行が 1 つのオブジェクト)。ほかの値では起動しない。
 - `ACCESS_LOG`: `true`(既定)か `false`。`false` は `access` の行だけを止める。`audit` とほかの行は止まらない。
 
@@ -111,7 +113,7 @@ time=2026-12-27T04:03:27.010Z level=warn scope=audit event=login_failed reason=b
 
 **`access` の行がないリクエスト**(Issue #49): HTTP のライブラリ(dusty)が、zup の処理に渡す前に、自分で答えるか閉じるもの。
 
-- 壊れたリクエスト行やヘッダ、`FOO` のような知らないメソッド、`Host` がない、または 2 つある(400)。
+- 壊れたリクエスト行やヘッダ、`FOO` のような知らないメソッド、HTTP/1.1 で `Host` がない、または `Host` が 2 つある(400)。
 - ヘッダが大きすぎる、または多すぎる(431。URL だけで大きすぎるときは 414)。
 - 対応していない HTTP の版(505)や転送の符号化(501)、`100-continue` でない `Expect`(417)、32 個を超えるクエリのパラメータ(400)。
 - ヘッダを受け取り終える前に切れた接続や、接続の上限とヘッダの期限で閉じた接続(下の「接続の守り」)。
@@ -134,11 +136,11 @@ time=2026-12-27T04:03:27.010Z level=warn scope=audit event=login_failed reason=b
 | `password_reset_refused` | warn | `reason`(`rate_limited`、`captcha`)。`rate_limited` には、同じアドレスの 1 時間 3 通の上限も含む(画面の応答は変わらない) |
 | `user_banned`、`user_unbanned`、`user_accepted`、`user_rejected`、`user_deleted` | info | `user`(管理者)、`target`、`target_name` |
 | `upload_deleted` | info | `user`(管理者)、`target`、`target_name`、`file` |
-| `admin_refused` | warn | `user`(管理者)、`target`、`action`(`ban`、`unban`、`delete`、`delete an upload`、`accept`、`reject`) |
+| `admin_refused` | warn | `user`(管理者)、`target`、`action`(`ban`、`unban`、`delete`、`delete_upload`、`accept`、`reject`) |
 
 アップロードの記録の注意:
 
-- 同じ内容をもう一度送ると、ファイルは前に保存したもののままで(名前も同じ)、そのときも `upload` を記録する。
+- 同じ内容をもう一度送ったとき、前に保存したファイルが残っていれば、同じ名前を返して `upload` を記録する(残っていなければ、新しく保存して記録する)。ただし、保存量の上限(`USER_STORAGE_QUOTA`)の判定は重複の確認より先で、送ったファイルの大きさも足して数える。上限に届くときは、同じ内容でも `upload_refused`(`reason=quota`)になる(管理者と #1 は上限の対象外)。
 - 次の場合は、`audit` の行がない(`access` の行には状態の番号が残る)。
   - API キーを調べる前に断るもの: `MAX_REQUESTS_PER_IP` の 429、multipart でないもの(400)、`Content-Length` が上限を超えるもの(413)。
   - キーが通ったあとで断るもの: ファイルがない、名前が不正、画像が壊れている(400)、ファイルが大きすぎる(413)。
@@ -289,7 +291,7 @@ GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'12
 - 順序: 登録は、回数制限、honeypot、最短時間、形式の検査、**キャプチャ**、名前とメールの重複、bcrypt。リセットの依頼は、回数制限、メールの形式、**キャプチャ**、リンクのメール。キャプチャを通らない投稿は、名前やメールの存在を教えず、bcrypt も動かさない。形式の誤りで断る投稿は、提供元に問い合わせない(トークンは 1 回しか使えない。有効期間は、reCAPTCHA が 2 分、Turnstile が 300 秒、hCaptcha が 120 秒)。
 - 失敗: トークンがない、空、4096 バイトを超える、または提供元が「通さない」と言った: 422 `A valid captcha is required.`(旧と同じ文言)。提供元に届かない、5 秒で終わらない、HTTP が 200 でない、JSON でない: **503 `The captcha could not be checked. Please try again in a moment.` で、通さない**(ボットが検証を邪魔できても、キャプチャが外れないように)。どちらも、入力のしなおしは、新しいウィジェットで。
 - **提供元が止まると、登録とリセットの依頼ができなくなる**(既存のユーザーのログインとアップロードには、影響しない)。すぐに外すには、`CAPTCHA_PROVIDER=none` にして、再起動する。
-- ログ(`warn`): `captcha: a token was refused for <接続元>: <error-codes>`、`captcha: the provider could not be asked (<理由>), for <接続元>`、`captcha: the provider answered with status <N>, ...`、`captcha: a post without a usable token from <接続元>`。応答が使えないときの 503 は、理由ごとに、`captcha: the answer of the provider is not JSON, for <接続元>`、`... is not an object`、`... has no success`、`the success of the provider is not a boolean` のいずれかが出る。`error-codes` に `invalid-input-secret` や `missing-input-secret` が出たら、運用の設定の誤り(秘密鍵)。**秘密鍵、トークン、提供元の応答の本文は、ログに書かない。**
+- ログ(`warn`): `captcha: a token was refused for <接続元>: <error-codes>`、`captcha: the provider could not be asked (<理由>), for <接続元>`、`captcha: the provider answered with status <N>, ...`。応答が使えないときの 503 は、理由ごとに、`captcha: the answer of the provider is not JSON, for <接続元>`、`... is not an object`、`... has no success`、`the success of the provider is not a boolean` のいずれかが出る。トークンがない、空、長すぎる投稿は、`warn` の行を出さず、`audit` の `register_refused` / `password_reset_refused`(`reason=captcha`)に残る。`error-codes` に `invalid-input-secret` や `missing-input-secret` が出たら、運用の設定の誤り(秘密鍵)。**秘密鍵、トークン、提供元の応答の本文は、ログに書かない。**
 - 提供元のスクリプトに SRI(`integrity`)は付けない(提供元が更新し続けるため)。代わりに、CSP で、この 2 つのページにだけ、提供元のホストだけを許す。スクリプトが乗っ取られると、この 2 つのページが影響を受ける(ログイン後の画面は、CSP が許さないので、受けない)。
 - JavaScript が無効なとき: ウィジェットが出ず、`<noscript>` が理由を伝える。投稿は 422 になる。
 

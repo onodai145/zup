@@ -96,9 +96,9 @@ test "the fields of a record, and the level of its event" {
     var buf: [max_fields]logging.Field = undefined;
     var out: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&out);
-    const r: Record = .{ .event = .admin_refused, .user = 5, .ip = "::1", .target = 6, .action = "delete an upload" };
+    const r: Record = .{ .event = .admin_refused, .user = 5, .ip = "::1", .target = 6, .action = "delete_upload" };
     try logging.writeRecord(&w, .logfmt, 0, r.event.level(), "audit", fields(r, &buf));
-    try std.testing.expectEqualStrings("time=1970-01-01T00:00:00.000Z level=warn scope=audit event=admin_refused user=5 ip=::1 target=6 action=\"delete an upload\"\n", w.buffered());
+    try std.testing.expectEqualStrings("time=1970-01-01T00:00:00.000Z level=warn scope=audit event=admin_refused user=5 ip=::1 target=6 action=delete_upload\n", w.buffered());
 }
 
 test "an upload is recorded when it was stored or refused for who sent it" {

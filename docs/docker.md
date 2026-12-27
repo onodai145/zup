@@ -48,6 +48,7 @@ docker compose -f deploy/docker/compose.example.yml up -d --build
 zup のポートは、ホストに公開しない(`ports:` を書かない)。Traefik とのあいだは Docker ネットワークだけでつなぐ。
 
 - ログは `docker logs` で読む。形式は `LOG_FORMAT`(`logfmt` か `json`)、リクエストごとの行は `ACCESS_LOG`(`docs/ops.md` の「ログ」)。IP アドレスとファイルの公開名が残るので、`logging` の `max-size` などで保管の量を決め、読める人を絞る。
+- ログの書き込みは同期するので、出力が読まれずに詰まると、すべてのリクエストが待たされる。Docker のログの配送は、既定が `blocking`。`--log-opt mode=non-blocking` にすると、コンテナごとのバッファ(大きさは `--log-opt max-buffer-size`、既定は `1m`)にためて待たせないが、バッファがいっぱいの間の行は捨てられる(`audit` の行も)。公式: <https://docs.docker.com/engine/logging/configure/>
 
 ## ルーティング
 

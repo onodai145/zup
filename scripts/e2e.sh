@@ -768,15 +768,19 @@ before=$(in_log "$REFUSED")
 curl -s -m 10 -o /dev/null -F "file=@$WORK/logged;filename=logged.txt" "$U/api/upload?key=E2EWRONGKEY"
 sleep 0.5
 check "log: a wrong key is recorded with its reason" "1" "$(($(in_log "$REFUSED") - before))"
-check "log: no API key and no token in any server log" "0" "$(cat "$WORK"/server*.log | grep -c -e 'E2EKEY' -e 'E2EWRONGKEY' -e 'BADKEY' -e 'WAITKEY' -e 'WEBKEY' -e 'ADMKEY' -e 'GONEKEY' -e 'MAILKEY' -e "$NEWKEY" -e 'sekrit-token-123' -e '?key=')"
 
 start_extra 18096 LOG_FORMAT=json
 J="http://127.0.0.1:18096"
-seq 1 40 | xargs -P 20 -I{} curl -s -m 20 -o /dev/null -A 'x" y={}' -F key=E2EKEY -F "file=@$WORK/rand.bin;filename=j{}.bin" "$J/api/upload?key=E2EKEY"
-sleep 0.5
+seq 1 40 | xargs -P 20 -I{} curl -s -m 120 -o /dev/null -w '%{http_code}\n' -A 'x" y={}' -F key=E2EKEY -F "file=@$WORK/rand.bin;filename=j{}.bin" "$J/api/upload?key=E2EKEY" > "$WORK/json-codes"
+check "log: 40 uploads at once, all answered 201" "40" "$(grep -c '^201$' "$WORK/json-codes")"
+# A line is written after its response is sent, so wait for the 40 of them before the instance is stopped; give
+# up after 30 s and let the check below fail.
+json_access() { jq -R -c 'fromjson? | select(.scope == "access" and .path == "/api/upload")' "$WORK/server-18096.log" 2>/dev/null | wc -l | tr -d ' '; }
+i=0
+while [ "$(json_access)" -lt 40 ] && [ "$i" -lt 300 ]; do i=$((i + 1)); sleep 0.1; done
 stop_extra
 check "log: every JSON line parses" "ok" "$(jq -n -R -e '[inputs | fromjson | type == "object"] | length > 0 and all' "$WORK/server-18096.log" >/dev/null 2>&1 && echo ok || echo bad)"
-check "log: 40 uploads at once, 40 access lines" "40" "$(jq -c 'select(.scope == "access" and .path == "/api/upload")' "$WORK/server-18096.log" 2>/dev/null | wc -l | tr -d ' ')"
+check "log: 40 uploads at once, 40 access lines" "40" "$(json_access)"
 check "log: the JSON has no API key" "0" "$(grep -c 'E2EKEY' "$WORK/server-18096.log")"
 
 start_extra 18097 ACCESS_LOG=false
@@ -786,6 +790,7 @@ sleep 0.5
 stop_extra
 check "log: ACCESS_LOG=false writes no access line" "0" "$(grep -c ' scope=access ' "$WORK/server-18097.log")"
 check "log: and still records the upload" "1" "$(grep -c ' event=upload ' "$WORK/server-18097.log")"
+check "log: no API key and no token in any server log" "0" "$(cat "$WORK"/server*.log | grep -c -e 'E2EKEY' -e 'E2EWRONGKEY' -e 'BADKEY' -e 'WAITKEY' -e 'WEBKEY' -e 'ADMKEY' -e 'GONEKEY' -e 'MAILKEY' -e "$NEWKEY" -e 'sekrit-token-123' -e '?key=')"
 
 # Outage: the database goes away, zup answers 503 (not 500, not a hang), and recovers by itself.
 printf 'z' > "$WORK/three"

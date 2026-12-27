@@ -38,7 +38,7 @@ pub const Config = struct {
     listen_port: u16,
     /// `LOG_FORMAT`: how every log line is written.
     log_format: logging.Format = .logfmt,
-    /// `ACCESS_LOG`: one `access` line for every request.
+    /// `ACCESS_LOG`: one `access` line for every request zup handles.
     access_log: bool = true,
     /// Peers whose forwarding headers are believed (CIDR list). Default: loopback.
     trusted_proxies: []const proxy.Cidr = &proxy.loopback_default,

@@ -139,7 +139,7 @@ pub fn uploads(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer, i
 /// GET asks; POST deletes the row first (which stops zup serving it), then the files.
 pub fn deleteUpload(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer, id: u64, name: []const u8) !ui.Response {
     const target = (try findTarget(self, arena, id)) orelse return self.notFound(arena);
-    if (!mayDeleteUploads(v.user.id, target)) return refused(self, arena, v, id, "delete an upload", req.method == .POST);
+    if (!mayDeleteUploads(v.user.id, target)) return refused(self, arena, v, id, "delete_upload", req.method == .POST);
     if (!names.isValidName(name)) return self.notFound(arena);
     const up = (try self.db.findUploadByName(arena, id, name)) orelse return self.notFound(arena);
     // A looser column collation may match another spelling: only the exact name may be deleted.
@@ -150,7 +150,7 @@ pub fn deleteUpload(self: anytype, arena: Allocator, req: ui.Request, v: ui.View
     if (!try self.db.adminDeleteUpload(v.user.id, id, up.id)) {
         // No row changed: the rule first, then whether the row is still there.
         const now_is = (try findTarget(self, arena, id)) orelse return self.notFound(arena);
-        if (!mayDeleteUploads(v.user.id, now_is)) return refused(self, arena, v, id, "delete an upload", true);
+        if (!mayDeleteUploads(v.user.id, now_is)) return refused(self, arena, v, id, "delete_upload", true);
         if ((try self.db.findUploadByName(arena, id, name)) == null) return self.notFound(arena);
         return error.AdminWriteFailed;
     }
