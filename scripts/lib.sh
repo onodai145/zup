@@ -24,6 +24,9 @@ summary() {
   [ "$FAIL" -eq 0 ]
 }
 
+# token_of <a page with a form on stdin> -> the form's CSRF token
+token_of() { sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -1; }
+
 # json_name <upload response> -> file name taken from "url"
 json_name() {
   printf '%s' "$1" | sed 's/^{"url":"[^"]*\/\([^"\/]*\)","delete_url".*/\1/'

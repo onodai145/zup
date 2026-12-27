@@ -133,6 +133,8 @@ test "uploads: stats, the list's order, lookup by owner, deletion and batches" {
     const second = try db.listUploads(a, 1, .{}, 1, 1);
     try testing.expectEqual(@as(usize, 1), second.len);
     try testing.expectEqualStrings("old.png", second[0].name);
+    // The calendar asks for a whole month: the largest limit there is.
+    try testing.expectEqual(@as(usize, 3), (try db.listUploads(a, 1, .{}, std.math.maxInt(u64), 0)).len);
 
     const new = (try db.findUploadByName(a, 1, "new.png")).?;
     try testing.expectEqualStrings("新しい.png", new.original_name);

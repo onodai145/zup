@@ -3,7 +3,7 @@
 | File | Origin |
 |---|---|
 | `pico.min.css` | Pico CSS 2.1.1 (MIT), from the npm package `@picocss/pico@2.1.1` (`package/css/pico.min.css`). License: `pico.LICENSE.md`. |
-| `app.css`, `upload.js`, `favicon.svg` | zup's own (AGPL-3.0-only, like the rest of the repository). |
+| `app.css`, `upload.js`, `calendar.js`, `favicon.svg` | zup's own (AGPL-3.0-only, like the rest of the repository). |
 
 Fixed values of the vendored file (check them again whenever it is replaced):
 

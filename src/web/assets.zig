@@ -13,6 +13,7 @@ pub const list = [_]Asset{
     .{ .name = "pico.min.css", .content_type = "text/css; charset=utf-8", .body = @embedFile("assets/pico.min.css") },
     .{ .name = "app.css", .content_type = "text/css; charset=utf-8", .body = @embedFile("assets/app.css") },
     .{ .name = "upload.js", .content_type = "text/javascript; charset=utf-8", .body = @embedFile("assets/upload.js") },
+    .{ .name = "calendar.js", .content_type = "text/javascript; charset=utf-8", .body = @embedFile("assets/calendar.js") },
     .{ .name = "favicon.svg", .content_type = "image/svg+xml", .body = @embedFile("assets/favicon.svg") },
 };
 
@@ -73,6 +74,16 @@ test "the stylesheet and script are served as such, and the script never uses in
     try std.testing.expectEqualStrings("text/javascript; charset=utf-8", t.find("upload.js").?.asset.content_type);
     try std.testing.expect(std.mem.indexOf(u8, t.find("upload.js").?.asset.body, "innerHTML") == null);
     try std.testing.expect(std.mem.indexOf(u8, t.find("upload.js").?.asset.body, "eval(") == null);
+}
+
+test "the calendar's script is served as one, never uses innerHTML, and the stylesheet hides a picture without src" {
+    const t = Table.init();
+    const script = t.find("calendar.js").?.asset;
+    try std.testing.expectEqualStrings("text/javascript; charset=utf-8", script.content_type);
+    try std.testing.expect(std.mem.indexOf(u8, script.body, "innerHTML") == null);
+    try std.testing.expect(std.mem.indexOf(u8, script.body, "eval(") == null);
+    const css = t.find("app.css").?.asset.body;
+    try std.testing.expect(std.mem.indexOf(u8, css, ".calendar .thumbs img:not([src]) { display: none; }") != null);
 }
 
 test "the honeypot is display:none, not moved off the screen (browsers fill what is only moved away)" {

@@ -131,6 +131,35 @@ fn offsetAt(zone: std.Tz, t: i64) i64 {
     return if (timetypeAt(zone, t)) |tt| tt.offset else 0;
 }
 
+/// What the clocks of `zone` show at the instant `t`, as epoch seconds; UTC's when there is no zone or it does not
+/// tell, as `format`.
+pub fn localSeconds(zone: ?std.Tz, t: i64) i64 {
+    const z = zone orelse return t;
+    return t + offsetAt(z, t);
+}
+
+/// The number of days of `month` (1 to 12) in `year`.
+pub fn daysInMonth(year: i64, month: i64) i64 {
+    const leap = @mod(year, 4) == 0 and (@mod(year, 100) != 0 or @mod(year, 400) == 0);
+    return switch (month) {
+        2 => if (leap) 29 else 28,
+        4, 6, 9, 11 => 30,
+        else => 31,
+    };
+}
+
+/// A date of the Gregorian calendar as days since 1970-01-01. `month` is 1 to 12; `day` is not checked.
+pub fn epochDay(year: i64, month: i64, day: i64) i64 {
+    // The year starting in March puts the leap day last, so the months before have fixed lengths.
+    const y = if (month <= 2) year - 1 else year;
+    const era = @divFloor(y, 400);
+    const of_era = y - era * 400;
+    const m = if (month > 2) month - 3 else month + 9;
+    const of_year = @divFloor(153 * m + 2, 5) + day - 1;
+    const in_era = of_era * 365 + @divFloor(of_era, 4) - @divFloor(of_era, 100) + of_year;
+    return era * 146097 + in_era - 719468;
+}
+
 // ---- tests -----------------------------------------------------------------------------------
 
 const testing = std.testing;
@@ -274,4 +303,24 @@ test "Zones: the names of zone.tab plus UTC, sorted; only UTC without the file" 
     var none = try Zones.load(testing.allocator, testing.io, null);
     defer none.deinit();
     try testing.expectEqual(@as(usize, 1), none.names.len);
+}
+
+test "epochDay and daysInMonth: the Gregorian calendar" {
+    try testing.expectEqual(@as(i64, 0), epochDay(1970, 1, 1));
+    try testing.expectEqual(@as(i64, 11017), epochDay(2000, 3, 1));
+    try testing.expectEqual(@as(i64, 20520), epochDay(2026, 3, 8));
+    try testing.expectEqual(@as(i64, 29), daysInMonth(2024, 2));
+    try testing.expectEqual(@as(i64, 29), daysInMonth(2000, 2));
+    try testing.expectEqual(@as(i64, 28), daysInMonth(2100, 2));
+    try testing.expectEqual(@as(i64, 30), daysInMonth(2026, 11));
+    try testing.expectEqual(@as(i64, 31), daysInMonth(2026, 12));
+}
+
+test "localSeconds: the zone's clocks, UTC's without a zone" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var fixed = try parsed(try tzif(arena_state.allocator(), &.{}, &.{.{ .off = 32400, .name = "JST" }}, "JST-9"));
+    defer fixed.deinit();
+    try testing.expectEqual(@as(i64, 32400), localSeconds(fixed, 0));
+    try testing.expectEqual(@as(i64, 0), localSeconds(null, 0));
 }

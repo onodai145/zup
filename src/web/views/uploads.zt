@@ -96,6 +96,7 @@ pub templ List(shell: pages.Shell, v: uploads_pages.ListView) {
         if (v.message) |m| {
             @layout.Notice(m)
         }
+        <p><a href="{shell.ctx.base}/u/uploads/calendar">Calendar</a></p>
         @SearchForm(shell.ctx, v.search)
         if (v.search.matches) |n| {
             <p>Matching uploads: {n}. <a href="{shell.ctx.base}/u/uploads">Clear the search</a></p>
@@ -134,5 +135,68 @@ pub templ ConfirmDeleteAll(shell: pages.Shell, signed: pages.Signed) {
             <p>Delete all {signed.upload_count} uploads? This cannot be undone.</p>
             @ConfirmForm(shell.ctx, "/u/uploads/delete", signed.csrf, uploads_pages.to_my_uploads)
         </article>
+    }
+}
+
+/// A link to another month; nothing past the first and the last.
+templ MonthAnchor(ctx: pages.Ctx, link: ?uploads_pages.MonthLink) {
+    if (link) |l| {
+        <a href="{ctx.base}/u/uploads/calendar?month={l.month}" aria-label={l.aria_label}>{l.label}</a>
+    }
+}
+
+/// A day with uploads is one link to the search of that day. The pictures have no `src`: assets/calendar.js gives it,
+/// two at a time.
+templ DayCell(ctx: pages.Ctx, c: uploads_pages.Cell) {
+    if (c.date.len > 0) {
+        <a href="{ctx.base}/u/uploads?from={c.date}&amp;to={c.date}" aria-label={c.aria_label} aria-current={if (c.today) "date" else null}>
+            <span class="day"><span>{c.day}</span>{" "}<span class="count">{c.label}</span></span>
+            if (c.pictures.len > 0) {
+                <span class="thumbs">
+                    for (c.pictures) |id| {
+                        <img alt="" data-src="{ctx.base}/u/uploads/{id}/thumbnail" />
+                    }
+                </span>
+            }
+        </a>
+    } else {
+        if (c.day > 0) {
+            <span class="day">{c.day}</span>
+        }
+    }
+}
+
+pub templ Calendar(shell: pages.Shell, v: uploads_pages.CalendarView) {
+    @layout.Layout(shell) {
+        <h1>Upload Calendar</h1>
+        <p><a href="{shell.ctx.base}/u/uploads">Back to My Uploads</a></p>
+        <div class="calendar-nav">
+            @MonthAnchor(shell.ctx, v.previous_year)
+            @MonthAnchor(shell.ctx, v.previous_month)
+            <h2>{v.title}</h2>
+            @MonthAnchor(shell.ctx, v.next_month)
+            @MonthAnchor(shell.ctx, v.next_year)
+        </div>
+        <table class="calendar">
+            <thead><tr><th>Sun</th><th>Mon</th><th>Tue</th><th>Wed</th><th>Thu</th><th>Fri</th><th>Sat</th></tr></thead>
+            <tbody>
+                for (v.weeks) |week| {
+                    <tr>
+                        for (week) |cell| {
+                            if (cell.today) {
+                                <td class="today" aria-current="date">
+                                    @DayCell(shell.ctx, cell)
+                                </td>
+                            } else {
+                                <td>
+                                    @DayCell(shell.ctx, cell)
+                                </td>
+                            }
+                        }
+                    </tr>
+                }
+            </tbody>
+        </table>
+        <script src="{shell.ctx.base}/assets/calendar.js"></script>
     }
 }

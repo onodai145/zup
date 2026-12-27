@@ -139,22 +139,8 @@ fn epochDay(s: []const u8) ?i64 {
     const year = std.fmt.parseInt(i64, s[0..4], 10) catch return null;
     const month = std.fmt.parseInt(i64, s[5..7], 10) catch return null;
     const day = std.fmt.parseInt(i64, s[8..10], 10) catch return null;
-    if (year < 1970 or month < 1 or month > 12 or day < 1) return null;
-    const leap = @mod(year, 4) == 0 and (@mod(year, 100) != 0 or @mod(year, 400) == 0);
-    const days: i64 = switch (month) {
-        2 => if (leap) 29 else 28,
-        4, 6, 9, 11 => 30,
-        else => 31,
-    };
-    if (day > days) return null;
-    // The year starting in March puts the leap day last, so the months before have fixed lengths.
-    const y = if (month <= 2) year - 1 else year;
-    const era = @divFloor(y, 400);
-    const of_era = y - era * 400;
-    const m = if (month > 2) month - 3 else month + 9;
-    const of_year = @divFloor(153 * m + 2, 5) + day - 1;
-    const in_era = of_era * 365 + @divFloor(of_era, 4) - @divFloor(of_era, 100) + of_year;
-    return era * 146097 + in_era - 719468;
+    if (year < 1970 or month < 1 or month > 12 or day < 1 or day > tz.daysInMonth(year, month)) return null;
+    return tz.epochDay(year, month, day);
 }
 
 fn encode(arena: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocator.Error!void {
