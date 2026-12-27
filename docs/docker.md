@@ -161,7 +161,7 @@ GRANT UPDATE (remember_token) ON upste.users TO 'zup'@'<Docker ホストのア�
 ## 公開イメージ(ghcr.io)
 
 ビルドせずに、公開したイメージを使える: `ghcr.io/onodai145/zup:<版>`(`linux/amd64` と `linux/arm64`)。
-compose の例では、`build:` の代わりに `image:` を書く(例の中のコメントを見る)。本番は、完全な版(`0.1.0`)か digest で固定する。
+compose の例では、`build:` の代わりに `image:` を書く(例の中のコメントを見る)。本番は、完全な版(`0.2.1`)か digest で固定する。
 出し方、取得と検証(`gh attestation verify`)、失敗したときの直し方は、`docs/release.md`。
 
 ## 検証済みと未検証
