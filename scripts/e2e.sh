@@ -330,6 +330,13 @@ S=$(page '/u/uploads?q=ONE&ext=PNG&max=1&from=1970-01-01')
 check_contains "search: counts the matches" "Matching uploads: 1." "$S"
 check_contains "search: lists the match" "one.png" "$S"
 check "search: leaves the others out" "0" "$(printf '%s' "$S" | grep -c 'two\.txt')"
+# The day the database stored (UTC, and the zone is still the default here).
+TODAY=$(sql "SELECT DATE(created_at) FROM uploads WHERE name='$P1'" | tail -1)
+CAL=$(page /u/uploads/calendar)
+check_contains "calendar: today links to the search of today" "href=\"/u/uploads?from=$TODAY&amp;to=$TODAY\"" "$CAL"
+check_contains "calendar: counts today's uploads" ">3 files<" "$CAL"
+check_contains "calendar: a picture waits for the script" "data-src=\"/u/uploads/$(sql "SELECT id FROM uploads WHERE name='$P1'" | tail -1)/thumbnail\"" "$CAL"
+check "calendar: the script is served" "200" "$(code /assets/calendar.js)"
 b=$(views_of "$P1")
 curl -s -m 5 -o /dev/null -b "$B" -H "$H" -H 'X-Forwarded-For: 198.51.100.1' "$U/$P1"
 check "list: the owner's image load is not a view" "$b" "$(views_of "$P1")"
