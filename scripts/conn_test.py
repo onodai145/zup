@@ -631,7 +631,7 @@ def refusals():
         get(s, "/nothing.txt")
         read_response(s)
         s.close()
-        time.sleep(0.5)
+        time.sleep(2.5)  # the watchdog's lines wait up to a second to be written
         for label, pattern, want in (
                 ("two malformed heads", "invalid" + peer + " status=400$", 2),
                 ("an unknown Expect", "invalid" + peer + " status=417$", 1),
@@ -680,7 +680,7 @@ def refusals():
 
     with Server(*TIMES) as srv:
         held = [conn() for _ in range(40)]
-        time.sleep(4)
+        time.sleep(6)  # the timeout, the watchdog's second and the writer's
         got = refused_lines(srv, "no_data_timeout")
         check("refused: ten lines for forty timeouts", len(got) == 10, len(got))
         time.sleep(62)
