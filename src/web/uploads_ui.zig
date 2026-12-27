@@ -109,8 +109,8 @@ fn unlink(io: Io, root: Io.Dir, rel: []const u8) void {
 /// one could make a concurrent upload into it fail (2b spec, section 5).
 pub fn removeFiles(io: Io, root: Io.Dir, user_id: u64, name: []const u8) void {
     if (!names.isValidName(name)) {
-        // The name comes from the database as it is: escaped, so that it stays on one line.
-        log.warn("left the file of a deleted upload: user {d}, name \"{f}\"", .{ user_id, std.zig.fmtString(name) });
+        // The name comes from the database as it is: the log escapes it, so it stays on one line.
+        log.warn("left the file of a deleted upload: user {d}, name \"{s}\"", .{ user_id, name });
         return;
     }
     var a: [160]u8 = undefined;

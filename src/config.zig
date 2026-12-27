@@ -7,6 +7,7 @@ const proxy = @import("proxy.zig");
 const mail_message = @import("mail/message.zig");
 const mail_settings = @import("mail/settings.zig");
 const captcha = @import("captcha.zig");
+const logging = @import("logging.zig");
 
 pub const Sendfile = enum { none, x_accel, x_sendfile };
 
@@ -35,6 +36,10 @@ pub const Config = struct {
     storage_path: []const u8,
     listen_host: []const u8,
     listen_port: u16,
+    /// `LOG_FORMAT`: how every log line is written.
+    log_format: logging.Format = .logfmt,
+    /// `ACCESS_LOG`: one `access` line for every request.
+    access_log: bool = true,
     /// Peers whose forwarding headers are believed (CIDR list). Default: loopback.
     trusted_proxies: []const proxy.Cidr = &proxy.loopback_default,
     /// Header that carries the client address when the peer is trusted.
@@ -166,6 +171,8 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
         .legacy_private = setValue(lookup.get("RECAPTCHA_PRIVATE_KEY")),
     });
 
+    const log_format = if (lookup.get("LOG_FORMAT")) |v| logging.parseFormat(v) orelse return error.InvalidSetting else logging.Format.logfmt;
+
     return .{
         .db_host = try arena.dupe(u8, lookup.get("DB_HOST") orelse "localhost"),
         .db_port = try parseInt(u16, lookup.get("DB_PORT"), 3306),
@@ -186,6 +193,8 @@ pub fn load(arena: std.mem.Allocator, lookup: anytype) Error!Config {
         .storage_path = try arena.dupe(u8, lookup.get("STORAGE_PATH") orelse return error.MissingSetting),
         .listen_host = try arena.dupe(u8, listen_host),
         .listen_port = listen_port,
+        .log_format = log_format,
+        .access_log = try parseFlag(lookup.get("ACCESS_LOG"), true),
         .trusted_proxies = trusted_proxies,
         .client_ip_header = try arena.dupe(u8, client_ip_header),
         .ui_base_path = ui_base_path,
@@ -884,4 +893,19 @@ test "connection guard settings: defaults and bounds" {
     }) |bad| {
         try std.testing.expectError(error.InvalidSetting, loadWith(arena, bad));
     }
+}
+
+test "LOG_FORMAT is logfmt or json, ACCESS_LOG a flag" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const d = try loadWith(arena, "");
+    try std.testing.expectEqual(logging.Format.logfmt, d.log_format);
+    try std.testing.expect(d.access_log);
+    const set = try loadWith(arena, "LOG_FORMAT=json\nACCESS_LOG=false\n");
+    try std.testing.expectEqual(logging.Format.json, set.log_format);
+    try std.testing.expect(!set.access_log);
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "LOG_FORMAT=text\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "LOG_FORMAT=\n"));
+    try std.testing.expectError(error.InvalidSetting, loadWith(arena, "ACCESS_LOG=maybe\n"));
 }

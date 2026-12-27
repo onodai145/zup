@@ -5,6 +5,7 @@ const captcha = @import("captcha.zig");
 const config = @import("config.zig");
 const debounce_mod = @import("debounce.zig");
 const listen = @import("listen.zig");
+const logging = @import("logging.zig");
 const mysql = @import("db/mysql.zig");
 const outbox = @import("mail/outbox.zig");
 const server = @import("server.zig");
@@ -24,7 +25,10 @@ const image_thumbnails = @import("image/thumbnails.zig");
 const log = std.log.scoped(.zup);
 
 /// dusty's debug lines hold the request's URL, and with it `?key=` (web framework spec, section 5).
-pub const std_options: std.Options = .{ .log_scope_levels = &.{.{ .scope = .dusty, .level = .info }} };
+pub const std_options: std.Options = .{
+    .log_scope_levels = &.{.{ .scope = .dusty, .level = .info }},
+    .logFn = logging.logFn,
+};
 
 /// Environment variables plus `.env` from the working directory (if any).
 /// Real environment variables win over the file, as in Laravel.
@@ -48,7 +52,6 @@ pub fn main(init: std.process.Init) !void {
     defer guard_io.deinit();
     const io = guard_io.io();
     const arena = init.arena.allocator();
-    log.info("zup {s}", .{build_version.string});
 
     var settings: Settings = .{};
     var env_it = init.environ_map.iterator();
@@ -61,6 +64,9 @@ pub fn main(init: std.process.Init) !void {
         error.FileNotFound => {},
         else => return err,
     }
+    // Before the first line. A value that is not a format is left for `config.load` to refuse.
+    if (settings.get("LOG_FORMAT")) |v| if (logging.parseFormat(v)) |f| logging.setFormat(f);
+    log.info("zup {s}", .{build_version.string});
 
     const cfg = config.load(arena, settings) catch |err| {
         log.err("invalid configuration: {s}", .{@errorName(err)});
