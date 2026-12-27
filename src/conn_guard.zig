@@ -29,6 +29,10 @@ const Waiting = enum { none, read, write };
 
 const Cap = enum { source, total, client };
 
+/// Connections cut for waiting too long, counted by what they waited for.
+const Cuts = std.EnumArray(Phase, std.EnumArray(Waiting, u32));
+const no_cuts: Cuts = .initFill(.initFill(0));
+
 pub const Conn = struct {
     node: std.DoublyLinkedList.Node = .{},
     stream: Io.net.Stream,
@@ -77,6 +81,9 @@ pub const Guard = struct {
     refusals: ?*refused.Log = null,
     /// Lines the watchdog has counted, for `writeDeferred`: it must not itself wait on stderr.
     deferred: refused.Batch = .{},
+    /// The watchdog's debug lines, for `writeDeferred` too.
+    cuts: Cuts = no_cuts,
+    cut_fn: *const fn (*Guard, Phase, Waiting, u32) void = logCut,
 
     pub fn init(gpa: std.mem.Allocator, limits: Limits) Guard {
         return .{ .gpa = gpa, .limits = limits };
@@ -291,7 +298,7 @@ pub const Guard = struct {
             const c: *Conn = @fieldParentPtr("node", node);
             if (c.cut or c.waiting == .none) continue;
             if (!self.expired(c, now_ms)) continue;
-            log.debug("closing a connection that timed out ({s}, {s})", .{ @tagName(c.phase), @tagName(c.waiting) });
+            self.cuts.getPtr(c.phase).getPtr(c.waiting).* += 1;
             c.cut = true;
             // A header that did not arrive in time; anything later has its access line, or is a quiet keep-alive.
             if (c.waiting == .read and !c.answering and !c.hung_up and (c.phase == .first or c.phase == .header)) {
@@ -314,12 +321,19 @@ pub const Guard = struct {
     /// Writes what the watchdog has counted.
     pub fn writeDeferred(self: *Guard, io: Io) void {
         var lines: refused.Batch = .{};
+        var cuts: Cuts = no_cuts;
         {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
             lines = self.deferred;
             self.deferred.len = 0;
+            cuts = self.cuts;
+            self.cuts = no_cuts;
         }
+        for (std.enums.values(Phase)) |phase| for (std.enums.values(Waiting)) |waiting| {
+            const n = cuts.get(phase).get(waiting);
+            if (n != 0) self.cut_fn(self, phase, waiting, n);
+        };
         self.writeRefused(&lines);
     }
 
@@ -420,6 +434,10 @@ fn logCap(g: *Guard, cap: Cap) void {
         .client => log.warn("a client behind the proxy reached MAX_REQUESTS_PER_IP ({d}); if every visitor shows as one address, check TRUSTED_PROXIES and CLIENT_IP_HEADER", .{g.limits.max_per_client}),
         .total => log.warn("MAX_CONNECTIONS ({d}) reached", .{g.limits.max_total}),
     }
+}
+
+fn logCut(_: *Guard, phase: Phase, waiting: Waiting, n: u32) void {
+    log.debug("closed {d} connections that timed out ({s}, {s})", .{ n, @tagName(phase), @tagName(waiting) });
 }
 
 fn due(last: *?i64, now_ms: i64) bool {
@@ -1047,4 +1065,35 @@ test "refusals: the watchdog counts, and leaves the writing to another task" {
     try expectSeen(&.{.no_data_timeout});
     g.writeDeferred(t.io);
     try expectSeen(&.{});
+}
+
+var cut_count: u32 = 0;
+var cut_unlocked: bool = false;
+fn fakeCut(g: *Guard, phase: Phase, waiting: Waiting, n: u32) void {
+    if (phase == .first and waiting == .read) cut_count += n;
+    if (g.mutex.tryLock()) {
+        cut_unlocked = true;
+        g.mutex.unlock(t.io);
+    }
+}
+
+test "a connection that timed out is logged by the writer, not by the watchdog" {
+    cut_count = 0;
+    cut_unlocked = false;
+    var g = testGuard();
+    defer g.deinit();
+    g.cut_fn = fakeCut;
+    const a = accept(&g, 1);
+    defer g.release(t.io, a);
+    const b = accept(&g, 2);
+    defer g.release(t.io, b);
+    g.readBegins(t.io, a, 0);
+    g.readBegins(t.io, b, 0);
+    g.sweep(t.io, 10);
+    try t.expectEqual(@as(u32, 0), cut_count);
+    g.writeDeferred(t.io);
+    try t.expectEqual(@as(u32, 2), cut_count);
+    try t.expect(cut_unlocked);
+    g.writeDeferred(t.io);
+    try t.expectEqual(@as(u32, 2), cut_count);
 }

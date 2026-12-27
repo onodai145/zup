@@ -176,7 +176,9 @@ pub const GuardIo = struct {
                 var got = false;
                 defer guard.readEnds(self.base(), conn, self.now(), got);
                 const result = self.base_vtable.operate(userdata, operation) catch |err| {
-                    // Only a cancel comes this way: the server is stopping.
+                    // Only a cancel comes this way, and today only a stopping server cancels: dusty has no
+                    // deadlines here and no zio. With either, its cancel would come here too and hide a real
+                    // `incomplete`.
                     guard.abandoned(self.base(), conn);
                     return err;
                 };
