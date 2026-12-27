@@ -92,6 +92,29 @@ const max_verify_queue: u32 = 32;
 const msg_busy = "The server is busy. Please try again in a few seconds.";
 const msg_form_expired = "The form could not be verified. Your session may have expired: go back to the login page and try again.";
 
+/// Why an account may not sign in.
+pub const Refusal = enum {
+    not_confirmed,
+    not_approved,
+    banned,
+
+    fn message(r: Refusal) []const u8 {
+        return switch (r) {
+            .not_confirmed => msg_not_confirmed,
+            .not_approved => msg_not_activated,
+            .banned => msg_banned,
+        };
+    }
+
+    fn reason(r: Refusal) audit.Reason {
+        return switch (r) {
+            .not_confirmed => .not_confirmed,
+            .not_approved => .not_approved,
+            .banned => .banned,
+        };
+    }
+};
+
 const max_email_len = 255;
 const max_password_len = 1024;
 
@@ -705,10 +728,10 @@ pub fn Ui(comptime Db: type) type {
         }
 
         /// Why this account may not sign in (order as in the original: confirmation, approval, ban).
-        pub fn refusal(self: Self, user: model.LoginUser) ?[]const u8 {
-            if (self.cfg.require_email_verification and !user.confirmed) return msg_not_confirmed;
-            if (self.cfg.require_user_approval and !user.enabled) return msg_not_activated;
-            if (user.banned) return msg_banned;
+        pub fn refusal(self: Self, user: model.LoginUser) ?Refusal {
+            if (self.cfg.require_email_verification and !user.confirmed) return .not_confirmed;
+            if (self.cfg.require_user_approval and !user.enabled) return .not_approved;
+            if (user.banned) return .banned;
             return null;
         }
 
@@ -811,13 +834,6 @@ pub fn Ui(comptime Db: type) type {
             self.state.audit.record(.{ .event = .login_failed, .reason = reason, .user = user, .ip = req.client_ip });
         }
 
-        /// The audit reason for what `refusal` said.
-        fn reasonOf(why: []const u8) audit.Reason {
-            if (std.mem.eql(u8, why, msg_not_confirmed)) return .not_confirmed;
-            if (std.mem.eql(u8, why, msg_not_activated)) return .not_approved;
-            return .banned;
-        }
-
         fn loginSubmit(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
             const v = switch (try self.visitorPost(arena, req, now_ms)) {
                 .answer => |r| return r,
@@ -872,8 +888,8 @@ pub fn Ui(comptime Db: type) type {
             // Only now, with the right password in hand, is the state of the account told.
             if (self.refusal(user)) |why| {
                 self.state.throttle.release(self.io, key); // not a guess at the password
-                self.loginFailed(req, reasonOf(why), user.id);
-                return self.loginAgain(arena, &token, email, .forbidden, why);
+                self.loginFailed(req, why.reason(), user.id);
+                return self.loginAgain(arena, &token, email, .forbidden, why.message());
             }
 
             var stored: []const u8 = user.password;
