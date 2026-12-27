@@ -550,20 +550,27 @@ pub fn Ui(comptime Db: type) type {
             if (!admin) if (methodRefusal(row.methods, req.method)) |no| return no;
             const a = try self.authenticate(arena, req, call.now_ms);
             const user = a.user orelse return self.toLogin(arena, a, req.secure);
-            if (admin) {
+            // Whatever is answered from here on, refusals included, the session has told who asked.
+            var resp = try self.userRoute(row, call, user, a.session.?);
+            resp.user = user.id;
+            return resp;
+        }
+
+        /// The rest of `signedRoute`, for the account its session named.
+        fn userRoute(self: Self, row: Row, call: Call, user: model.LoginUser, s: session.Session) !Response {
+            const arena = call.arena;
+            const req = call.req;
+            if (row.access == .admin) {
                 if (!user.isPrivileged()) return self.notFound(arena);
                 if (methodRefusal(row.methods, req.method)) |no| return no;
             }
-            const s = a.session.?;
             if (req.method == .POST) {
                 if (!csrf.originOk(req.origin, req.host)) return self.forbidden(arena, .{}, req.secure);
                 if (!csrf.tokenMatches(&s.csrf, try forms.field(arena, req.body, "csrf"))) return self.forbidden(arena, .{}, req.secure);
             }
             var signed_call = call;
             signed_call.viewer = .{ .user = user, .csrf = try arena.dupe(u8, &s.csrf) };
-            var resp = try self.answer(signed_call);
-            resp.user = user.id;
-            return resp;
+            return self.answer(signed_call);
         }
 
         fn answer(self: Self, c: Call) !Response {
@@ -899,8 +906,11 @@ pub fn Ui(comptime Db: type) type {
         fn logout(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
             const sid = forms.cookie(req.cookie, cookieName(req.secure)) orelse return self.toLogin(arena, .{}, req.secure);
             const s = self.state.sessions.lookup(self.io, now_ms, sid, false) orelse return self.toLogin(arena, .{ .stale_cookie = true }, req.secure);
-            if (!csrf.originOk(req.origin, req.host)) return self.forbidden(arena, .{}, req.secure);
-            if (!csrf.tokenMatches(&s.csrf, try forms.field(arena, req.body, "csrf"))) return self.forbidden(arena, .{}, req.secure);
+            if (!csrf.originOk(req.origin, req.host) or !csrf.tokenMatches(&s.csrf, try forms.field(arena, req.body, "csrf"))) {
+                var no = try self.forbidden(arena, .{}, req.secure);
+                no.user = s.user_id;
+                return no;
+            }
             self.state.sessions.destroy(self.io, sid);
             var r = try self.redirect(arena, .see_other, "/login?msg=loggedout");
             r.set_cookie = clearCookie(req.secure);
@@ -1880,4 +1890,34 @@ test "a response names the signed-in user, for the access line" {
     try testing.expectEqual(@as(?u64, 7), (try fx.get("/login", me, t0)).user);
     const out = try fx.signedPost("/logout", me, "", t0);
     try testing.expectEqual(@as(?u64, 7), out.user);
+}
+
+test "a refused request of a signed-in user names them too" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try fx.addAccount(2, "boss", "boss@example.com", true);
+    const me = try fx.signIn(t0);
+    const token = try fx.csrfOf(me, t0);
+    const good = try std.fmt.allocPrint(fx.arena(), "csrf={s}", .{token});
+
+    // Not an admin: the pages under /a are not there.
+    const hidden = try fx.get("/a/users", me, t0);
+    try testing.expectEqual(http.Status.not_found, hidden.status);
+    try testing.expectEqual(@as(?u64, 7), hidden.user);
+    // An admin, with a method the page does not take.
+    const boss = try fx.signInAs("boss%40example.com", t0);
+    const method = try fx.get("/a/users/7/ban", boss, t0);
+    try testing.expectEqual(http.Status.method_not_allowed, method.status);
+    try testing.expectEqual(@as(?u64, 2), method.user);
+
+    // A wrong token, then another origin with the right one. Logout looks up the session itself.
+    for ([_][]const u8{ "/u/resetkey", "/logout" }) |path| {
+        const bad = try fx.post(path, "csrf=nope", me, t0 + 1);
+        try testing.expectEqual(http.Status.forbidden, bad.status);
+        try testing.expectEqual(@as(?u64, 7), bad.user);
+        const foreign = try fx.call(.{ .method = .POST, .path = path, .host = host, .cookie = me, .body = good, .client_ip = "1.2.3.4", .origin = "https://evil.example" }, t0 + 2);
+        try testing.expectEqual(http.Status.forbidden, foreign.status);
+        try testing.expectEqual(@as(?u64, 7), foreign.user);
+    }
 }
