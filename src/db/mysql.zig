@@ -31,6 +31,9 @@ pub const Error = error{
     QueryFailed,
     /// The server closed the connection (CR_SERVER_GONE_ERROR / CR_SERVER_LOST).
     ConnectionLost,
+    /// The connection was lost before the statement was sent, so it did not run. Only inside `Db`:
+    /// `run` reports it as `ConnectionLost`.
+    NotSent,
     DuplicateName,
     /// A reset found its token gone: another post took it first, or it never was this address's.
     TokenGone,
@@ -151,17 +154,38 @@ pub const Db = struct {
 
     /// Runs `op(conn, args...)`; on a lost connection reconnects once and retries.
     fn run(self: *Db, comptime op: anytype, args: anytype) !Payload(op) {
+        return (try self.runCounted(op, args)).value;
+    }
+
+    /// For a statement that says whether it changed a row. When the connection was lost while it ran,
+    /// a retry that changes no row cannot tell "no row may" from "the first attempt did": `check`
+    /// (1 when the row is as the statement would leave it, and the statement's own rule lets it) tells
+    /// them apart, so that the change is recorded and followed up (spec 2026-12-27-zup-audit-precision,
+    /// section 4).
+    fn runChange(self: *Db, comptime op: anytype, args: anytype, comptime check: anytype, check_args: anytype) !bool {
+        const r = try self.runCounted(op, args);
+        if (r.value or !r.maybe_applied) return r.value;
+        return try self.run(check, check_args) == 1;
+    }
+
+    /// `maybe_applied`: the answer is a retry's, and the first attempt had been sent.
+    fn runCounted(self: *Db, comptime op: anytype, args: anytype) !struct { value: Payload(op), maybe_applied: bool } {
         var attempt: usize = 0;
+        var maybe_applied = false;
         while (true) : (attempt += 1) {
             const lease = try self.acquire(attempt > 0);
             const result = @call(.auto, op, .{lease.conn} ++ args);
             if (result) |v| {
                 self.release(lease, true);
-                return v;
+                return .{ .value = v, .maybe_applied = maybe_applied };
             } else |err| {
-                self.release(lease, err != error.ConnectionLost);
-                if (err == error.ConnectionLost and attempt == 0) continue;
-                return err;
+                const lost = err == error.ConnectionLost or err == error.NotSent;
+                self.release(lease, !lost);
+                if (lost and attempt == 0) {
+                    maybe_applied = err == error.ConnectionLost;
+                    continue;
+                }
+                return if (err == error.NotSent) error.ConnectionLost else err;
             }
         }
     }
@@ -247,8 +271,8 @@ pub const Db = struct {
     pub fn findUploadById(self: *Db, arena: std.mem.Allocator, user_id: u64, id: u64) !?model.Upload {
         return self.run(findUploadByIdOp, .{ arena, user_id, id });
     }
-    pub fn deleteUpload(self: *Db, id: u64, user_id: u64) !void {
-        return self.run(deleteUploadOp, .{ id, user_id });
+    pub fn deleteUpload(self: *Db, id: u64, user_id: u64) !bool {
+        return self.runChange(deleteUploadOp, .{ id, user_id }, countByUser, .{ upload_gone, id });
     }
     pub fn maxUploadId(self: *Db, user_id: u64) !u64 {
         return self.run(maxUploadIdOp, .{user_id});
@@ -275,13 +299,13 @@ pub const Db = struct {
         return self.run(findAccountOp, .{ arena, id });
     }
     pub fn setBanned(self: *Db, actor_id: u64, target_id: u64, banned: bool, now: []const u8) !bool {
-        return self.run(setBannedOp, .{ actor_id, target_id, banned, now });
+        return self.runChange(setBannedOp, .{ actor_id, target_id, banned, now }, countByActor, .{ if (banned) user_banned else user_not_banned, target_id, actor_id });
     }
     pub fn deleteUser(self: *Db, actor_id: u64, target_id: u64) !bool {
-        return self.run(deleteUserOp, .{ actor_id, target_id });
+        return self.runChange(deleteUserOp, .{ actor_id, target_id }, countByUser, .{ user_gone, target_id });
     }
     pub fn adminDeleteUpload(self: *Db, actor_id: u64, target_id: u64, upload_id: u64) !bool {
-        return self.run(adminDeleteUploadOp, .{ actor_id, target_id, upload_id });
+        return self.runChange(adminDeleteUploadOp, .{ actor_id, target_id, upload_id }, countByUser, .{ upload_gone, upload_id });
     }
     pub fn countRequests(self: *Db, require_confirmed: bool) !u64 {
         return self.run(countRequestsOp, .{require_confirmed});
@@ -290,10 +314,10 @@ pub const Db = struct {
         return self.run(listRequestsOp, .{ arena, require_confirmed, limit, offset });
     }
     pub fn acceptUser(self: *Db, actor_id: u64, target_id: u64, require_confirmed: bool, now: []const u8) !bool {
-        return self.run(acceptUserOp, .{ actor_id, target_id, require_confirmed, now });
+        return self.runChange(acceptUserOp, .{ actor_id, target_id, require_confirmed, now }, countByActor, .{ user_accepted, target_id, actor_id });
     }
     pub fn rejectUser(self: *Db, actor_id: u64, target_id: u64, require_confirmed: bool) !bool {
-        return self.run(rejectUserOp, .{ actor_id, target_id, require_confirmed });
+        return self.runChange(rejectUserOp, .{ actor_id, target_id, require_confirmed }, countByUser, .{ user_gone, target_id });
     }
 };
 
@@ -309,7 +333,7 @@ const Stmt = struct {
             const err = classify(c.mysql_stmt_errno(s));
             log.warn("prepare failed: {s}", .{c.mysql_stmt_error(s)});
             _ = c.mysql_stmt_close(s);
-            return err;
+            return if (err == error.ConnectionLost) error.NotSent else err;
         }
         return .{ .s = s, .conn = conn };
     }
@@ -1033,7 +1057,7 @@ fn listUploadsBetweenOp(conn: *c.MYSQL, arena: std.mem.Allocator, user_id_in: u6
     return fetchUploads(st, arena, user_id_in);
 }
 
-fn deleteUploadOp(conn: *c.MYSQL, id_in: u64, user_id_in: u64) Error!void {
+fn deleteUploadOp(conn: *c.MYSQL, id_in: u64, user_id_in: u64) Error!bool {
     const st = try Stmt.open(conn, "DELETE FROM uploads WHERE id = ? AND user_id = ?");
     defer st.close();
     var id = id_in;
@@ -1042,9 +1066,38 @@ fn deleteUploadOp(conn: *c.MYSQL, id_in: u64, user_id_in: u64) Error!void {
     inU64(&params[0], &id);
     inU64(&params[1], &user_id);
     try st.execute(&params);
+    return st.affected() > 0;
 }
 
-/// One number from a statement whose only parameter is a user id.
+// What `runChange` asks after a retry that changed no row: 1 when the row is as wanted. A row that a
+// deletion's own rule keeps is still there; the updates repeat their rule (2c spec, section 4).
+const upload_gone = "SELECT CAST(COUNT(*) = 0 AS UNSIGNED) FROM uploads WHERE id = ?";
+const user_gone = "SELECT CAST(COUNT(*) = 0 AS UNSIGNED) FROM users WHERE id = ?";
+const may_write = "SELECT COUNT(*) FROM users WHERE id = ? AND id <> 1 AND id <> ? AND (admin = 0 OR ? = 1) AND ";
+const user_banned = may_write ++ "banned = 1";
+const user_not_banned = may_write ++ "banned = 0";
+const user_accepted = may_write ++ "enabled = 1 AND banned = 0";
+
+/// One number from a statement whose parameters are the account written to, then the writer twice.
+fn countByActor(conn: *c.MYSQL, sql: []const u8, target_in: u64, actor_in: u64) Error!u64 {
+    const st = try Stmt.open(conn, sql);
+    defer st.close();
+    var target = target_in;
+    var actor = actor_in;
+    var params: [3]c.MYSQL_BIND = undefined;
+    inU64(&params[0], &target);
+    inU64(&params[1], &actor);
+    inU64(&params[2], &actor);
+    try st.execute(&params);
+    var n: u64 = 0;
+    var res: [1]c.MYSQL_BIND = undefined;
+    outU64(&res[0], &n);
+    try st.bindResult(&res);
+    _ = try st.fetch();
+    return n;
+}
+
+/// One number from a statement whose only parameter is an id.
 fn countByUser(conn: *c.MYSQL, sql: []const u8, user_id_in: u64) Error!u64 {
     const st = try Stmt.open(conn, sql);
     defer st.close();
@@ -1310,18 +1363,19 @@ fn findAccountOp(conn: *c.MYSQL, arena: std.mem.Allocator, id_in: u64) Error!?mo
 
 fn setBannedOp(conn: *c.MYSQL, actor_in: u64, target_in: u64, banned_in: bool, now: []const u8) Error!bool {
     const st = try Stmt.open(conn, "UPDATE users SET banned = ?, updated_at = ? " ++
-        "WHERE id = ? AND id <> 1 AND id <> ? AND (admin = 0 OR ? = 1)");
+        "WHERE id = ? AND id <> 1 AND id <> ? AND (admin = 0 OR ? = 1) AND banned <> ?");
     defer st.close();
     var banned: u64 = @intFromBool(banned_in);
     var target = target_in;
     var actor = actor_in;
     var l: c_ulong = undefined;
-    var params: [5]c.MYSQL_BIND = undefined;
+    var params: [6]c.MYSQL_BIND = undefined;
     inU64(&params[0], &banned);
     inStr(&params[1], now, &l);
     inU64(&params[2], &target);
     inU64(&params[3], &actor);
     inU64(&params[4], &actor);
+    inU64(&params[5], &banned);
     try st.execute(&params);
     return st.affected() > 0;
 }

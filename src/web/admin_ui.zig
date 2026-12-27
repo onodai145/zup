@@ -85,29 +85,41 @@ pub fn users(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer) !ui
     }) };
 }
 
-/// Makes the account banned or not. Null when it is so; otherwise the answer to send.
+const Write = union(enum) {
+    changed,
+    /// It was so already: nothing to record.
+    unchanged,
+    /// Not done: the answer to send.
+    answer: ui.Response,
+};
+
+/// Makes the account banned or not.
 /// `action` names what the admin asked for, for the log of a refusal: a deletion bans first.
-fn writeBanned(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, banned_now: bool, action: []const u8, now_ms: i64) !?ui.Response {
+fn writeBanned(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, banned_now: bool, action: []const u8, now_ms: i64) !Write {
     var buf: [19]u8 = undefined;
     const now = clock.formatUtc(&buf, @intCast(@divFloor(now_ms, 1000)));
-    if (!try self.db.setBanned(v.user.id, id, banned_now, now)) {
+    const changed = try self.db.setBanned(v.user.id, id, banned_now, now);
+    if (!changed) {
         // No row changed. The rule comes before the state, so that a refused write is never
         // taken for one already done (2c spec, section 4).
-        const now_is = (try findTarget(self, arena, id)) orelse return try self.notFound(arena);
-        if (!mayManage(v.user.id, now_is)) return try refused(self, arena, v, id, action, true);
+        const now_is = (try findTarget(self, arena, id)) orelse return .{ .answer = try self.notFound(arena) };
+        if (!mayManage(v.user.id, now_is)) return .{ .answer = try refused(self, arena, v, id, action, true) };
         if (now_is.banned != banned_now) return error.AdminWriteFailed;
     }
     // A ban signs the account out. Lifting it signs it out too: a login that read the row before
     // the ban may have made its session after the ban, and must not come back to life now.
     _ = self.state.sessions.destroyAllForUser(self.io, id);
-    return null;
+    return if (changed) .changed else .unchanged;
 }
 
 pub fn setBanned(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, banned_now: bool, now_ms: i64) !ui.Response {
     const target = (try findTarget(self, arena, id)) orelse return self.notFound(arena);
     if (!mayManage(v.user.id, target)) return refused(self, arena, v, id, if (banned_now) "ban" else "unban", true);
-    if (try writeBanned(self, arena, v, id, banned_now, if (banned_now) "ban" else "unban", now_ms)) |answer| return answer;
-    self.state.audit.record(.{ .event = if (banned_now) .user_banned else .user_unbanned, .user = v.user.id, .ip = v.ip, .target = id, .target_name = target.name });
+    switch (try writeBanned(self, arena, v, id, banned_now, if (banned_now) "ban" else "unban", now_ms)) {
+        .answer => |answer| return answer,
+        .unchanged => {},
+        .changed => self.state.audit.record(.{ .event = if (banned_now) .user_banned else .user_unbanned, .user = v.user.id, .ip = v.ip, .target = id, .target_name = target.name }),
+    }
     return self.redirect(arena, .see_other, if (banned_now) "/a/users?done=banned" else "/a/users?done=unbanned");
 }
 
@@ -193,7 +205,10 @@ pub fn deleteUser(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer
     }
 
     // No new sign-in and no new upload while the files go.
-    if (try writeBanned(self, arena, v, id, true, "delete", now_ms)) |answer| return answer;
+    switch (try writeBanned(self, arena, v, id, true, "delete", now_ms)) {
+        .answer => |answer| return answer,
+        .changed, .unchanged => {},
+    }
 
     const Db = @TypeOf(self.db);
     const Rows = struct {
@@ -701,13 +716,22 @@ test "what an admin does is recorded with the target, and what is refused too" {
 
     _ = try fx.signedPost("/a/users/2/ban", me, "", t0);
     try testing.expectEqualStrings("level=warn scope=audit event=admin_refused user=7 ip=203.0.113.5 target=2 action=ban\n", try fx.takeAudit());
+    // Lifting a ban that is not there changes nothing.
+    _ = try fx.signedPost("/a/users/8/unban", me, "", t0);
+    try testing.expectEqualStrings("", try fx.takeAudit());
     _ = try fx.signedPost("/a/users/8/ban", me, "", t0);
     try testing.expectEqualStrings("level=info scope=audit event=user_banned user=7 ip=203.0.113.5 target=8 target_name=user\n", try fx.takeAudit());
+    try testing.expectEqualStrings("/a/users?done=banned", (try fx.signedPost("/a/users/8/ban", me, "", t0)).location.?);
+    try testing.expectEqualStrings("", try fx.takeAudit());
     _ = try fx.signedPost("/a/users/8/unban", me, "", t0);
     try testing.expectEqualStrings("level=info scope=audit event=user_unbanned user=7 ip=203.0.113.5 target=8 target_name=user\n", try fx.takeAudit());
+    _ = try fx.signedPost("/a/users/8/unban", me, "", t0);
+    try testing.expectEqualStrings("", try fx.takeAudit());
     _ = try fx.signedPost("/a/users/8/uploads/aaa.png/delete", me, "", t0);
     try testing.expectEqualStrings("level=info scope=audit event=upload_deleted user=7 ip=203.0.113.5 target=8 target_name=user file=aaa.png\n", try fx.takeAudit());
-    // One record for the account, none for each of its files.
+    // One record for the account, none for each of its files; a ban already there does not stop it.
+    _ = try fx.signedPost("/a/users/8/ban", me, "", t0);
+    _ = try fx.takeAudit();
     _ = try fx.signedPost("/a/users/8/delete", me, "", t0);
     try testing.expectEqualStrings("level=info scope=audit event=user_deleted user=7 ip=203.0.113.5 target=8 target_name=user\n", try fx.takeAudit());
 }

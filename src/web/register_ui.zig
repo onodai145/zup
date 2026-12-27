@@ -145,7 +145,12 @@ fn submit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail: *
     }
     const verdict = csrf.checkTime(&self.state.login_key, my_time, @divFloor(now_ms, 1000));
     if (verdict != .ok) {
-        refusedPost(self, req, .form);
+        refusedPost(self, req, switch (verdict) {
+            .ok => unreachable,
+            .too_early => .form_too_early,
+            .stale => .form_expired,
+            .forged => .form,
+        });
         return again(self, arena, &v.token, now_ms, .unprocessable_entity, name, email, null, msg_try_again);
     }
     const kept = my_time.?;
@@ -163,7 +168,7 @@ fn submit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail: *
                 return again(self, arena, &v.token, now_ms, .unprocessable_entity, name, email, kept, msg_captcha);
             },
             .unavailable => {
-                refusedPost(self, req, .captcha);
+                refusedPost(self, req, .captcha_unavailable);
                 return again(self, arena, &v.token, now_ms, .service_unavailable, name, email, kept, msg_captcha_unavailable);
             },
         }
@@ -1013,7 +1018,7 @@ test "registrations and refused posts are recorded" {
     _ = try send(&fx, form, .{ .honey = "bot" }, "203.0.113.5", waited);
     try testing.expectEqualStrings("level=warn scope=audit event=register_refused reason=honeypot ip=203.0.113.5\n", try fx.takeAudit());
     _ = try send(&fx, form, .{}, "203.0.113.5", t0 + 2_000);
-    try testing.expectEqualStrings("level=warn scope=audit event=register_refused reason=form ip=203.0.113.5\n", try fx.takeAudit());
+    try testing.expectEqualStrings("level=warn scope=audit event=register_refused reason=form_too_early ip=203.0.113.5\n", try fx.takeAudit());
     // A mistake in the form is not recorded.
     _ = try send(&fx, form, .{ .name = "me" }, "203.0.113.5", waited);
     try testing.expectEqualStrings("", try fx.takeAudit());
@@ -1035,6 +1040,30 @@ test "registrations and refused posts are recorded" {
     try testing.expectEqualStrings("level=warn scope=audit event=register_refused reason=rate_limited ip=203.0.113.5\n", try fx.takeAudit());
 }
 
+test "a refused time says whether the form was too new, too old or not this server's" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const form = try openForm(&fx, t0);
+    const stale = t0 + (24 * 60 * 60 + 10) * 1000;
+    const cases = [_]struct { my_time: []const u8, at: i64, reason: []const u8 }{
+        .{ .my_time = form.my_time, .at = t0 + 2_000, .reason = "form_too_early" },
+        .{ .my_time = form.my_time, .at = t0 - 100_000, .reason = "form_too_early" }, // the clock went back
+        .{ .my_time = form.my_time, .at = stale, .reason = "form_expired" },
+        .{ .my_time = "forged", .at = waited, .reason = "form" },
+        .{ .my_time = "", .at = waited, .reason = "form" },
+    };
+    for (cases, 0..) |c, n| {
+        const ip = try std.fmt.allocPrint(fx.arena(), "198.51.100.{d}", .{n + 1});
+        _ = try sendWith(&fx, form, c.my_time, .{}, ip, c.at);
+        const want = try std.fmt.allocPrint(fx.arena(), "level=warn scope=audit event=register_refused reason={s} ip={s}\n", .{ c.reason, ip });
+        try testing.expectEqualStrings(want, try fx.takeAudit());
+    }
+}
+
 test "a post the captcha stops is recorded" {
     var fx: Fx = undefined;
     try fx.setup("/z");
@@ -1047,6 +1076,9 @@ test "a post the captcha stops is recorded" {
     const form = try openForm(&fx, t0);
     _ = try send(&fx, form, .{ .token = "bad" }, "203.0.113.5", waited);
     try testing.expectEqualStrings("level=warn scope=audit event=register_refused reason=captcha ip=203.0.113.5\n", try fx.takeAudit());
+    fc.reply = .{ .failed = "timeout" };
+    _ = try send(&fx, form, .{ .token = "good" }, "203.0.113.5", waited);
+    try testing.expectEqualStrings("level=warn scope=audit event=register_refused reason=captcha_unavailable ip=203.0.113.5\n", try fx.takeAudit());
 }
 
 test "the first account: the registration, then the sign-in it starts" {

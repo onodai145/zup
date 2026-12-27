@@ -158,9 +158,10 @@ test "uploads: stats, the list's order, lookup by owner, deletion and batches" {
     try testing.expectEqual(@as(usize, 1), rest.len);
     try testing.expectEqualStrings("nul.png", rest[0].name);
 
-    try db.deleteUpload(new.id, 2); // not the owner: nothing happens
+    try testing.expect(!try db.deleteUpload(new.id, 2)); // not the owner: nothing happens
     try testing.expect((try db.findUploadByName(a, 1, "new.png")) != null);
-    try db.deleteUpload(new.id, 1);
+    try testing.expect(try db.deleteUpload(new.id, 1));
+    try testing.expect(!try db.deleteUpload(new.id, 1)); // already gone
     try testing.expect((try db.findUploadByName(a, 1, "new.png")) == null);
 }
 
@@ -457,6 +458,8 @@ test "admin: accounts with their counts, the guards of spec 2c, and the foreign 
     try testing.expect(!(try db.findAccount(a, 1)).?.banned and !(try db.findAccount(a, 6)).?.banned);
     try testing.expect(try db.setBanned(4, 5, true, now));
     try testing.expect((try db.findAccount(a, 5)).?.banned);
+    // The same again in a later second changes no row, though `updated_at` would differ.
+    try testing.expect(!try db.setBanned(4, 5, true, "2026-12-20 01:02:04"));
     try testing.expect(try db.setBanned(4, 5, false, now));
     try testing.expect(try db.setBanned(1, 6, true, now));
 
@@ -522,7 +525,7 @@ fn killZupConnections() !void {
     const conn = c.mysql_init(null) orelse return error.ConnectFailed;
     defer c.mysql_close(conn);
     if (c.mysql_real_connect(conn, "127.0.0.1", "root", "zup-test-root", "upste", 13306, null, 0) == null) return error.ConnectFailed;
-    if (c.mysql_query(conn, "SELECT id FROM information_schema.processlist WHERE user = 'zup'") != 0) return error.QueryFailed;
+    if (c.mysql_query(conn, "SELECT id FROM information_schema.processlist WHERE user = 'zup' AND command <> 'Killed'") != 0) return error.QueryFailed;
     const res = c.mysql_store_result(conn) orelse return error.QueryFailed;
     var ids: [16]u64 = undefined;
     var n: usize = 0;
@@ -563,6 +566,263 @@ test "every pooled connection stale: the single retry gets a fresh connection" {
     try testing.expect(u.admin);
     // ...and the pool keeps working afterwards.
     try testing.expect((try db.findUserByApiKey(arena_state.allocator(), "KEY1")) != null);
+}
+
+/// Two overlapping statements open (or reopen) both pooled connections.
+fn openBoth(db: *mysql.Db) !void {
+    const Worker = struct {
+        fn run(d: *mysql.Db) void {
+            d.execRaw("DO SLEEP(1)") catch {};
+        }
+    };
+    var group: std.Io.Group = .init;
+    var n: usize = 0;
+    while (n < 2) : (n += 1) try group.concurrent(testing.io, Worker.run, .{db});
+    try group.await(testing.io);
+}
+
+/// Both pooled connections open, then both cut on the server side.
+fn cut(db: *mysql.Db) !void {
+    try openBoth(db);
+    try killZupConnections();
+}
+
+/// What a test does to the server itself, on a connection of its own that can hold rows locked.
+const Server = struct {
+    conn: *mysql.c.MYSQL,
+
+    fn open() !Server {
+        const c = mysql.c;
+        const conn = c.mysql_init(null) orelse return error.ConnectFailed;
+        errdefer c.mysql_close(conn);
+        if (c.mysql_real_connect(conn, "127.0.0.1", "root", "zup-test-root", "upste", 13306, null, 0) == null) return error.ConnectFailed;
+        return .{ .conn = conn };
+    }
+
+    fn close(s: Server) void {
+        mysql.c.mysql_close(s.conn);
+    }
+
+    /// The first column of the first row; null when the statement gives no row.
+    fn query(s: Server, sql: [*:0]const u8) !?u64 {
+        const c = mysql.c;
+        if (c.mysql_query(s.conn, sql) != 0) return error.QueryFailed;
+        const res = c.mysql_store_result(s.conn) orelse return null;
+        defer c.mysql_free_result(res);
+        const row = c.mysql_fetch_row(res) orelse return null;
+        return try std.fmt.parseInt(u64, std.mem.span(row[0].?), 10);
+    }
+
+    /// How many connections the server has been asked for since it started.
+    fn connections(s: Server) !u64 {
+        const c = mysql.c;
+        if (c.mysql_query(s.conn, "SHOW GLOBAL STATUS LIKE 'Connections'") != 0) return error.QueryFailed;
+        const res = c.mysql_store_result(s.conn) orelse return error.QueryFailed;
+        defer c.mysql_free_result(res);
+        const row = c.mysql_fetch_row(res) orelse return error.QueryFailed;
+        return std.fmt.parseInt(u64, std.mem.span(row[1].?), 10);
+    }
+
+    /// Waits for a connection of `zup`, other than `other`, that is executing a statement.
+    fn waitExecuting(s: Server, other: u64) !u64 {
+        var buf: [192]u8 = undefined;
+        const sql = try std.fmt.bufPrint(&buf, "SELECT id FROM information_schema.processlist " ++
+            "WHERE user = 'zup' AND command = 'Execute' AND id <> {d} ORDER BY id DESC LIMIT 1\x00", .{other});
+        for (0..500) |_| {
+            if (try s.query(@ptrCast(sql.ptr))) |id| return id;
+            try testing.io.sleep(.fromMilliseconds(10), .awake);
+        }
+        return error.StatementNeverRan;
+    }
+};
+
+const Change = *const fn (db: *mysql.Db) anyerror!bool;
+
+fn runChangeOf(db: *mysql.Db, change: Change, out: *anyerror!bool) void {
+    out.* = change(db);
+}
+
+/// Runs `change` while every row is locked and `meanwhile` is done but not committed. The client
+/// gives up on the statement after its read timeout and retries; once the retry is waiting too,
+/// `meanwhile` is committed. The answer is therefore the retry's, and the first attempt had been sent.
+fn lostWhileRunning(server: Server, db: *mysql.Db, meanwhile: ?[*:0]const u8, change: Change) !bool {
+    _ = try server.query("BEGIN");
+    errdefer _ = server.query("ROLLBACK") catch {};
+    _ = try server.query("SELECT id FROM users FORCE INDEX (PRIMARY) FOR UPDATE");
+    _ = try server.query("SELECT id FROM uploads FORCE INDEX (PRIMARY) FOR UPDATE");
+    if (meanwhile) |sql| _ = try server.query(sql);
+    var result: anyerror!bool = error.NeverRan;
+    var group: std.Io.Group = .init;
+    errdefer group.cancel(testing.io);
+    try group.concurrent(testing.io, runChangeOf, .{ db, change, &result });
+    const first = try server.waitExecuting(0);
+    _ = try server.waitExecuting(first);
+    _ = try server.query("COMMIT");
+    try group.await(testing.io);
+    return result;
+}
+
+/// Accounts and uploads for the two tests below. 1: owner; 2: banned; 3: pending, unconfirmed;
+/// 4 and 6: admins; 5: user; 7: pending, confirmed.
+fn seedRetried(root: *mysql.Db) !void {
+    try reset(root);
+    try root.execRaw("INSERT INTO users (id, name, email, apikey, password, admin, enabled, banned, confirmed) VALUES " ++
+        "(4, 'admin2', 'a2@example.com', 'KEY4', 'x', 1, 1, 0, 1), " ++
+        "(5, 'user', 'u@example.com', 'KEY5', 'x', 0, 1, 0, 1), " ++
+        "(6, 'admin3', 'a3@example.com', 'KEY6', 'x', 1, 1, 0, 1), " ++
+        "(7, 'waiting', 'w@example.com', 'KEY7', 'x', 0, 0, 0, 1)");
+    try root.execRaw("INSERT INTO uploads (id, user_id, hash, name, size, original_name, original_hash) VALUES " ++
+        "(100, 5, 'h', 'a.txt', 1, 'a', 'a'), (101, 5, 'h', 'b.txt', 1, 'b', 'b'), " ++
+        "(102, 5, 'h', 'c.txt', 1, 'c', 'c'), (103, 6, 'h', 'd.txt', 1, 'd', 'd')");
+}
+
+/// `cut`, and the connections the server has had by then.
+fn cutAndCount(server: Server, db: *mysql.Db) !u64 {
+    try cut(db);
+    return server.connections();
+}
+
+test "a change that was lost before it was sent says what the retry did" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try seedRetried(&root);
+    var db = try connectAs("zup", "zup-test-pw");
+    defer db.deinit();
+    const server = try Server.open();
+    defer server.close();
+    const none: u64 = 99_999_999;
+    const now = "2026-12-20 01:02:03";
+
+    // The row is as asked for, but this statement cannot have made it so. A call that was retried
+    // has opened a connection of its own.
+    var before: u64 = 0;
+    before = try cutAndCount(server, &db);
+    try testing.expect(!try db.deleteUpload(none, 5));
+    try testing.expect(try server.connections() > before);
+    before = try cutAndCount(server, &db);
+    try testing.expect(!try db.adminDeleteUpload(4, 5, none));
+    try testing.expect(try server.connections() > before);
+    before = try cutAndCount(server, &db);
+    try testing.expect(!try db.setBanned(4, 2, true, now));
+    try testing.expect(try server.connections() > before);
+    before = try cutAndCount(server, &db);
+    try testing.expect(!try db.acceptUser(4, 5, false, now));
+    try testing.expect(try server.connections() > before);
+    before = try cutAndCount(server, &db);
+    try testing.expect(!try db.rejectUser(4, none, false));
+    try testing.expect(try server.connections() > before);
+    before = try cutAndCount(server, &db);
+    try testing.expect(!try db.deleteUser(4, none));
+    try testing.expect(try server.connections() > before);
+
+    before = try cutAndCount(server, &db);
+    try testing.expect(try db.setBanned(4, 5, true, now));
+    try testing.expect(try server.connections() > before);
+}
+
+test "a change that was lost while it ran counts as done when the row is as it would leave it" {
+    var root = try connectAs("root", "zup-test-root");
+    defer root.deinit();
+    try seedRetried(&root);
+    var db = try mysql.Db.init(testing.allocator, testing.io, .{
+        .host = "127.0.0.1",
+        .port = 13306,
+        .database = "upste",
+        .username = "zup",
+        .password = "zup-test-pw",
+        .pool_size = 2,
+        .io_timeout_s = 1,
+    });
+    defer db.deinit();
+    const server = try Server.open();
+    defer server.close();
+    const at = "2026-12-20 01:02:03";
+
+    const Case = struct { meanwhile: ?[*:0]const u8, done: bool, change: Change };
+    const cases = [_]Case{
+        // Refused by the statement's own rule, although the row may look done: never counted.
+        .{
+            .meanwhile = "UPDATE users SET banned = 1 WHERE id = 6",
+            .done = false,
+            .change = struct {
+                fn f(d: *mysql.Db) anyerror!bool {
+                    return d.setBanned(4, 6, true, at); // another admin only by #1
+                }
+            }.f,
+        },
+        .{ .meanwhile = null, .done = false, .change = struct {
+            fn f(d: *mysql.Db) anyerror!bool {
+                return d.acceptUser(4, 6, false, at);
+            }
+        }.f },
+        .{ .meanwhile = null, .done = false, .change = struct {
+            fn f(d: *mysql.Db) anyerror!bool {
+                return d.rejectUser(4, 6, false);
+            }
+        }.f },
+        .{ .meanwhile = null, .done = false, .change = struct {
+            fn f(d: *mysql.Db) anyerror!bool {
+                return d.deleteUser(4, 6);
+            }
+        }.f },
+        .{
+            .meanwhile = null,
+            .done = false,
+            .change = struct {
+                fn f(d: *mysql.Db) anyerror!bool {
+                    return d.deleteUpload(102, 6); // not the owner
+                }
+            }.f,
+        },
+        .{ .meanwhile = null, .done = false, .change = struct {
+            fn f(d: *mysql.Db) anyerror!bool {
+                return d.adminDeleteUpload(4, 6, 103);
+            }
+        }.f },
+        // The row ended up as asked for: the first attempt may have done it.
+        .{ .meanwhile = "DELETE FROM uploads WHERE id = 100", .done = true, .change = struct {
+            fn f(d: *mysql.Db) anyerror!bool {
+                return d.deleteUpload(100, 5);
+            }
+        }.f },
+        .{ .meanwhile = "DELETE FROM uploads WHERE id = 101", .done = true, .change = struct {
+            fn f(d: *mysql.Db) anyerror!bool {
+                return d.adminDeleteUpload(4, 5, 101);
+            }
+        }.f },
+        .{ .meanwhile = "UPDATE users SET banned = 1 WHERE id = 5", .done = true, .change = struct {
+            fn f(d: *mysql.Db) anyerror!bool {
+                return d.setBanned(4, 5, true, at);
+            }
+        }.f },
+        .{ .meanwhile = "UPDATE users SET banned = 0 WHERE id = 5", .done = true, .change = struct {
+            fn f(d: *mysql.Db) anyerror!bool {
+                return d.setBanned(4, 5, false, at);
+            }
+        }.f },
+        .{ .meanwhile = "UPDATE users SET enabled = 1 WHERE id = 7", .done = true, .change = struct {
+            fn f(d: *mysql.Db) anyerror!bool {
+                return d.acceptUser(4, 7, true, at);
+            }
+        }.f },
+        .{ .meanwhile = "DELETE FROM users WHERE id = 3", .done = true, .change = struct {
+            fn f(d: *mysql.Db) anyerror!bool {
+                return d.rejectUser(4, 3, false);
+            }
+        }.f },
+        .{ .meanwhile = "DELETE FROM users WHERE id = 5", .done = true, .change = struct {
+            fn f(d: *mysql.Db) anyerror!bool {
+                return d.deleteUser(4, 5);
+            }
+        }.f },
+    };
+    for (cases, 0..) |case, i| {
+        const got = try lostWhileRunning(server, &db, case.meanwhile, case.change);
+        testing.expectEqual(case.done, got) catch |err| {
+            std.debug.print("case {d}\n", .{i});
+            return err;
+        };
+    }
 }
 
 test "a silent server times out as ConnectionLost" {

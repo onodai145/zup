@@ -126,17 +126,29 @@ time=2026-12-27T04:03:27.010Z level=warn scope=audit event=login_failed reason=b
 |---|---|---|
 | `login` | info | `user`、`via`(`password`、`password_reset`、`register`) |
 | `logout` | info | `user` |
-| `login_failed` | warn | `reason`(`bad_credentials`、`banned`、`not_approved`、`not_confirmed`、`rate_limited`、`busy`)、分かれば `user` |
+| `login_failed` | warn | `reason`(`bad_credentials`、`banned`、`not_approved`、`not_confirmed`、`rate_limited`、`address_rate_limited`、`busy`)、分かれば `user` |
 | `upload` | info | `user`、`file` |
 | `upload_refused` | warn | `reason`(`missing_api_key`、`invalid_api_key`、`banned`、`not_approved`、`not_confirmed`、`quota`、`rate_limited`)、分かれば `user` |
 | `delete` | info | `user`、`file`(全件削除は、1 件に 1 行) |
 | `apikey_reset` | info | `user` |
 | `register`、`register_confirmed`、`password_reset_requested`、`password_reset` | info | `user` |
-| `register_refused` | warn | `reason`(`rate_limited`、`honeypot`、`form`、`captcha`) |
-| `password_reset_refused` | warn | `reason`(`rate_limited`、`captcha`)。`rate_limited` には、同じアドレスの 1 時間 3 通の上限も含む(画面の応答は変わらない) |
+| `register_refused` | warn | `reason`(`rate_limited`、`honeypot`、`form`、`form_too_early`、`form_expired`、`captcha`、`captcha_unavailable`) |
+| `password_reset_refused` | warn | `reason`(`rate_limited`、`address_rate_limited`、`captcha`、`captcha_unavailable`) |
 | `user_banned`、`user_unbanned`、`user_accepted`、`user_rejected`、`user_deleted` | info | `user`(管理者)、`target`、`target_name` |
 | `upload_deleted` | info | `user`(管理者)、`target`、`target_name`、`file` |
 | `admin_refused` | warn | `user`(管理者)、`target`、`action`(`ban`、`unban`、`delete`、`delete_upload`、`accept`、`reject`) |
+
+理由の読み方:
+
+- `rate_limited` は接続元の上限。`address_rate_limited` は、ログインではアドレスと接続元の組の上限(1 つの接続元が同じアドレスを繰り返し試した)、パスワードの再設定ではアドレスの 1 時間 3 通の上限(画面の応答は変わらない)。複数の接続元から 1 つのアカウントを狙う試みは、ログインの理由だけでは分からない。
+- `form_too_early` は表示から 5 秒未満(未来の時刻を含む)、`form_expired` は 24 時間超。`form` は時刻の署名がないか不正で、zup の再起動より前に開いた画面の送信もここに入る。
+- `captcha` はトークンがないか拒否された、`captcha_unavailable` は提供元に問い合わせられないか、応答が使えない。
+
+記録と実際の操作:
+
+- `user_banned` / `user_unbanned` は状態が変わったとき、`delete` は行を消したときだけ記録する。
+- BAN、解除、承認、却下、ユーザーとファイルの削除は、文の実行中に DB の接続が切れて再試行した場合、0 件でも、行が目的の状態になっていれば行ったものとして記録する。先に行った操作でその状態になっていたときも区別できないので、記録と通知メールが 2 回になることがある。
+- 登録、メールの確認、パスワードの再設定は、DB の反映の直後に接続が切れると、記録が残らないことがある。
 
 アップロードの記録の注意:
 
@@ -291,7 +303,7 @@ GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'12
 - 順序: 登録は、回数制限、honeypot、最短時間、形式の検査、**キャプチャ**、名前とメールの重複、bcrypt。リセットの依頼は、回数制限、メールの形式、**キャプチャ**、リンクのメール。キャプチャを通らない投稿は、名前やメールの存在を教えず、bcrypt も動かさない。形式の誤りで断る投稿は、提供元に問い合わせない(トークンは 1 回しか使えない。有効期間は、reCAPTCHA が 2 分、Turnstile が 300 秒、hCaptcha が 120 秒)。
 - 失敗: トークンがない、空、4096 バイトを超える、または提供元が「通さない」と言った: 422 `A valid captcha is required.`(旧と同じ文言)。提供元に届かない、5 秒で終わらない、HTTP が 200 でない、JSON でない: **503 `The captcha could not be checked. Please try again in a moment.` で、通さない**(ボットが検証を邪魔できても、キャプチャが外れないように)。どちらも、入力のしなおしは、新しいウィジェットで。
 - **提供元が止まると、登録とリセットの依頼ができなくなる**(既存のユーザーのログインとアップロードには、影響しない)。すぐに外すには、`CAPTCHA_PROVIDER=none` にして、再起動する。
-- ログ(`warn`): `captcha: a token was refused for <接続元>: <error-codes>`、`captcha: the provider could not be asked (<理由>), for <接続元>`、`captcha: the provider answered with status <N>, ...`。応答が使えないときの 503 は、理由ごとに、`captcha: the answer of the provider is not JSON, for <接続元>`、`... is not an object`、`... has no success`、`the success of the provider is not a boolean` のいずれかが出る。トークンがない、空、長すぎる投稿は、`warn` の行を出さず、`audit` の `register_refused` / `password_reset_refused`(`reason=captcha`)に残る。`error-codes` に `invalid-input-secret` や `missing-input-secret` が出たら、運用の設定の誤り(秘密鍵)。**秘密鍵、トークン、提供元の応答の本文は、ログに書かない。**
+- ログ(`warn`): `captcha: a token was refused for <接続元>: <error-codes>`、`captcha: the provider could not be asked (<理由>), for <接続元>`、`captcha: the provider answered with status <N>, ...`。応答が使えないときの 503 は、理由ごとに、`captcha: the answer of the provider is not JSON, for <接続元>`、`... is not an object`、`... has no success`、`the success of the provider is not a boolean` のいずれかが出る。トークンがない、空、長すぎる投稿は、`warn` の行を出さず、`audit` の `register_refused` / `password_reset_refused`(`reason=captcha`)に残る。提供元に問い合わせられないときや応答が使えないときは、同じ event の `reason=captcha_unavailable` になる。`error-codes` に `invalid-input-secret` や `missing-input-secret` が出たら、運用の設定の誤り(秘密鍵)。**秘密鍵、トークン、提供元の応答の本文は、ログに書かない。**
 - 提供元のスクリプトに SRI(`integrity`)は付けない(提供元が更新し続けるため)。代わりに、CSP で、この 2 つのページにだけ、提供元のホストだけを許す。スクリプトが乗っ取られると、この 2 つのページが影響を受ける(ログイン後の画面は、CSP が許さないので、受けない)。
 - JavaScript が無効なとき: ウィジェットが出ず、`<noscript>` が理由を伝える。投稿は 422 になる。
 
