@@ -4,7 +4,7 @@
 
 **Goal:** Make the `audit` lines say what really happened (issue #53): separate reasons for different events, no record for a change that changed nothing, no lost record for a change that was made.
 
-**Architecture:** New values in `audit.Reason`, assigned where each refusal happens. The DB statements say whether they changed a row (`setBanned` gets `banned <> ?`, `deleteUpload` returns `bool`), and the handlers record only then. A statement retried after a lost connection counts as a change.
+**Architecture:** New values in `audit.Reason`, assigned where each refusal happens. The DB statements say whether they changed a row (`setBanned` gets `banned <> ?`, `deleteUpload` returns `bool`), and the handlers record only then. A statement retried after a lost connection that changes no row counts as a change when the row is as the statement would leave it.
 
 **Tech Stack:** Zig 0.17.1 (`mise`), libmariadb, MySQL/MariaDB in Docker for the DB and e2e tests.
 
@@ -21,7 +21,7 @@
 
 ## Review Focus
 
-1. A statement retried after a lost connection that matches no row: counted as done (Task 5, DB test).
+1. A retried statement that its own guard refuses: not counted as done, so no file is deleted and no mail sent (Task 5, DB test).
 2. A second BAN in a later second, on real MySQL, where `updated_at` differs: no change, no record (Task 4, DB test).
 3. A form time from the future (clock set back): `form_too_early`, not `form` (Task 1).
 4. Deleting an account that is already banned: the deletion goes on and records `user_deleted` only (Task 4).
@@ -541,11 +541,11 @@ git add src/db/mysql.zig src/web/admin_ui.zig src/db_tests.zig
 git commit -m "fix(audit): record a ban only when it changes the account"
 ```
 
-### Task 5: Count a retried change as done
+### Task 5: Keep the record of a change that was retried
 
 **Files:**
 - Modify: `src/db/mysql.zig` (`run`, and the six methods)
-- Test: `src/db_tests.zig`
+- Test: `src/db_tests.zig` (and `killZupConnections`)
 
 **Interfaces:**
 - Consumes: `deleteUpload !bool` (Task 3), `setBanned` with `banned <> ?` (Task 4).
@@ -558,7 +558,7 @@ git commit -m "fix(audit): record a ban only when it changes the account"
 fn openBoth(db: *mysql.Db) !void {
     const Worker = struct {
         fn run(d: *mysql.Db) void {
-            d.execRaw("DO SLEEP(0.3)") catch {};
+            d.execRaw("DO SLEEP(1)") catch {};
         }
     };
     var group: std.Io.Group = .init;
@@ -567,49 +567,68 @@ fn openBoth(db: *mysql.Db) !void {
     try group.await(testing.io);
 }
 
-test "a change that had to be retried counts as done, though no row matches any more" {
+/// Both pooled connections open, then both cut on the server side.
+fn cut(db: *mysql.Db) !void {
+    try openBoth(db);
+    try killZupConnections();
+}
+
+test "a retried change counts as done only when the row is as the change would leave it" {
     var root = try connectAs("root", "zup-test-root");
     defer root.deinit();
-    try reset(&root);
+    try reset(&root); // 1: owner; 2: banned, enabled; 3: pending, unconfirmed
     var db = try connectAs("zup", "zup-test-pw");
     defer db.deinit();
     const none: u64 = 99_999_999;
     const now = "2026-12-20 01:02:03";
+    try db.insertUpload(.{ .user_id = 1, .hash = "h", .name = "one.txt", .size = 1, .original_name = "one.txt", .original_hash = "one.txt", .now = now });
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const one = (try db.findUploadByName(arena_state.allocator(), 1, "one.txt")).?;
 
-    // Nothing matches: false while the connection holds.
+    // While the connection holds, no row changed is no change, whatever the row says.
     try testing.expect(!try db.deleteUpload(none, 1));
-    try testing.expect(!try db.adminDeleteUpload(1, none, none));
-    try testing.expect(!try db.setBanned(1, none, true, now));
-    try testing.expect(!try db.acceptUser(1, none, false, now));
+    try testing.expect(!try db.adminDeleteUpload(1, 1, none));
+    try testing.expect(!try db.setBanned(1, 2, true, now));
+    try testing.expect(!try db.acceptUser(1, 1, false, now));
     try testing.expect(!try db.rejectUser(1, none, false));
     try testing.expect(!try db.deleteUser(1, none));
 
-    // Lost and retried: the first attempt may have been the one that changed the row.
-    try openBoth(&db);
-    try killZupConnections();
+    // Retried, and the row is as asked: the first attempt may have done it.
+    try cut(&db);
     try testing.expect(try db.deleteUpload(none, 1));
-    try openBoth(&db);
-    try killZupConnections();
-    try testing.expect(try db.adminDeleteUpload(1, none, none));
-    try openBoth(&db);
-    try killZupConnections();
-    try testing.expect(try db.setBanned(1, none, true, now));
-    try openBoth(&db);
-    try killZupConnections();
-    try testing.expect(try db.acceptUser(1, none, false, now));
-    try openBoth(&db);
-    try killZupConnections();
+    try cut(&db);
+    try testing.expect(try db.adminDeleteUpload(1, 1, none));
+    try cut(&db);
+    try testing.expect(try db.setBanned(1, 2, true, now));
+    try cut(&db);
+    try testing.expect(try db.acceptUser(1, 1, false, now));
+    try cut(&db);
     try testing.expect(try db.rejectUser(1, none, false));
-    try openBoth(&db);
-    try killZupConnections();
+    try cut(&db);
     try testing.expect(try db.deleteUser(1, none));
+
+    // Retried, and the row is not as asked (a guard refused): still no change.
+    try cut(&db);
+    try testing.expect(!try db.deleteUpload(one.id, 2));
+    try cut(&db);
+    try testing.expect(!try db.adminDeleteUpload(1, 2, one.id)); // not that account's
+    try cut(&db);
+    try testing.expect(!try db.setBanned(1, 1, true, now)); // never #1
+    try cut(&db);
+    try testing.expect(!try db.acceptUser(1, 3, true, now)); // not confirmed
+    try cut(&db);
+    try testing.expect(!try db.rejectUser(1, 1, false));
+    try cut(&db);
+    try testing.expect(!try db.deleteUser(1, 1));
+    try testing.expect((try db.findAccount(arena_state.allocator(), 1)) != null);
 }
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
 
 Run: `zig build test-db -Dmariadb-include=/usr/include/mysql`
-Expected: FAIL at the first `expect(try ...)` after a kill.
+Expected: FAIL at the first `expect(try ...)` after a `cut`.
 
 - [ ] **Step 3: Implement**
 
@@ -621,12 +640,14 @@ Expected: FAIL at the first `expect(try ...)` after a kill.
         return (try self.runCounted(op, args)).value;
     }
 
-    /// For a statement that says whether it changed a row. A retry cannot tell "no row matches"
-    /// from "the first attempt changed it, then the connection was lost", so it counts as a change:
-    /// a record too many is better than one that is missing (spec 2026-12-27-zup-audit-precision, section 4).
-    fn runChange(self: *Db, comptime op: anytype, args: anytype) !bool {
+    /// For a statement that says whether it changed a row. A retry that changes none cannot tell "no
+    /// row may" from "the first attempt did, then the connection was lost": `check` (one number for the
+    /// parameter `id`, 1 when the row is as the statement would leave it) tells them apart, so that the
+    /// change is recorded and followed up (spec 2026-12-27-zup-audit-precision, section 4).
+    fn runChange(self: *Db, comptime op: anytype, args: anytype, check: []const u8, id: u64) !bool {
         const r = try self.runCounted(op, args);
-        return r.value or r.retried;
+        if (r.value or !r.retried) return r.value;
+        return try self.run(countByUser, .{ check, id }) == 1;
     }
 
     fn runCounted(self: *Db, comptime op: anytype, args: anytype) !struct { value: Payload(op), retried: bool } {
@@ -646,7 +667,47 @@ Expected: FAIL at the first `expect(try ...)` after a kill.
     }
 ```
 
-In `deleteUpload`, `setBanned`, `deleteUser`, `adminDeleteUpload`, `acceptUser` and `rejectUser`, change `return self.run(` to `return self.runChange(`. No other method changes.
+At file level, next to the other statements:
+
+```zig
+// What `runChange` asks after a retry that changed no row: 1 when the row is as wanted.
+const upload_gone = "SELECT CAST(COUNT(*) = 0 AS UNSIGNED) FROM uploads WHERE id = ?";
+const user_gone = "SELECT CAST(COUNT(*) = 0 AS UNSIGNED) FROM users WHERE id = ?";
+const user_banned = "SELECT COUNT(*) FROM users WHERE id = ? AND banned = 1";
+const user_not_banned = "SELECT COUNT(*) FROM users WHERE id = ? AND banned = 0";
+const user_accepted = "SELECT COUNT(*) FROM users WHERE id = ? AND enabled = 1 AND banned = 0";
+```
+
+The six methods (no other method changes):
+
+```zig
+    pub fn deleteUpload(self: *Db, id: u64, user_id: u64) !bool {
+        return self.runChange(deleteUploadOp, .{ id, user_id }, upload_gone, id);
+    }
+```
+
+```zig
+    pub fn setBanned(self: *Db, actor_id: u64, target_id: u64, banned: bool, now: []const u8) !bool {
+        return self.runChange(setBannedOp, .{ actor_id, target_id, banned, now }, if (banned) user_banned else user_not_banned, target_id);
+    }
+    pub fn deleteUser(self: *Db, actor_id: u64, target_id: u64) !bool {
+        return self.runChange(deleteUserOp, .{ actor_id, target_id }, user_gone, target_id);
+    }
+    pub fn adminDeleteUpload(self: *Db, actor_id: u64, target_id: u64, upload_id: u64) !bool {
+        return self.runChange(adminDeleteUploadOp, .{ actor_id, target_id, upload_id }, upload_gone, upload_id);
+    }
+```
+
+```zig
+    pub fn acceptUser(self: *Db, actor_id: u64, target_id: u64, require_confirmed: bool, now: []const u8) !bool {
+        return self.runChange(acceptUserOp, .{ actor_id, target_id, require_confirmed, now }, user_accepted, target_id);
+    }
+    pub fn rejectUser(self: *Db, actor_id: u64, target_id: u64, require_confirmed: bool) !bool {
+        return self.runChange(rejectUserOp, .{ actor_id, target_id, require_confirmed }, user_gone, target_id);
+    }
+```
+
+In `src/db_tests.zig`, `killZupConnections` is now called many times in a row, and a connection killed just before may still be listed: its query becomes `SELECT id FROM information_schema.processlist WHERE user = 'zup' AND command <> 'Killed'`.
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
@@ -661,7 +722,7 @@ Expected: PASS
 
 ```bash
 git add src/db/mysql.zig src/db_tests.zig
-git commit -m "fix(db): count a retried change as done so its record is kept"
+git commit -m "fix(db): keep the record of a change that was retried"
 ```
 
 ### Task 6: Document, then verify everything
@@ -694,7 +755,7 @@ Between the table and `アップロードの記録の注意:`, add:
 記録と実際の操作:
 
 - `user_banned` / `user_unbanned` は状態が変わったとき、`delete` は行を消したときだけ記録する。
-- DB の接続が切れて文を再試行した場合、BAN、解除、承認、却下、ユーザーとファイルの削除は、0 件でも行ったものとして記録する。接続断と同じ操作の競合が重なると、記録と通知メールが 2 回になることがある。
+- DB の接続が切れて文を再試行した場合、BAN、解除、承認、却下、ユーザーとファイルの削除は、0 件でも、行が目的の状態になっていれば行ったものとして記録する。接続断と同じ操作の競合が重なると、記録と通知メールが 2 回になることがある。
 - 登録、メールの確認、パスワードの再設定は、DB の反映の直後に接続が切れると、記録が残らないことがある。
 ```
 
