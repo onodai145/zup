@@ -683,7 +683,7 @@ def refusals():
         time.sleep(4)
         got = refused_lines(srv, "no_data_timeout")
         check("refused: ten lines for forty timeouts", len(got) == 10, len(got))
-        time.sleep(60)
+        time.sleep(62)
         got = refused_lines(srv, "no_data_timeout suppressed=30$")
         check("refused: then the count of the rest", len(got) == 1, refused_lines(srv)[-3:])
         for s in held:

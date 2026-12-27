@@ -215,7 +215,8 @@ pub const Guard = struct {
         defer self.writeRefused(&lines);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (!conn.answering) self.report(io, now_ms, conn, .invalid, status, &lines);
+        // dusty's one 503 of its own answers a request that came in while it was stopping: not a bad request.
+        if (!conn.answering and status != 503) self.report(io, now_ms, conn, .invalid, status, &lines);
     }
 
     /// The task is about to close `conn`. A request that began, and that nothing answered or cut, was given up
@@ -983,4 +984,16 @@ test "refusals: the watchdog writes the count a window left out" {
     g.sweep(t.io, 60_010);
     try t.expectEqual(@as(?u64, 2), seen[0].suppressed);
     try expectSeen(&.{.no_data_timeout});
+}
+
+test "refusals: the 503 of a server that is stopping is not a refusal" {
+    var g = testGuard();
+    defer g.deinit();
+    var l: refused.Log = .{};
+    watchRefusals(&g, &l);
+    const c = accept(&g, 1);
+    defer g.release(t.io, c);
+    receive(&g, c, 0);
+    g.responding(t.io, 1, c, 503);
+    try expectSeen(&.{});
 }
