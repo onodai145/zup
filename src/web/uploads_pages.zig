@@ -63,6 +63,41 @@ pub fn list(arena: std.mem.Allocator, ctx: pages.Ctx, v: ListView) pages.Error![
     return pages.render(arena, views.List, .{ try pages.shell(arena, ctx, "My Uploads", v.signed), v });
 }
 
+/// One square of the calendar (Issue #38).
+pub const Cell = struct {
+    /// 0: before the 1st or after the last day.
+    day: u8 = 0,
+    /// `YYYY-MM-DD`, for the link to that day's search; empty for a day without uploads.
+    date: []const u8 = "",
+    /// `1 file`, `3 files`; empty without uploads.
+    label: []const u8 = "",
+    /// The numbers of the uploads whose thumbnails are shown.
+    pictures: []const u64 = &.{},
+};
+
+pub const MonthLink = struct {
+    /// `YYYY-MM`, for `?month=`.
+    month: []const u8,
+    label: []const u8,
+};
+
+pub const CalendarView = struct {
+    signed: pages.Signed,
+    /// `December 2026`.
+    title: []const u8,
+    /// Each null past 1970-01 or 9999-12.
+    previous_year: ?MonthLink,
+    previous_month: ?MonthLink,
+    next_month: ?MonthLink,
+    next_year: ?MonthLink,
+    /// Sunday first.
+    weeks: []const [7]Cell,
+};
+
+pub fn calendar(arena: std.mem.Allocator, ctx: pages.Ctx, v: CalendarView) pages.Error![]const u8 {
+    return pages.render(arena, views.Calendar, .{ try pages.shell(arena, ctx, "Upload Calendar", v.signed), v });
+}
+
 pub const ConfirmView = struct {
     signed: pages.Signed,
     name: []const u8,

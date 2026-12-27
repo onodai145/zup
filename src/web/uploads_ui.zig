@@ -4,6 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const audit = @import("../audit.zig");
+const upload_calendar = @import("calendar.zig");
 const format = @import("../format.zig");
 const forms = @import("forms.zig");
 const model = @import("../model.zig");
@@ -75,6 +76,72 @@ pub fn list(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer) !ui.
         .page = page,
         .last_page = last,
         .search = .{ .fields = search.fields, .query = search.query, .matches = matches },
+    }) };
+}
+
+/// The rows the list would put a picture on (uploads.zt, `Line`).
+fn hasThumbnail(name: []const u8) bool {
+    return names.isValidName(name) and view.isImage(name);
+}
+
+fn noThumbnail(_: []const u8) bool {
+    return false;
+}
+
+/// The link `by` months away: a year back, a month back, a month on or a year on.
+fn monthLink(arena: Allocator, from: upload_calendar.Month, by: i32) Allocator.Error!?view.MonthLink {
+    const to = upload_calendar.shift(from, by) orelse return null;
+    const short = upload_calendar.monthName(to)[0..3];
+    return .{
+        .month = try std.fmt.allocPrint(arena, "{d:0>4}-{d:0>2}", .{ to.year, to.month }),
+        .label = switch (by) {
+            -12 => try std.fmt.allocPrint(arena, "« {d}", .{to.year}),
+            -1 => try std.fmt.allocPrint(arena, "‹ {s}", .{short}),
+            1 => try std.fmt.allocPrint(arena, "{s} ›", .{short}),
+            else => try std.fmt.allocPrint(arena, "{d} »", .{to.year}),
+        },
+    };
+}
+
+/// `GET /u/uploads/calendar?month=YYYY-MM` (Issue #38): the days of a month in the user's zone, with how many uploads
+/// each has and the newest pictures. A day links to the search of that day, which finds as many.
+pub fn calendar(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer, now_ms: i64) !ui.Response {
+    const prefs = (try self.db.findPreferences(arena, v.user.id)) orelse model.Preferences{};
+    const zone = try tz.open(arena, self.io, self.state.zone_dir, prefs.timezone);
+    const asked = try forms.field(arena, req.query, "month");
+    const month = (if (asked) |s| upload_calendar.parseMonth(s) else null) orelse
+        upload_calendar.monthAt(zone, @divFloor(now_ms, 1000));
+
+    var starts_buf: [upload_calendar.max_starts]i64 = undefined;
+    const starts = upload_calendar.dayStarts(zone, month, &starts_buf);
+    // All of the month's rows, by the search's own conditions: the counts are the ones the search finds.
+    const filter: model.UploadFilter = .{ .from = starts[0], .until = starts[starts.len - 1] };
+    const rows = try self.db.listUploads(arena, v.user.id, filter, std.math.maxInt(u64), 0);
+    // Without thumbnails the pictures would be the files themselves, a month of them: none are shown.
+    const picture: *const fn ([]const u8) bool = if (self.state.thumbs != null) &hasThumbnail else &noThumbnail;
+    var days_buf: [upload_calendar.max_starts - 1]upload_calendar.Day = undefined;
+    const days = upload_calendar.group(rows, starts, picture, &days_buf);
+
+    const lead: usize = upload_calendar.firstWeekday(month);
+    const weeks = try arena.alloc([7]view.Cell, (lead + days.len + 6) / 7);
+    for (weeks) |*week| week.* = @splat(.{});
+    for (days, 0..) |d, i| {
+        const cell = &weeks[(lead + i) / 7][(lead + i) % 7];
+        cell.day = @intCast(i + 1);
+        if (d.count == 0) continue;
+        cell.date = try std.fmt.allocPrint(arena, "{d:0>4}-{d:0>2}-{d:0>2}", .{ month.year, month.month, cell.day });
+        cell.label = try std.fmt.allocPrint(arena, "{d} {s}", .{ d.count, if (d.count == 1) "file" else "files" });
+        cell.pictures = try arena.dupe(u64, d.pictures[0..d.shown]);
+    }
+
+    return .{ .body = try view.calendar(arena, self.ctx(), .{
+        .signed = try self.signed(v),
+        .title = try std.fmt.allocPrint(arena, "{s} {d}", .{ upload_calendar.monthName(month), month.year }),
+        .previous_year = try monthLink(arena, month, -12),
+        .previous_month = try monthLink(arena, month, -1),
+        .next_month = try monthLink(arena, month, 1),
+        .next_year = try monthLink(arena, month, 12),
+        .weeks = weeks,
     }) };
 }
 
@@ -329,6 +396,166 @@ test "the list needs a session and shows only the known messages" {
     try testing.expect(has((try fx.getQuery("/u/uploads", "done=deleted_all", me, t0)).body, "All your uploads have been deleted."));
     const unknown = try fx.getQuery("/u/uploads", "done=%3Cscript%3E", me, t0);
     try testing.expect(!has(unknown.body, "<script>") and !has(unknown.body, "role=\"status\""));
+}
+
+fn dayStart(year: i64, month: i64, day: i64) i64 {
+    return tz.epochDay(year, month, day) * std.time.s_per_day;
+}
+
+test "calendar: a day shows its count and the four newest pictures, and links to that day's search" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var th: Thumbs = undefined;
+    try th.start(&fx, worker_says_jpeg);
+    defer th.deinit();
+    const day = dayStart(2027, 1, 10);
+    // The numbers of the uploads are 1, 2, 3... in this order.
+    for ([_][]const u8{ "a1.png", "a2.png", "a3.png", "a4.png", "a5.png", "note.txt" }, 0..) |name, i| {
+        try fx.db.seedUploadAt(7, name, name, 1, day + @as(i64, @intCast(i)));
+    }
+    try fx.db.seedUploadAt(8, "oth.png", "theirs.png", 1, day + 100);
+    try fx.db.seedUploadAt(7, "nul.png", "undated.png", 1, null);
+    const me = try fx.signIn(t0);
+    const r = try fx.get("/u/uploads/calendar", me, t0); // t0 is 2027-01-15
+    try testing.expectEqual(std.http.Status.ok, r.status);
+    try testing.expect(has(r.body, ">January 2027<"));
+    try testing.expect(has(r.body, "href=\"/u/uploads?from=2027-01-10&amp;to=2027-01-10\""));
+    try testing.expect(has(r.body, ">6 files<"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, r.body, "/u/uploads?from="));
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, r.body, "data-src="));
+    var at: usize = 0;
+    for ([_]u64{ 5, 4, 3, 2 }) |id| {
+        const src = try std.fmt.allocPrint(fx.arena(), "data-src=\"/u/uploads/{d}/thumbnail\"", .{id});
+        at = std.mem.indexOfPos(u8, r.body, at, src).?;
+    }
+    // no src of their own: the script gives it
+    try testing.expect(!has(r.body, " src=\"/u/uploads/"));
+}
+
+test "calendar: without thumbnails a day shows only its count" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try fx.db.seedUploadAt(7, "aaa.png", "one.png", 1, dayStart(2027, 1, 10));
+    const me = try fx.signIn(t0);
+    const r = try fx.get("/u/uploads/calendar", me, t0);
+    try testing.expect(has(r.body, ">1 file<"));
+    try testing.expect(!has(r.body, "<img"));
+}
+
+test "calendar: a name the server would not serve gets no picture, and is counted" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var th: Thumbs = undefined;
+    try th.start(&fx, worker_says_jpeg);
+    defer th.deinit();
+    try fx.db.seedUploadAt(7, "../x.png", "legacy.png", 1, dayStart(2027, 1, 10));
+    const me = try fx.signIn(t0);
+    const r = try fx.get("/u/uploads/calendar", me, t0);
+    try testing.expect(has(r.body, ">1 file<"));
+    try testing.expect(!has(r.body, "<img") and !has(r.body, "../x.png"));
+}
+
+test "calendar: every day's count is what the search of that day finds" {
+    const cases = [_]struct { zone: []const u8, year: u16, month: u8, days: u32 }{
+        .{ .zone = "UTC", .year = 2026, .month = 12, .days = 31 },
+        .{ .zone = "Asia/Tokyo", .year = 2026, .month = 12, .days = 31 },
+        .{ .zone = "America/New_York", .year = 2026, .month = 3, .days = 31 }, // the clocks jump on the 8th
+        .{ .zone = "America/New_York", .year = 2026, .month = 11, .days = 30 }, // and go back on the 1st
+    };
+    for (cases) |case| {
+        var fx: Fx = undefined;
+        try fx.setup("");
+        defer fx.deinit();
+        try fx.db.seedPreferences(7, case.zone, 6);
+        // An upload every 5 h 17 min, from two days before the month to two after: every day has some, and some
+        // are close to midnight.
+        const first = dayStart(case.year, case.month, 1);
+        var t = first - 2 * std.time.s_per_day;
+        var i: usize = 0;
+        while (t < first + 33 * std.time.s_per_day) : (t += 19_020) {
+            const name = try std.fmt.allocPrint(fx.arena(), "f{d}.txt", .{i});
+            try fx.db.seedUploadAt(7, name, name, 1, t);
+            i += 1;
+        }
+        const me = try fx.signIn(t0);
+        const query = try std.fmt.allocPrint(fx.arena(), "month={d}-{d:0>2}", .{ case.year, case.month });
+        const page = try fx.getQuery("/u/uploads/calendar", query, me, t0);
+        var links = std.mem.splitSequence(u8, page.body, "href=\"/u/uploads?from=");
+        _ = links.first();
+        var days: u32 = 0;
+        var total: u64 = 0;
+        while (links.next()) |part| {
+            const date = part[0..10];
+            const mark = "class=\"count\">";
+            const after = part[std.mem.indexOf(u8, part, mark).? + mark.len ..];
+            const count = after[0..std.mem.indexOfScalar(u8, after, ' ').?];
+            const found = try fx.getQuery("/u/uploads", try std.fmt.allocPrint(fx.arena(), "from={s}&to={s}", .{ date, date }), me, t0);
+            try testing.expect(has(found.body, try std.fmt.allocPrint(fx.arena(), "Matching uploads: {s}.", .{count})));
+            days += 1;
+            total += try std.fmt.parseInt(u64, count, 10);
+        }
+        try testing.expectEqual(case.days, days);
+        const whole = try fx.getQuery("/u/uploads", try std.fmt.allocPrint(fx.arena(), "from={d}-{d:0>2}-01&to={d}-{d:0>2}-{d}", .{ case.year, case.month, case.year, case.month, case.days }), me, t0);
+        try testing.expect(has(whole.body, try std.fmt.allocPrint(fx.arena(), "Matching uploads: {d}.", .{total})));
+    }
+}
+
+test "calendar: the month asked for, this month of the user's zone otherwise, and none past the ends" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const me = try fx.signIn(t0);
+    const asked = try fx.getQuery("/u/uploads/calendar", "month=2026-12", me, t0);
+    try testing.expect(has(asked.body, ">December 2026<"));
+    for ([_][]const u8{ "2025-12\">« 2025<", "2026-11\">‹ Nov<", "2027-01\">Jan ›<", "2027-12\">2027 »<" }) |link| {
+        try testing.expect(has(asked.body, try std.fmt.allocPrint(fx.arena(), "href=\"/u/uploads/calendar?month={s}", .{link})));
+    }
+    const oldest = try fx.getQuery("/u/uploads/calendar", "month=1970-01", me, t0);
+    try testing.expect(has(oldest.body, ">January 1970<") and !has(oldest.body, "month=1969"));
+    try testing.expect(has(oldest.body, "month=1970-02") and has(oldest.body, "month=1971-01"));
+    const newest = try fx.getQuery("/u/uploads/calendar", "month=9999-12", me, t0);
+    try testing.expect(has(newest.body, "month=9999-11") and !has(newest.body, "month=10000"));
+    for ([_][]const u8{ "month=2026-13", "month=abc", "month=" }) |query| {
+        try testing.expect(has((try fx.getQuery("/u/uploads/calendar", query, me, t0)).body, ">January 2027<"));
+    }
+
+    // 2026-12-31 20:00 UTC is already January in Tokyo.
+    var tokyo: Fx = undefined;
+    try tokyo.setup("");
+    defer tokyo.deinit();
+    const now_ms = (dayStart(2026, 12, 31) + 20 * 3600) * 1000;
+    const utc_user = try tokyo.signIn(now_ms);
+    try testing.expect(has((try tokyo.get("/u/uploads/calendar", utc_user, now_ms)).body, ">December 2026<"));
+    try tokyo.db.seedPreferences(7, "Asia/Tokyo", 6);
+    try testing.expect(has((try tokyo.get("/u/uploads/calendar", utc_user, now_ms)).body, ">January 2027<"));
+}
+
+test "calendar: needs a session, takes only GET, and keeps the base path" {
+    var fx: Fx = undefined;
+    try fx.setup("/z");
+    defer fx.deinit();
+    var th: Thumbs = undefined;
+    try th.start(&fx, worker_says_jpeg);
+    defer th.deinit();
+    try fx.db.seedUploadAt(7, "aaa.png", "one.png", 1, dayStart(2027, 1, 10));
+    try testing.expectEqualStrings("/z/login", (try fx.get("/z/u/uploads/calendar", null, t0)).location.?);
+    const me = try fx.signIn(t0);
+    const r = try fx.get("/z/u/uploads/calendar", me, t0);
+    for ([_][]const u8{
+        "href=\"/z/u/uploads?from=2027-01-10&amp;to=2027-01-10\"",
+        "data-src=\"/z/u/uploads/1/thumbnail\"",
+        "href=\"/z/u/uploads/calendar?month=2026-12\"",
+        "href=\"/z/u/uploads\">Back to My Uploads",
+    }) |part| {
+        try testing.expect(has(r.body, part));
+    }
+    try testing.expect(has((try fx.get("/z/u/uploads", me, t0)).body, "href=\"/z/u/uploads/calendar\">Calendar<"));
+    try testing.expectEqual(std.http.Status.method_not_allowed, (try fx.post("/z/u/uploads/calendar", "", me, t0)).status);
+    // `calendar` as the name of an upload to delete is still that route.
+    try testing.expectEqual(std.http.Status.not_found, (try fx.get("/z/u/uploads/calendar/delete", me, t0)).status);
 }
 
 const FakeDb = @import("../fake_db.zig").FakeDb;

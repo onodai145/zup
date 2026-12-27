@@ -179,6 +179,7 @@ const Needs = enum { nothing, mail, requests };
 
 /// What answers a path: `Ui.answer` has one arm per value.
 const Page = enum {
+    calendar,
     home,
     login,
     logout,
@@ -241,6 +242,7 @@ const table = [_]Row{
     .{ .path = "/u/resetkey", .page = .reset_key, .methods = .post },
     .{ .path = "/u/uploads", .page = .uploads },
     .{ .path = "/u/uploads/delete", .page = .delete_all, .methods = .both },
+    .{ .path = "/u/uploads/calendar", .page = .calendar },
     .{ .path = "/u/uploads/:id/thumbnail", .page = .thumbnail },
     .{ .path = "/u/uploads/:name/delete", .page = .delete_one, .methods = .both },
     .{ .path = "/a", .page = .admin_home, .access = .admin },
@@ -598,6 +600,7 @@ pub fn Ui(comptime Db: type) type {
                 .script => account_ui.script(self, arena),
                 .faq => account_ui.faq(self, arena, c.viewer.?),
                 .uploads => uploads_ui.list(self, arena, req, c.viewer.?),
+                .calendar => uploads_ui.calendar(self, arena, req, c.viewer.?, now_ms),
                 .delete_all => uploads_ui.deleteAll(self, arena, req, c.viewer.?),
                 .delete_one => uploads_ui.deleteOne(self, arena, req, c.viewer.?, c.value),
                 .thumbnail => uploads_ui.thumbnail(self, arena, c.viewer.?, c.id),
