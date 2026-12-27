@@ -1231,8 +1231,10 @@ test "five failures lock the key: 429 with Retry-After, even for the right passw
         const r = try fx.post("/login", try fx.form(page.token, "me%40example.com", "bad"), page.cookie, t0 + 1000);
         try testing.expectEqual(http.Status.unauthorized, r.status);
     }
+    _ = try fx.takeAudit();
     const locked = try fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0 + 2000);
     try testing.expectEqual(http.Status.too_many_requests, locked.status);
+    try testing.expectEqualStrings("level=warn scope=audit event=login_failed reason=rate_limited ip=203.0.113.5\n", try fx.takeAudit());
     try testing.expectEqualStrings("59", locked.retry_after.?);
     try testing.expect(has(locked.body, "Please try again in 59 seconds."));
     try testing.expect(locked.set_cookie == null);

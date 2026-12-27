@@ -560,8 +560,8 @@ if "$HERE/test-mail.sh" running; then
   check "reset: the old password fails" "401 " "$(ui_login "$WORK/reset-jar" mailer@example.com 'correct horse' 18088 /z)"
   check "reset: the new one signs in" "303 /z/" "$(ui_login "$WORK/reset-jar" mailer@example.com 'battery staple' 18088 /z)"
   check "reset: the link works once" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$R/password/reset/$RTOKEN")"
-  check "reset: the request is logged" "1" "$(grep -c 'password reset: link requested for user 90' "$WORK/server-18088.log")"
-  check "reset: the reset is logged" "1" "$(grep -c 'password reset: user 90 set a new password' "$WORK/server-18088.log")"
+  check "reset: the request is logged" "1" "$(grep -c ' event=password_reset_requested user=90 ' "$WORK/server-18088.log")"
+  check "reset: the reset is logged" "1" "$(grep -c ' event=password_reset user=90 ' "$WORK/server-18088.log")"
   check "reset: neither the token nor an address is in the log" "0" "$(grep -c -e "$RTOKEN" -e 'mailer@example.com' -e 'nobody@example.com' "$WORK/server-18088.log")"
   stop_extra
   check "reset: without the mail settings the page is not there" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/password/email")"
@@ -643,10 +643,10 @@ if "$HERE/test-mail.sh" running; then
   check_contains "reject: with the IRC line" "come by #zup on irc.example.com" "$(printf '%s' "$MAILJ" | jq -r '.Text')"
   check "reject: a second press is 404" "404" "$(curl -s -m 20 -b "$AJ" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "csrf=$ATK" "$G/a/users/9091/reject")"
   # the logs: ids, never an address, a code or a password
-  check "log: the account is logged" "1" "$(grep -c "register: user $GNEW created" "$WORK/server-18089.log")"
-  check "log: the confirmation is logged" "1" "$(grep -c "register: user $GNEW confirmed" "$WORK/server-18089.log")"
+  check "log: the account is logged" "1" "$(grep -c " event=register user=$GNEW " "$WORK/server-18089.log")"
+  check "log: the confirmation is logged" "1" "$(grep -c " event=register_confirmed user=$GNEW " "$WORK/server-18089.log")"
   check "log: the approval and the rejection are logged" "2" "$(grep -c -e "admin 5: accepted user $GNEW" -e 'admin 5: rejected user 9091' "$WORK/server-18089.log")"
-  check "log: the refused posts are logged, with the source only" "yes" "$([ "$(grep -c -e 'register: the honeypot was filled in by' -e 'register: a form that was' "$WORK/server-18089.log")" -ge 2 ] && echo yes || echo no)"
+  check "log: the refused posts are logged, with the source only" "yes" "$([ "$(grep -c -E ' event=register_refused reason=(honeypot|form) ip=' "$WORK/server-18089.log")" -ge 2 ] && echo yes || echo no)"
   check "log: no address, code or password" "0" "$(grep -c -e 'newbie@example.com' -e 'nope@example.com' -e "$GCODE" -e 'battery staple' "$WORK/server-18089.log")"
   # more than five posts from one source in a minute: one of them is limited
   GLIM=0
