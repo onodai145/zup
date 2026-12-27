@@ -37,7 +37,8 @@ pub fn parse(arena: Allocator, query: []const u8, zone: ?std.Tz) Allocator.Error
         out.fields.q = s;
     };
     if (try value(arena, query, "ext")) |raw| {
-        const s = if (raw[0] == '.') raw[1..] else raw;
+        // A public name has one extension (names.sanitizeExt): of `.png` or `tar.gz` it is what follows the last dot.
+        const s = if (std.mem.lastIndexOfScalar(u8, raw, '.')) |at| raw[at + 1 ..] else raw;
         if (isExtension(s)) {
             out.filter.ext = s;
             out.fields.ext = s;
@@ -73,13 +74,27 @@ pub fn parse(arena: Allocator, query: []const u8, zone: ?std.Tz) Allocator.Error
 /// The field without the blanks around it; null when it is absent or nothing is left.
 fn value(arena: Allocator, query: []const u8, name: []const u8) Allocator.Error!?[]const u8 {
     const raw = (try forms.field(arena, query, name)) orelse return null;
-    const s = std.mem.trim(u8, raw, " \t\r\n");
+    const s = trimBlanks(raw);
     return if (s.len == 0) null else s;
+}
+
+/// ASCII blanks, and the ideographic space (U+3000) an input method leaves.
+fn trimBlanks(text: []const u8) []const u8 {
+    const wide = "\u{3000}";
+    var s = text;
+    while (true) {
+        s = std.mem.trim(u8, s, " \t\r\n");
+        if (std.mem.startsWith(u8, s, wide)) {
+            s = s[wide.len..];
+        } else if (std.mem.endsWith(u8, s, wide)) {
+            s = s[0 .. s.len - wide.len];
+        } else return s;
+    }
 }
 
 fn isExtension(s: []const u8) bool {
     if (s.len == 0 or s.len >= names.max_name_len) return false;
-    for (s) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '.')) return false;
+    for (s) |ch| if (!std.ascii.isAlphanumeric(ch)) return false;
     return true;
 }
 
@@ -219,10 +234,31 @@ test "the edges of what is read" {
     const a = arena_state.allocator();
     try testing.expectEqual(@as(usize, 255), (try parse(a, "q=" ++ &@as([255]u8, @splat('a')), null)).filter.term.?.len);
     try testing.expectEqualStrings("PNG", (try parse(a, "ext=.PNG", null)).filter.ext.?);
-    try testing.expectEqualStrings("tar.gz", (try parse(a, "ext=+tar.gz+", null)).filter.ext.?);
     try testing.expectEqual(@as(?u64, 0), (try parse(a, "min=0", null)).filter.min_size);
     try testing.expectEqual(@as(?u64, 1), (try parse(a, "min=0.000001", null)).filter.min_size);
     try testing.expectEqual(@as(?i64, 1709164800), (try parse(a, "from=2024-02-29", null)).filter.from);
+}
+
+test "of an extension with a dot, what follows the last one is searched: a public name has one" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const p = try parse(a, "ext=+tar.gz+", null);
+    try testing.expectEqualStrings("gz", p.filter.ext.?);
+    try testing.expectEqualStrings("gz", p.fields.ext);
+    try testing.expectEqualStrings("&ext=gz", p.query);
+    try testing.expectEqualStrings("png", (try parse(a, "ext=..png", null)).filter.ext.?);
+    try testing.expect(!(try parse(a, "ext=tar.", null)).active());
+}
+
+test "the ideographic space around a value is a blank too" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const p = try parse(a, "q=%E3%80%80+a%E3%80%80b+%E3%80%80&min=1%E3%80%80", null);
+    try testing.expectEqualStrings("a\u{3000}b", p.filter.term.?);
+    try testing.expectEqual(@as(?u64, 1_000_000), p.filter.min_size);
+    try testing.expect(!(try parse(a, "q=%E3%80%80", null)).active());
 }
 
 test "the words survive the pager's link" {
