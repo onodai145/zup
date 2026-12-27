@@ -153,6 +153,9 @@ test "list: the search form posts nothing, keeps the values and sits under the b
     for ([_][]const u8{ "name=\"q\"", "value=\"cat\"", "value=\"png\"", "value=\"1\"", "value=\"2\"", "value=\"2026-01-01\"", "value=\"2026-02-01\"", "href=\"/z/u/uploads\">Clear the search" }) |part| {
         try testing.expect(has(page, part));
     }
+    // The server reads six decimals of a size; the browser says so before it sends a seventh.
+    try testing.expect(has(page, "name=\"min\" min=\"0\" step=\"0.000001\""));
+    try testing.expect(has(page, "name=\"max\" min=\"0\" step=\"0.000001\""));
 }
 
 test "confirmations: the name is escaped, the form posts with the token" {

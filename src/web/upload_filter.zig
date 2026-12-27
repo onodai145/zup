@@ -32,7 +32,7 @@ pub const Parsed = struct {
 pub fn parse(arena: Allocator, query: []const u8, zone: ?std.Tz) Allocator.Error!Parsed {
     var out: Parsed = .{};
     var link: std.ArrayList(u8) = .empty;
-    if (try value(arena, query, "q")) |s| if (names.isStorableOriginalName(s)) {
+    if (try value(arena, query, "q")) |s| if (isSearchTerm(s)) {
         out.filter.term = try names.replaceNonBmp(arena, s);
         out.fields.q = s;
     };
@@ -90,6 +90,14 @@ fn trimBlanks(text: []const u8) []const u8 {
             s = s[0 .. s.len - wide.len];
         } else return s;
     }
+}
+
+/// Valid UTF-8 of at most as many UTF-16 units as the column has characters: the box's `maxlength` counts units, so
+/// the browser stops typing where the search stops reading.
+fn isSearchTerm(s: []const u8) bool {
+    if (!std.unicode.utf8ValidateSlice(s)) return false;
+    const units = std.unicode.calcUtf16LeLen(s) catch return false;
+    return units <= names.max_original_name_chars;
 }
 
 fn isExtension(s: []const u8) bool {
@@ -259,6 +267,20 @@ test "the ideographic space around a value is a blank too" {
     try testing.expectEqualStrings("a\u{3000}b", p.filter.term.?);
     try testing.expectEqual(@as(?u64, 1_000_000), p.filter.min_size);
     try testing.expect(!(try parse(a, "q=%E3%80%80", null)).active());
+}
+
+test "the length of the words is counted as the box counts it, in UTF-16 units" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const emoji = "%F0%9F%98%80"; // one code point, two units
+    var query: std.ArrayList(u8) = .empty;
+    try query.appendSlice(a, "q=");
+    for (0..127) |_| try query.appendSlice(a, emoji);
+    try query.append(a, 'a'); // 255 units
+    try testing.expect((try parse(a, query.items, null)).active());
+    try query.append(a, 'a'); // 256 units, 129 code points
+    try testing.expect(!(try parse(a, query.items, null)).active());
 }
 
 test "the words survive the pager's link" {

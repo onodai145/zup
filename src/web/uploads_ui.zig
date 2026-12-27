@@ -34,7 +34,11 @@ pub fn lastPage(count: u64, per: u64) u64 {
 /// The rows of a list page as text, dates in `timezone`.
 pub fn viewRows(self: anytype, arena: Allocator, timezone: []const u8, rows: []const model.UploadRow) ![]const view.Row {
     // Read once for the page; the arena frees it.
-    const zone = try tz.open(arena, self.io, self.state.zone_dir, timezone);
+    return rowsIn(arena, try tz.open(arena, self.io, self.state.zone_dir, timezone), rows);
+}
+
+/// `viewRows` with the zone already read.
+fn rowsIn(arena: Allocator, zone: ?std.Tz, rows: []const model.UploadRow) ![]const view.Row {
     const out = try arena.alloc(view.Row, rows.len);
     for (rows, out) |r, *row| {
         var size: [48]u8 = undefined;
@@ -55,7 +59,7 @@ pub fn list(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer) !ui.
     const prefs = (try self.db.findPreferences(arena, v.user.id)) orelse model.Preferences{};
     const per = perPage(prefs);
     const signed = try self.signed(v);
-    // The dates of the search are days of the zone the list shows its dates in.
+    // One zone for the whole page: the dates of the search are days of the zone the list shows its dates in.
     const zone = try tz.open(arena, self.io, self.state.zone_dir, prefs.timezone);
     const search = try upload_filter.parse(arena, req.query, zone);
     const matches: ?u64 = if (search.active()) try self.db.countUploads(arena, v.user.id, search.filter) else null;
@@ -66,7 +70,7 @@ pub fn list(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer) !ui.
         .signed = signed,
         .message = pages.doneMessage(try forms.field(arena, req.query, "done")),
         .upload_url = self.cfg.upload_url,
-        .rows = try viewRows(self, arena, prefs.timezone, rows),
+        .rows = try rowsIn(arena, zone, rows),
         .page = page,
         .last_page = last,
         .search = .{ .fields = search.fields, .query = search.query, .matches = matches },
