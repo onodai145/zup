@@ -175,7 +175,11 @@ pub const GuardIo = struct {
                 guard.readBegins(self.base(), conn, self.now());
                 var got = false;
                 defer guard.readEnds(self.base(), conn, self.now(), got);
-                const result = try self.base_vtable.operate(userdata, operation);
+                const result = self.base_vtable.operate(userdata, operation) catch |err| {
+                    // Only a cancel comes this way: the server is stopping.
+                    guard.abandoned(self.base(), conn);
+                    return err;
+                };
                 got = if (result.net_read) |r| r.data_len > 0 else |_| false;
                 return result;
             },
@@ -558,4 +562,50 @@ test "dusty's own refusals are recorded once; nothing a handler answers is" {
         try settle(io, &guard);
         try testing.expectEqual(@as(usize, 0), seen.len);
     }
+}
+
+test "a header still coming when the server stops is not one the peer gave up" {
+    var guard = testGuard();
+    defer guard.deinit();
+    var seen: Seen = .{};
+    var refusals: refused.Log = .{ .sink = .{ .context = &seen, .recordFn = Seen.add } };
+    guard.refusals = &refusals;
+    var guard_io: GuardIo = .init(testing.allocator, .{});
+    defer guard_io.deinit();
+    guard_io.watch(&guard, &.{}, "X-Forwarded-For");
+    const io = guard_io.io();
+
+    var probe: Probe = .{ .guard_io = &guard_io };
+    var server = dusty.Server(Probe).init(testing.allocator, io, .{
+        .listeners = &.{.{ .address = .{ .ip = try Io.net.IpAddress.parse("127.0.0.1", 0) } }},
+        .timeout = .{ .request = null, .keepalive = null },
+        .max_connections = null,
+    }, &probe);
+    defer server.deinit();
+    server.router.any("/*path", Probe.handle);
+    var running = try io.concurrent(dusty.Server(Probe).run, .{&server});
+    defer running.cancel(io) catch {};
+    try server.ready.wait(io);
+
+    var client = try server.address.ip.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    var write_buffer: [64]u8 = undefined;
+    var writer = client.writer(io, &write_buffer);
+    try writer.interface.writeAll("GET /a HTTP/1.1\r\nHos");
+    try writer.interface.flush();
+    // Until the server has the bytes and waits for the rest.
+    var waiting = false;
+    var waited: u32 = 0;
+    while (!waiting and waited < 500) : (waited += 1) {
+        try io.sleep(.fromMilliseconds(10), .awake);
+        guard.mutex.lockUncancelable(io);
+        defer guard.mutex.unlock(io);
+        const node = guard.list.first orelse continue;
+        const conn: *conn_guard.Conn = @fieldParentPtr("node", node);
+        waiting = conn.received and conn.waiting == .read;
+    }
+    try testing.expect(waiting);
+    running.cancel(io) catch {};
+    try settle(io, &guard);
+    try testing.expectEqual(@as(usize, 0), seen.len);
 }

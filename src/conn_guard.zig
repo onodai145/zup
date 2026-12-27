@@ -53,7 +53,8 @@ pub const Conn = struct {
     received: bool = false,
     /// A request reached the middleware and its answer is not out yet: what is written is that answer.
     answering: bool = false,
-    /// The server has shut its sending side: what still comes in is thrown away.
+    /// The server has given the connection up (its sending side shut, or its wait cancelled): nothing that
+    /// becomes of it is a refusal.
     hung_up: bool = false,
     /// The one refusal of this connection has been noted.
     reported: bool = false,
@@ -206,6 +207,13 @@ pub const Guard = struct {
         conn.answering = false;
         conn.received = false;
         conn.phase = .idle;
+    }
+
+    /// The server's own wait on `conn` was cancelled: it is stopping.
+    pub fn abandoned(self: *Guard, io: Io, conn: *Conn) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        conn.hung_up = true;
     }
 
     /// The server writes a response of `status`. With no request being answered it is refusing one that never
