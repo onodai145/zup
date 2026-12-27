@@ -380,7 +380,7 @@ check "delete: ... and still there" "200" "$(public old.txt)"
 # A row whose name zup does not open: the row goes, the file cannot be found by it, and that is logged.
 sql "INSERT INTO uploads (user_id,hash,name,size,original_name,original_hash) VALUES (4,'h','bad\\nname.txt',1,'x','xh');" >/dev/null
 check "delete all" "303 /u/uploads?done=deleted_all" "$(upost /u/uploads/delete)"
-check "delete all: a file left behind is logged, on one line" "1" "$(grep -c 'left the file of a deleted upload: user 4, name "bad\\nname.txt"' "$WORK/server.log")"
+check "delete all: a file left behind is logged, on one line" "1" "$(grep -c -F 'left the file of a deleted upload: user 4, name \"bad\nname.txt\"' "$WORK/server.log")"
 check "delete all: no rows left" "0" "$(sql "SELECT COUNT(*) FROM uploads WHERE user_id = 4" | tail -1)"
 check "delete all: files and PHP's thumbnail are gone" "0" "$(ls "$ST/uploads/$(dir_of "$P1")/$P1" "$ST/uploads/$(dir_of "$P3")/$P3" "$ST/thumbnails/$(dir_of "$P3")/$P3" 2>/dev/null | wc -l | tr -d ' ')"
 check "delete all: others keep theirs" "200" "$(public old.txt)"
@@ -498,10 +498,10 @@ check "admin: a press on a row that is already gone is a 404" "404 " "$(apost /a
 check "admin: ... and clears what was left" "no no" "$([ -e "$ST/uploads/$(md5 7)" ] && echo yes || echo no) $([ -e "$ST/thumbnails/$(md5 7)" ] && echo yes || echo no)"
 
 # The name has a line break: each line of the log still carries it whole.
-check "admin: the ban is logged once" "1" "$(grep -c 'admin 5 banned user 6 "go\\nne"' "$WORK/server.log")"
-check "admin: the unban is logged" "1" "$(grep -c 'admin 5 unbanned user 6 "go\\nne"' "$WORK/server.log")"
+check "admin: the ban is logged once" "1" "$(grep -c -F 'admin 5 banned user 6 \"go\\nne\"' "$WORK/server.log")"
+check "admin: the unban is logged" "1" "$(grep -c -F 'admin 5 unbanned user 6 \"go\\nne\"' "$WORK/server.log")"
 check "admin: the upload deletion is logged" "1" "$(grep -c "admin 5 deleted the upload $G2 of user 6" "$WORK/server.log")"
-check "admin: the user deletion is logged" "1" "$(grep -c 'admin 5 deleted user 6 "go\\nne"' "$WORK/server.log")"
+check "admin: the user deletion is logged" "1" "$(grep -c -F 'admin 5 deleted user 6 \"go\\nne\"' "$WORK/server.log")"
 check "admin: refusals are logged" "3" "$(grep -c 'refused an admin action: by user 5' "$WORK/server.log")"
 check "admin: a row that was already gone is logged" "1" "$(grep -c 'admin 5: user 7 was already gone' "$WORK/server.log")"
 check "admin: no address in the log" "0" "$(grep -c 'gone@example.com\|adm@example.com' "$WORK/server.log")"
@@ -744,5 +744,5 @@ check "no temp files after the outage" "0" "$(ls "$ST/tmp" 2>/dev/null | wc -l |
 
 check "server is still alive" "alive" "$(kill -0 "$PID" 2>/dev/null && echo alive || echo dead)"
 check "no panic in the server log" "0" "$(grep -c -E 'panic' "$WORK/server.log")"
-check "only the outage produced error lines" "0" "$(grep -E '\(err\)' "$WORK/server.log" | grep -v -c -E 'database unavailable')"
+check "only the outage produced error lines" "0" "$(grep -E '^time=[^ ]* level=error ' "$WORK/server.log" | grep -v -c -E 'database unavailable')"
 summary

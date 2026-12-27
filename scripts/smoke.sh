@@ -179,5 +179,5 @@ check "a PDF is not sandboxed" "0" "$(sandboxed "$U/$(up doc.pdf)")"
 check "nor is a video, whatever the case of its extension" "0" "$(sandboxed "$U/$(up clip.MP4)")"
 
 check "server survived everything" "alive" "$(kill -0 "$PID" 2>/dev/null && echo alive || echo dead)"
-check "no error lines in the server log" "0" "$(grep -c -E '\(err\)|panic' "$WORK/server.log")"
+check "no error lines in the server log" "0" "$(grep -c -E '^time=[^ ]* level=error |panic' "$WORK/server.log")"
 summary
