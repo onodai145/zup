@@ -49,6 +49,8 @@ pub const FakeDb = struct {
     during_delete: ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } = null,
     /// How often `listUploadsBetween` was asked.
     list_batches: u32 = 0,
+    /// How often `countUploads` was asked.
+    upload_counts: u32 = 0,
     /// Runs inside the admin's writes, before their guard, so a test can change the target in between.
     during_admin_write: ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } = null,
     /// When set, the next `deleteUser` fails with this error.
@@ -492,9 +494,9 @@ pub const FakeDb = struct {
         return out;
     }
 
-    pub fn listUploads(self: *FakeDb, arena: std.mem.Allocator, user_id: u64, limit: u64, offset: u64) ![]const model.UploadRow {
+    pub fn listUploads(self: *FakeDb, arena: std.mem.Allocator, user_id: u64, filter: model.UploadFilter, limit: u64, offset: u64) ![]const model.UploadRow {
         var all: std.ArrayList(model.UploadRow) = .empty;
-        for (self.uploads.items) |r| if (r.user_id == user_id) try all.append(arena, .{
+        for (self.uploads.items) |r| if (r.user_id == user_id and inFilter(filter, r.name, r.original_name, r.size, r.created)) try all.append(arena, .{
             .id = r.id,
             .name = try arena.dupe(u8, r.name),
             .original_name = try arena.dupe(u8, r.original_name),
@@ -506,6 +508,33 @@ pub const FakeDb = struct {
         const start: usize = @intCast(@min(offset, all.items.len));
         const end: usize = @intCast(@min(start +| limit, all.items.len));
         return all.items[start..end];
+    }
+
+    pub fn countUploads(self: *FakeDb, arena: std.mem.Allocator, user_id: u64, filter: model.UploadFilter) !u64 {
+        _ = arena;
+        self.upload_counts += 1;
+        var n: u64 = 0;
+        for (self.uploads.items) |r| if (r.user_id == user_id and inFilter(filter, r.name, r.original_name, r.size, r.created)) {
+            n += 1;
+        };
+        return n;
+    }
+
+    /// The conditions of the real one, but the names are compared without ASCII case only: the collation's folding
+    /// is tested against the database (db_tests.zig).
+    fn inFilter(f: model.UploadFilter, name: []const u8, original_name: []const u8, size: u64, created: ?i64) bool {
+        if (f.term) |t| {
+            if (std.ascii.findIgnoreCasePos(original_name, 0, t) == null and std.ascii.findIgnoreCasePos(name, 0, t) == null) return false;
+        }
+        if (f.ext) |e| {
+            if (name.len <= e.len or name[name.len - e.len - 1] != '.') return false;
+            if (!std.ascii.eqlIgnoreCase(name[name.len - e.len ..], e)) return false;
+        }
+        if (f.min_size) |min| if (size < min) return false;
+        if (f.max_size) |max| if (size > max) return false;
+        if (f.from) |from| if (created == null or created.? < from) return false;
+        if (f.until) |until| if (created == null or created.? >= until) return false;
+        return true;
     }
 
     /// `ORDER BY created_at DESC, id DESC`: a NULL date sorts last.
@@ -806,12 +835,12 @@ test "upload list, stats, ownership and batches" {
     try db.seedUploadAt(2, "oth.png", "oth.png", 40, 300);
 
     try std.testing.expectEqual(model.UploadStats{ .count = 3, .bytes = 60 }, try db.userUploadStats(1));
-    const rows = try db.listUploads(a, 1, 10, 0);
+    const rows = try db.listUploads(a, 1, .{}, 10, 0);
     try std.testing.expectEqualStrings("new.png", rows[0].name);
     try std.testing.expectEqualStrings("old.png", rows[1].name);
     try std.testing.expectEqualStrings("nul.png", rows[2].name); // a NULL date sorts last
-    try std.testing.expectEqualStrings("old.png", (try db.listUploads(a, 1, 1, 1))[0].name);
-    try std.testing.expectEqual(@as(usize, 0), (try db.listUploads(a, 1, 6, 30)).len);
+    try std.testing.expectEqualStrings("old.png", (try db.listUploads(a, 1, .{}, 1, 1))[0].name);
+    try std.testing.expectEqual(@as(usize, 0), (try db.listUploads(a, 1, .{}, 6, 30)).len);
 
     try std.testing.expect((try db.findUploadByName(a, 1, "oth.png")) == null);
     const new = (try db.findUploadByName(a, 1, "new.png")).?;
@@ -831,6 +860,34 @@ test "upload list, stats, ownership and batches" {
     try std.testing.expect((try db.findUploadByName(a, 1, "new.png")) != null);
     try db.deleteUpload(new.id, 1);
     try std.testing.expect((try db.findUploadByName(a, 1, "new.png")) == null);
+}
+
+test "upload search: ASCII case only, the same ends and dates as the real one" {
+    var db = FakeDb.init(std.testing.allocator);
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try db.seedUploadAt(1, "aaa.png", "Photo.PNG", 100, 100);
+    try db.seedUploadAt(1, "bbb.txt", "notes.txt", 200, null);
+    try db.seedUploadAt(2, "ccc.png", "Photo.PNG", 100, 100);
+
+    for ([_]model.UploadFilter{
+        .{ .term = "photo" },
+        .{ .term = "AAA" },
+        .{ .ext = "PNG" },
+        .{ .max_size = 100 },
+        .{ .from = 100 },
+        .{ .until = 101 },
+    }) |f| {
+        const rows = try db.listUploads(a, 1, f, 10, 0);
+        try std.testing.expectEqual(@as(usize, 1), rows.len);
+        try std.testing.expectEqualStrings("aaa.png", rows[0].name);
+        try std.testing.expectEqual(@as(u64, 1), try db.countUploads(a, 1, f));
+    }
+    try std.testing.expectEqual(@as(u64, 0), try db.countUploads(a, 1, .{ .ext = "ng" }));
+    try std.testing.expectEqual(@as(u64, 0), try db.countUploads(a, 1, .{ .until = 100 }));
+    try std.testing.expectEqual(@as(u64, 2), try db.countUploads(a, 1, .{}));
 }
 
 test "preferences and the API key" {

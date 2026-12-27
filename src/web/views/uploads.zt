@@ -52,16 +52,16 @@ templ Line(ctx: pages.Ctx, v: uploads_pages.TableView, r: uploads_pages.Row, usa
     </tr>
 }
 
-/// Nothing when there is one page.
-pub templ Pagination(ctx: pages.Ctx, under: []const u8, page: u64, last_page: u64) {
+/// Nothing when there is one page. `query` is what the other pages keep of the address: empty, or `&name=value...`.
+pub templ Pagination(ctx: pages.Ctx, under: []const u8, page: u64, last_page: u64, query: []const u8) {
     if (last_page > 1) {
         <p class="pagination">
             if (page > 1) {
-                <a href="{ctx.base}{under}?page={page - 1}">Previous</a>
+                <a href="{ctx.base}{under}?page={page - 1}{query}">Previous</a>
             }
             <span>Page {page} of {last_page}</span>
             if (page < last_page) {
-                <a href="{ctx.base}{under}?page={page + 1}">Next</a>
+                <a href="{ctx.base}{under}?page={page + 1}{query}">Next</a>
             }
         </p>
     }
@@ -73,19 +73,47 @@ pub templ ConfirmForm(ctx: pages.Ctx, action: []const u8, csrf: []const u8, back
     <p><a href="{ctx.base}{back.path}">{back.label}</a></p>
 }
 
+/// A GET form: the conditions stay in the address.
+templ SearchForm(ctx: pages.Ctx, s: uploads_pages.Search) {
+    <form method="get" action="{ctx.base}/u/uploads">
+        <div class="grid">
+            <label>Name<input type="search" name="q" maxlength="255" value={s.fields.q} /></label>
+            <label>Extension<input type="text" name="ext" maxlength="32" placeholder="png" value={s.fields.ext} /></label>
+        </div>
+        <div class="grid">
+            <label>Min size (MB)<input type="number" name="min" min="0" step="0.000001" value={s.fields.min} /></label>
+            <label>Max size (MB)<input type="number" name="max" min="0" step="0.000001" value={s.fields.max} /></label>
+            <label>From<input type="date" name="from" value={s.fields.from} /></label>
+            <label>To<input type="date" name="to" value={s.fields.to} /></label>
+        </div>
+        <button type="submit">Search</button>
+    </form>
+}
+
 pub templ List(shell: pages.Shell, v: uploads_pages.ListView) {
     @layout.Layout(shell) {
         <h1>My Uploads</h1>
         if (v.message) |m| {
             @layout.Notice(m)
         }
+        @SearchForm(shell.ctx, v.search)
+        if (v.search.matches) |n| {
+            <p>Matching uploads: {n}. <a href="{shell.ctx.base}/u/uploads">Clear the search</a></p>
+        }
         if (v.rows.len == 0) {
-            <p>No uploads found.</p>
+            if (v.search.matches == null) {
+                <p>No uploads found.</p>
+            } else {
+                <p>No uploads match these conditions.</p>
+            }
         } else {
-            <p><a role="button" class="secondary outline" href="{shell.ctx.base}/u/uploads/delete">Delete all uploads</a></p>
+            <!-- "Delete all" deletes every upload, so it is not offered next to a part of them. -->
+            if (v.search.matches == null) {
+                <p><a role="button" class="secondary outline" href="{shell.ctx.base}/u/uploads/delete">Delete all uploads</a></p>
+            }
             @Table(shell.ctx, uploads_pages.TableView{ .csrf = v.signed.csrf, .upload_url = v.upload_url, .rows = v.rows, .thumbnails = true })
         }
-        @Pagination(shell.ctx, "/u/uploads", v.page, v.last_page)
+        @Pagination(shell.ctx, "/u/uploads", v.page, v.last_page, v.search.query)
     }
 }
 

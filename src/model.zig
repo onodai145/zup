@@ -102,6 +102,20 @@ pub const UploadRow = struct {
     created: ?i64,
 };
 
+/// What the upload list is narrowed to (Issue #37). Null: that condition is not asked.
+pub const UploadFilter = struct {
+    /// A part of the original name or of the public name.
+    term: ?[]const u8 = null,
+    /// The public name ends in `.` and this.
+    ext: ?[]const u8 = null,
+    min_size: ?u64 = null,
+    max_size: ?u64 = null,
+    /// `created_at` as epoch seconds: from this one on.
+    from: ?i64 = null,
+    /// ... and before this one.
+    until: ?i64 = null,
+};
+
 /// The row of `preferences`, and uPste's defaults for a user without one.
 pub const Preferences = struct {
     timezone: []const u8 = "UTC",

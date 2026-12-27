@@ -117,7 +117,7 @@ pub fn uploads(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer, i
     const per = uploads_ui.perPage(prefs);
     const last = uploads_ui.lastPage(target.upload_count, per);
     const page = uploads_ui.pageNumber(try forms.field(arena, req.query, "page"), last);
-    const rows = try self.db.listUploads(arena, id, per, (page - 1) * per);
+    const rows = try self.db.listUploads(arena, id, .{}, per, (page - 1) * per);
     return .{ .body = try view.userUploads(arena, self.ctx(), .{
         .signed = try self.signed(v),
         .message = pages.doneMessage(try forms.field(arena, req.query, "done")),

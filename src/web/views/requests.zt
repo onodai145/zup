@@ -24,7 +24,7 @@ pub templ List(shell: pages.Shell, v: requests_pages.ListView) {
                 </table>
             </div>
         }
-        @uploads.Pagination(shell.ctx, "/a/users/requests", v.page, v.last_page)
+        @uploads.Pagination(shell.ctx, "/a/users/requests", v.page, v.last_page, "")
     }
 }
 

@@ -11,6 +11,7 @@ const pages = @import("pages.zig");
 const storage_path = @import("../storage_path.zig");
 const tz = @import("tz.zig");
 const ui = @import("ui.zig");
+const upload_filter = @import("upload_filter.zig");
 const view = @import("uploads_pages.zig");
 
 /// `?page=`: 1 when it is not a number or below 1, the last page when it is past it.
@@ -33,7 +34,11 @@ pub fn lastPage(count: u64, per: u64) u64 {
 /// The rows of a list page as text, dates in `timezone`.
 pub fn viewRows(self: anytype, arena: Allocator, timezone: []const u8, rows: []const model.UploadRow) ![]const view.Row {
     // Read once for the page; the arena frees it.
-    const zone = try tz.open(arena, self.io, self.state.zone_dir, timezone);
+    return rowsIn(arena, try tz.open(arena, self.io, self.state.zone_dir, timezone), rows);
+}
+
+/// `viewRows` with the zone already read.
+fn rowsIn(arena: Allocator, zone: ?std.Tz, rows: []const model.UploadRow) ![]const view.Row {
     const out = try arena.alloc(view.Row, rows.len);
     for (rows, out) |r, *row| {
         var size: [48]u8 = undefined;
@@ -54,16 +59,21 @@ pub fn list(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer) !ui.
     const prefs = (try self.db.findPreferences(arena, v.user.id)) orelse model.Preferences{};
     const per = perPage(prefs);
     const signed = try self.signed(v);
-    const last = lastPage(signed.upload_count, per);
+    // One zone for the whole page: the dates of the search are days of the zone the list shows its dates in.
+    const zone = try tz.open(arena, self.io, self.state.zone_dir, prefs.timezone);
+    const search = try upload_filter.parse(arena, req.query, zone);
+    const matches: ?u64 = if (search.active()) try self.db.countUploads(arena, v.user.id, search.filter) else null;
+    const last = lastPage(matches orelse signed.upload_count, per);
     const page = pageNumber(try forms.field(arena, req.query, "page"), last);
-    const rows = try self.db.listUploads(arena, v.user.id, per, (page - 1) * per);
+    const rows = try self.db.listUploads(arena, v.user.id, search.filter, per, (page - 1) * per);
     return .{ .body = try view.list(arena, self.ctx(), .{
         .signed = signed,
         .message = pages.doneMessage(try forms.field(arena, req.query, "done")),
         .upload_url = self.cfg.upload_url,
-        .rows = try viewRows(self, arena, prefs.timezone, rows),
+        .rows = try rowsIn(arena, zone, rows),
         .page = page,
         .last_page = last,
+        .search = .{ .fields = search.fields, .query = search.query, .matches = matches },
     }) };
 }
 
@@ -206,6 +216,83 @@ test "paging: six a page by default, and ?page= is clamped" {
     for ([_][]const u8{ "page=3", "page=999999999999999999999999" }) |q| {
         try testing.expect(has((try fx.getQuery("/u/uploads", q, me, t0)).body, "Page 2 of 2"));
     }
+}
+
+test "search: name, extension, size and dates narrow the list, and only one's own" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try fx.db.seedUploadAt(7, "aaa.png", "Holiday.png", 2_000_000, 1797768000); // 2026-12-20 12:00 UTC
+    try fx.db.seedUploadAt(7, "bbb.txt", "notes.txt", 10, 1451606400); // 2016-01-01
+    try fx.db.seedUploadAt(8, "ccc.png", "Holiday2.png", 2_000_000, 1797768000);
+    const me = try fx.signIn(t0);
+    const cases = [_]struct { query: []const u8, shown: []const u8 }{
+        .{ .query = "q=holiday", .shown = "Holiday.png" },
+        .{ .query = "ext=txt", .shown = "notes.txt" },
+        .{ .query = "min=1", .shown = "Holiday.png" },
+        .{ .query = "max=1", .shown = "notes.txt" },
+        .{ .query = "from=2026-01-01", .shown = "Holiday.png" },
+        .{ .query = "to=2016-01-01", .shown = "notes.txt" },
+    };
+    for (cases) |case| {
+        const r = try fx.getQuery("/u/uploads", case.query, me, t0);
+        try testing.expectEqual(std.http.Status.ok, r.status);
+        try testing.expect(has(r.body, "Matching uploads: 1."));
+        try testing.expect(has(r.body, case.shown));
+        try testing.expect(!has(r.body, "Holiday2.png"));
+        try testing.expect(has(r.body, "Holiday.png") != has(r.body, "notes.txt"));
+    }
+}
+
+test "search: the dates are days of the user's zone" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try fx.db.seedUploadAt(7, "aaa.png", "late.png", 1, 1797796800); // 2026-12-20 20:00 UTC, the 21st in Tokyo
+    try fx.db.seedPreferences(7, "Asia/Tokyo", 6);
+    const me = try fx.signIn(t0);
+    try testing.expect(has((try fx.getQuery("/u/uploads", "from=2026-12-21", me, t0)).body, "late.png"));
+    try testing.expect(!has((try fx.getQuery("/u/uploads", "to=2026-12-20", me, t0)).body, "late.png"));
+}
+
+test "search: the conditions follow the pages, and delete all is not offered" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    for (0..9) |i| {
+        const name = try std.fmt.allocPrint(fx.arena(), "f{d}.txt", .{i});
+        try fx.db.seedUploadAt(7, name, name, 1, @intCast(1000 + i));
+    }
+    const me = try fx.signIn(t0);
+    const first = try fx.getQuery("/u/uploads", "q=txt", me, t0);
+    try testing.expect(has(first.body, "Matching uploads: 9.") and has(first.body, "Page 1 of 2"));
+    try testing.expect(has(first.body, "href=\"/u/uploads?page=2&amp;q=txt\""));
+    try testing.expect(has(first.body, "value=\"txt\""));
+    try testing.expect(!has(first.body, "href=\"/u/uploads/delete\""));
+    const second = try fx.getQuery("/u/uploads", "page=2&q=txt", me, t0);
+    try testing.expect(has(second.body, "Page 2 of 2") and has(second.body, "/f2.txt\""));
+    // a page past the narrowed list
+    const one = try fx.getQuery("/u/uploads", "page=5&q=f8", me, t0);
+    try testing.expect(has(one.body, "/f8.txt\"") and !has(one.body, "class=\"pagination\""));
+    const none = try fx.getQuery("/u/uploads", "page=5&q=zzz", me, t0);
+    try testing.expectEqual(std.http.Status.ok, none.status);
+    try testing.expect(has(none.body, "Matching uploads: 0.") and has(none.body, "No uploads match these conditions."));
+    try testing.expect(!has(none.body, "No uploads found.") and !has(none.body, "<table"));
+    try testing.expect(has(none.body, "href=\"/u/uploads\">Clear the search"));
+}
+
+test "search: an empty form is the plain list, and what was typed is escaped" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    try fx.db.seedUploadAt(7, "aaa.png", "one.png", 1, 1);
+    const me = try fx.signIn(t0);
+    const plain = try fx.getQuery("/u/uploads", "q=&ext=&min=&max=&from=&to=", me, t0);
+    try testing.expect(has(plain.body, "href=\"/u/uploads/delete\"") and !has(plain.body, "Matching uploads"));
+    try testing.expectEqual(@as(u32, 0), fx.db.upload_counts);
+    const typed = try fx.getQuery("/u/uploads", "q=%22%3E%3Cscript%3E", me, t0);
+    try testing.expect(!has(typed.body, "<script>") and has(typed.body, "value=\"&quot;&gt;&lt;script&gt;\""));
+    try testing.expectEqual(@as(u32, 1), fx.db.upload_counts);
 }
 
 test "preferences from the PHP era: page size clamped, unknown zone in UTC, duplicate rows" {
