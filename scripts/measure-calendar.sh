@@ -19,10 +19,16 @@ env DB_CONNECTION=mysql DB_HOST=127.0.0.1 DB_PORT=13306 DB_DATABASE=upste DB_USE
     UPLOAD_URL=http://files.localhost:18080 STORAGE_PATH="$W/storage" LISTEN=127.0.0.1:18080 zig-out/bin/zup > "$W/server.log" 2>&1 &
 PID=$!
 trap 'kill $PID 2>/dev/null || true; rm -rf "$W"' EXIT
-wait_for_port 18080
-kill -0 $PID || { cat "$W/server.log" >&2; exit 1; }
+fail() { echo "$1; the server's log:" >&2; cat "$W/server.log" >&2; exit 1; }
+wait_for_port 18080 || fail "no answer on port 18080"
+kill -0 $PID 2>/dev/null || fail "the server stopped (is port 18080 taken?)"
 H='Host: files.localhost'; U=http://127.0.0.1:18080
 TK=$(curl -s -c "$W/jar" -H "$H" "$U/login" | token_of)
-curl -s -b "$W/jar" -c "$W/jar" -o /dev/null -H "$H" --data-urlencode "csrf=$TK" --data-urlencode email=web@example.com --data-urlencode "password=correct horse" "$U/login"
-for i in 1 2 3 4 5; do curl -s -b "$W/jar" -o "$W/page" -w '%{http_code} %{time_total}s\n' -H "$H" "$U/u/uploads/calendar?month=2026-11"; done
+CODE=$(curl -s -b "$W/jar" -c "$W/jar" -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode "csrf=$TK" --data-urlencode email=web@example.com --data-urlencode "password=correct horse" "$U/login")
+[ "$CODE" = 303 ] || fail "sign-in answered $CODE"
+for i in 1 2 3 4 5; do
+  OUT=$(curl -s -b "$W/jar" -o "$W/page" -w '%{http_code} %{time_total}s' -H "$H" "$U/u/uploads/calendar?month=2026-11")
+  echo "$OUT"
+  [ "${OUT%% *}" = 200 ] || fail "the calendar answered ${OUT%% *}"
+done
 grep -o '>[0-9]* files<' "$W/page" | tr -dc '0-9\n' | awk '{n+=$1} END {print n " uploads on the page"}'
