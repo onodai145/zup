@@ -33,7 +33,27 @@ pub const Event = enum {
     }
 };
 
-pub const Reason = enum { bad_credentials, banned, not_approved, not_confirmed, rate_limited, busy, missing_api_key, invalid_api_key, quota, honeypot, form, captcha };
+pub const Reason = enum {
+    bad_credentials,
+    banned,
+    not_approved,
+    not_confirmed,
+    /// The limit of the source.
+    rate_limited,
+    /// A limit that goes by the address: of an address and its source at the login, of an address at the reset.
+    address_rate_limited,
+    busy,
+    missing_api_key,
+    invalid_api_key,
+    quota,
+    honeypot,
+    /// The time of a form is not signed by this process (a restart changes the key).
+    form,
+    form_too_early,
+    form_expired,
+    captcha,
+    captcha_unavailable,
+};
 
 /// How a session came about.
 pub const Via = enum { password, password_reset, register };

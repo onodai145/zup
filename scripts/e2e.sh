@@ -658,7 +658,8 @@ if "$HERE/test-mail.sh" running; then
   check "log: the account is logged" "1" "$(grep -c " event=register user=$GNEW " "$WORK/server-18089.log")"
   check "log: the confirmation is logged" "1" "$(grep -c " event=register_confirmed user=$GNEW " "$WORK/server-18089.log")"
   check "log: the approval and the rejection are logged" "2" "$(grep -c -E " event=user_accepted user=5 ip=[^ ]+ target=$GNEW | event=user_rejected user=5 ip=[^ ]+ target=9091 " "$WORK/server-18089.log")"
-  check "log: the refused posts are logged, with the source only" "yes" "$([ "$(grep -c -E ' event=register_refused reason=(honeypot|form) ip=' "$WORK/server-18089.log")" -ge 2 ] && echo yes || echo no)"
+  check "log: a form posted at once is logged as too early, with the source only" "yes" "$(grep -q -E ' event=register_refused reason=form_too_early ip=' "$WORK/server-18089.log" && echo yes || echo no)"
+  check "log: the honeypot is logged" "yes" "$(grep -q -E ' event=register_refused reason=honeypot ip=' "$WORK/server-18089.log" && echo yes || echo no)"
   check "log: no address, code or password" "0" "$(grep -c -e 'newbie@example.com' -e 'nope@example.com' -e "$GCODE" -e 'battery staple' "$WORK/server-18089.log")"
   # more than five posts from one source in a minute: one of them is limited
   GLIM=0

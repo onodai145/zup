@@ -209,7 +209,7 @@ fn requestSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, 
                 return requestAgain(self, arena, &v.token, email, .unprocessable_entity, msg_captcha);
             },
             .unavailable => {
-                refusedPost(self, req.client_ip, .captcha);
+                refusedPost(self, req.client_ip, .captcha_unavailable);
                 return requestAgain(self, arena, &v.token, email, .service_unavailable, msg_captcha_unavailable);
             },
         }
@@ -223,7 +223,7 @@ fn requestSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, 
 fn sendLink(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail: *outbox.Outbox, email: []const u8) !void {
     const key = throttle.emailKey(email);
     // Counted for every address, with an account or not, before the database is asked.
-    if (self.state.reset_mails.tryAcquire(self.io, now_ms, key) != null) return refusedPost(self, req.client_ip, .rate_limited);
+    if (self.state.reset_mails.tryAcquire(self.io, now_ms, key) != null) return refusedPost(self, req.client_ip, .address_rate_limited);
     const found = self.db.findUserByEmail(arena, email) catch |err| {
         self.state.reset_mails.release(self.io, key);
         return err;
@@ -1018,7 +1018,7 @@ test "reset requests are recorded for accounts, and refusals for anybody" {
     _ = try ask(&fx, "me%40example.com", "203.0.113.6", t0);
     _ = try fx.takeAudit();
     _ = try ask(&fx, "me%40example.com", "203.0.113.6", t0);
-    try testing.expectEqualStrings("level=warn scope=audit event=password_reset_refused reason=rate_limited ip=203.0.113.6\n", try fx.takeAudit());
+    try testing.expectEqualStrings("level=warn scope=audit event=password_reset_refused reason=address_rate_limited ip=203.0.113.6\n", try fx.takeAudit());
 }
 
 test "a request the captcha stops is recorded" {
@@ -1032,6 +1032,9 @@ test "a request the captcha stops is recorded" {
     fc.install(&fx);
     _ = try askWith(&fx, "me%40example.com", "bad", "203.0.113.5", t0);
     try testing.expectEqualStrings("level=warn scope=audit event=password_reset_refused reason=captcha ip=203.0.113.5\n", try fx.takeAudit());
+    fc.reply = .{ .failed = "timeout" };
+    _ = try askWith(&fx, "me%40example.com", "good", "203.0.113.5", t0);
+    try testing.expectEqualStrings("level=warn scope=audit event=password_reset_refused reason=captcha_unavailable ip=203.0.113.5\n", try fx.takeAudit());
 }
 
 test "a new password is recorded, then the sign-in it starts" {
