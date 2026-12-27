@@ -24,7 +24,8 @@ time=… level=info scope=access refused=header_timeout suppressed=990
 |---|---|---|
 | `invalid` | dusty が処理の手前で返した拒否(400、414、417、431、501、505)。`status` が付く | 送ってきた相手 |
 | `incomplete` | ヘッダを送りかけて、zup が切る前に接続が終わった | 同上 |
-| `header_timeout` | `HEADER_TIMEOUT` で切った(何も届いていない新しい接続を含む) | 同上 |
+| `header_timeout` | ヘッダの途中で `HEADER_TIMEOUT` に達したので切った | 同上 |
+| `no_data_timeout` | 新しい接続が何も送らないまま `HEADER_TIMEOUT` に達したので切った | 同上 |
 | `max_connections` | 全体の上限で、新しい接続を閉じた | 閉じた接続の相手 |
 | `max_connections_per_ip` | 接続元ごとの上限で、新しい接続を閉じた | 同上 |
 | `evicted` | 上限で場所を空けるため、待機中の keep-alive 接続を閉じた | 追い出した接続の相手 |
@@ -32,14 +33,15 @@ time=… level=info scope=access refused=header_timeout suppressed=990
 - `peer` は TCP の相手のアドレス(ポートなし)。ヘッダを読み切れていないので、`TRUSTED_PROXIES` と `CLIENT_IP_HEADER` は通らない。リバースプロキシの後ろではプロキシのアドレスになる。普通の行の `ip` とは意味が違うので、名前を分ける。
 - URL、ヘッダ、受け取ったバイト列は出さない。解析に失敗した断片には `?key=` が入りうる。
 - 1 つの接続につき、出すのは多くても 1 件。
+- `status` と `suppressed` は、JSON では数値で出す。
 
 `ACCESS_LOG=false` は、この行も止める。新しい環境変数は作らない。
 
 ## 3. 洪水対策
 
 - 理由ごとに、60 秒の窓で 10 行まで 1 行ずつ出す。窓は、その理由の最初の 1 件で始まる。
-- 超えた分は数だけ数え、窓が終わったら `suppressed=N` の行を 1 つ出す。出すのは見張りのタスク(1 秒ごと)か、次の 1 件を数えるときの早いほう。
-- 行数の上限は、6 理由 × 11 行 = 毎分 66 行。
+- 超えた分は数だけ数え、超えた分があれば(N が 1 以上)、窓が終わったら `suppressed=N` の行を 1 つ出す。出すのは見張りのタスク(1 秒ごと)か、次の 1 件を数えるときの早いほう。
+- 行数の上限は、7 理由 × 11 行 = 毎分 77 行。
 - 持つのは理由ごとの窓の開始時刻と件数だけで、攻撃の量で増えない。10、60 秒は固定値。
 - 件数はメモリ上だけにある。プロセスが止まると、まだ出していない分は失われる。
 
@@ -67,7 +69,7 @@ dusty は改造しない。
 記録する場所:
 
 - `admit`: 閉じるときは `max_connections` か `max_connections_per_ip`、追い出したときは `evicted`。メモリ不足で閉じた場合は記録しない。
-- `sweep`: `first` か `header` の段階で、読み取り待ちのまま期限を過ぎたら `header_timeout`。
+- `sweep`: `first` か `header` の段階で、読み取り待ちのまま期限を過ぎたら、`received` なら `header_timeout`、そうでなければ `no_data_timeout`。
 - `release`: `received` で、`first` か `header` の段階で、`answering`、`hung_up`、`cut`、`reported` のどれでもなければ `incomplete`。
 
 `hung_up` が要るのは、dusty が閉じる前に読み残しを受信するため。これがないと、本文を読まずに断ったアップロードが `incomplete` になる。
@@ -76,11 +78,11 @@ dusty は改造しない。
 
 - `operate` の `net_write`: `answering` でない接続に、`HTTP/1.1 NNN` で始まる書き込みがあれば、`invalid` と `status=NNN` を記録する。`answering` でないときに応答を書くのは、dusty の手前の拒否だけ。バイト列は `header` と `data` にまたがりうる。
 - `netShutdown(.send)`: `hung_up` を立てる。
-- `answerBegins`、`answerDone` を足す。`answerDone` は、接続の段階も「次の要求待ち」にする(ルートに一致しない要求は `requestDone` を通らないため)。
+- `answerBegins`、`answerDone` を足す。`answerDone` は、接続の段階も「次の要求待ち」にする(処理関数を通らない要求は `requestDone` を通らないため)。
 
 ### 4.4 `access.zig`
 
-ミドルウェアの `execute` で `answerBegins`、`onComplete` で `answerDone` を呼ぶ(`ACCESS_LOG=false` でも呼ぶ)。`onComplete` は応答を書き終えた後に呼ばれる。処理関数ではなくミドルウェアで呼ぶのは、ルートに一致しない要求が処理関数を通らないため。`Config` に `GuardIo` を足す。
+ミドルウェアの `execute` で `answerBegins`、`onComplete` で `answerDone` を呼ぶ(`ACCESS_LOG=false` でも呼ぶ)。`onComplete` は応答を書き終えた後に呼ばれる。処理関数ではなくミドルウェアで呼ぶのは、ルートに一致しない要求(`OPTIONS *` など)もミドルウェアは通るため(`router.any` は全メソッドを受けるので、`/` で始まるパスはすべて処理関数に届く)。`Config` に `GuardIo` を足す。
 
 ### 4.5 `server.zig`、`main.zig`、`dev_main.zig`
 
@@ -90,15 +92,15 @@ dusty は改造しない。
 
 - dusty の拒否を「`answering` でないときの応答」で判断する。dusty が応答の書き方を変えると壊れるので、実物の dusty を動かすテストで押さえる。
 - `invalid` は、ステータスコードより細かい原因が分からない。
-- ブラウザの先行接続は、何も送らないまま `HEADER_TIMEOUT` に達すると `header_timeout` になる。
+- ブラウザの先行接続やヘルスチェックは、`no_data_timeout` になりうる。理由を分けてあるので、`header_timeout` の行数の枠は使わない。
 - 前の要求に続けて届いた(pipeline の)途中のヘッダは、keep-alive の時間切れ扱いになり、記録されないことがある。
 - 攻撃中は、超えた分の接続元が分からない。
 
 ## 6. テスト
 
 - **単体(`refused`)**: 10 件目と 11 件目の境目、窓の終わりの集計、理由ごとに独立していること、出力先がないこと。
-- **単体(`conn_guard`)**: 各理由が出る条件と出ない条件(keep-alive の時間切れ、何も送らずに閉じる、`hung_up` の後の受信、切った接続の `release`)。書き出しが台帳の mutex の外であること。
-- **実物の dusty(`guard_io`)**: 不正なヘッダ(400)、大きすぎるヘッダ(431)、未知の `Expect`(417)で 1 件ずつ出る。正常な要求、ルートに一致しない要求、本文を読まずに断る要求では出ない。
+- **単体(`conn_guard`)**: 各理由が出る条件と出ない条件(keep-alive の時間切れ、何も送らずに相手が閉じる、`header_timeout` と `no_data_timeout` の区別、`hung_up` の後の受信、切った接続の `release`)。書き出しが台帳の mutex の外であること。
+- **実物の dusty(`guard_io`)**: 不正なヘッダ(400)、大きすぎるヘッダ(431)、未知の `Expect`(417)で 1 件ずつ出る。正常な要求、ルートに一致しない要求(`OPTIONS *`。keep-alive のまま `HEADER_TIMEOUT` を超えて待っても出ないこと)、本文を読まずに断る要求では出ない。
 - **e2e(`scripts/conn_test.py`)**: 各理由の行が出る。`?key=` を含む壊れた要求でキーが出ない。大量の時間切れで行数が上限を超えず、`suppressed` が出る。`ACCESS_LOG=false` で消える。
 - 既存のスクリプトで `scope=access` の行を数えたり解析したりしている箇所が、新しい行で壊れないこと。
 
