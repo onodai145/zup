@@ -422,6 +422,8 @@ test "calendar: a day shows its count and the four newest pictures, and links to
     try testing.expect(has(r.body, ">January 2027<"));
     try testing.expect(has(r.body, "href=\"/u/uploads?from=2027-01-10&amp;to=2027-01-10\""));
     try testing.expect(has(r.body, ">6 files<"));
+    // The link's name is its text: without the blank a screen reader says "106 files".
+    try testing.expect(has(r.body, "<span>10</span> <span class=\"count\">6 files</span>"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, r.body, "/u/uploads?from="));
     try testing.expectEqual(@as(usize, 4), std.mem.count(u8, r.body, "data-src="));
     var at: usize = 0;
