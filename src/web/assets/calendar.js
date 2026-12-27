@@ -8,13 +8,20 @@
   function next() {
     var img = waiting.shift();
     if (!img) return;
+    var timer;
     function done() {
+      clearTimeout(timer);
       img.removeEventListener('load', done);
       img.removeEventListener('error', done);
       next();
     }
     img.addEventListener('load', done);
     img.addEventListener('error', done);
+    // No answer in a minute: the request is given up, so that there are never more than two, and the next goes.
+    timer = setTimeout(function () {
+      img.removeAttribute('src');
+      done();
+    }, 60000);
     img.src = img.getAttribute('data-src');
   }
 
