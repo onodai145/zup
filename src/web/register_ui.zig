@@ -193,14 +193,14 @@ fn submit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail: *
     };
     log.info("register: user {d} created", .{registered.id});
 
-    if (registered.first) return self.signIn(arena, req, now_ms, v.sid, registered.id, &hash);
+    if (registered.first) return self.signIn(arena, req, now_ms, v.sid, registered.id, &hash, .register);
     if (!registered.confirmed) {
         try sendConfirmation(self, arena, mail, registered.id, name, email, &code);
         return self.redirect(arena, .see_other, "/login?msg=registered_confirm");
     }
     try notifyOwner(self, arena, mail, registered.id, name, email);
     if (!registered.enabled) return self.redirect(arena, .see_other, "/login?msg=registered_pending");
-    return self.signIn(arena, req, now_ms, v.sid, registered.id, &hash);
+    return self.signIn(arena, req, now_ms, v.sid, registered.id, &hash, .register);
 }
 
 /// The link goes to the address that was given, and nowhere else. It carries the code: it is not logged.

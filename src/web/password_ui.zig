@@ -153,7 +153,7 @@ fn setSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64) !ui.
     _ = self.state.sessions.destroyAllForUser(self.io, user.id);
     log.info("password reset: user {d} set a new password", .{user.id});
     if (self.refusal(user) != null) return self.redirect(arena, .see_other, "/login?msg=reset_done");
-    return self.signIn(arena, req, now_ms, v.sid, user.id, &hash);
+    return self.signIn(arena, req, now_ms, v.sid, user.id, &hash, .password_reset);
 }
 
 fn requestForm(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64) !ui.Response {
