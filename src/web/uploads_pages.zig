@@ -73,12 +73,18 @@ pub const Cell = struct {
     label: []const u8 = "",
     /// The numbers of the uploads whose thumbnails are shown.
     pictures: []const u64 = &.{},
+    /// Today on the clocks of the user's zone.
+    today: bool = false,
+    /// The name of the link: the date in words and the label. Empty without uploads.
+    aria_label: []const u8 = "",
 };
 
 pub const MonthLink = struct {
     /// `YYYY-MM`, for `?month=`.
     month: []const u8,
     label: []const u8,
+    /// The name of the link in words; it keeps what the label shows.
+    aria_label: []const u8,
 };
 
 pub const CalendarView = struct {

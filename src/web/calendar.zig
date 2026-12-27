@@ -36,6 +36,11 @@ pub fn monthAt(zone: ?std.Tz, now: i64) Month {
     return .{ .year = of_year.year, .month = of_year.calculateMonthDay().month.numeric() };
 }
 
+/// The day the clocks of `zone` show at the instant `now`, as days since 1970-01-01.
+pub fn dayAt(zone: ?std.Tz, now: i64) i64 {
+    return @divFloor(tz.localSeconds(zone, now), std.time.s_per_day);
+}
+
 /// `m` moved by `by` months; null when that leaves 1970-01 to 9999-12.
 pub fn shift(m: Month, by: i32) ?Month {
     const index = @as(i32, m.year) * 12 + (m.month - 1) + by;
@@ -114,6 +119,16 @@ test "monthAt: the month of the zone's clocks" {
     const evening = tz.epochDay(2026, 12, 31) * std.time.s_per_day + 20 * 3600; // 05:00 on 1 January in Tokyo
     try testing.expectEqual(Month{ .year = 2026, .month = 12 }, monthAt(null, evening));
     try testing.expectEqual(Month{ .year = 2027, .month = 1 }, monthAt(tokyo, evening));
+}
+
+test "dayAt: the day of the zone's clocks" {
+    var dir = try std.Io.Dir.openDirAbsolute(testing.io, tz.zoneinfo_dir, .{});
+    defer dir.close(testing.io);
+    var tokyo = (try tz.open(testing.allocator, testing.io, dir, "Asia/Tokyo")).?;
+    defer tokyo.deinit();
+    const evening = tz.epochDay(2026, 12, 31) * std.time.s_per_day + 20 * 3600;
+    try testing.expectEqual(tz.epochDay(2026, 12, 31), dayAt(null, evening));
+    try testing.expectEqual(tz.epochDay(2027, 1, 1), dayAt(tokyo, evening));
 }
 
 test "shift, dayCount, firstWeekday and monthName" {

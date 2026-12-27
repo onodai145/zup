@@ -92,14 +92,16 @@ fn noThumbnail(_: []const u8) bool {
 fn monthLink(arena: Allocator, from: upload_calendar.Month, by: i32) Allocator.Error!?view.MonthLink {
     const to = upload_calendar.shift(from, by) orelse return null;
     const short = upload_calendar.monthName(to)[0..3];
+    const label, const aria_label = switch (by) {
+        -12 => .{ try std.fmt.allocPrint(arena, "« {d}", .{to.year}), try std.fmt.allocPrint(arena, "Previous year ({d})", .{to.year}) },
+        -1 => .{ try std.fmt.allocPrint(arena, "‹ {s}", .{short}), try std.fmt.allocPrint(arena, "Previous month ({s} {d})", .{ short, to.year }) },
+        1 => .{ try std.fmt.allocPrint(arena, "{s} ›", .{short}), try std.fmt.allocPrint(arena, "Next month ({s} {d})", .{ short, to.year }) },
+        else => .{ try std.fmt.allocPrint(arena, "{d} »", .{to.year}), try std.fmt.allocPrint(arena, "Next year ({d})", .{to.year}) },
+    };
     return .{
         .month = try std.fmt.allocPrint(arena, "{d:0>4}-{d:0>2}", .{ to.year, to.month }),
-        .label = switch (by) {
-            -12 => try std.fmt.allocPrint(arena, "« {d}", .{to.year}),
-            -1 => try std.fmt.allocPrint(arena, "‹ {s}", .{short}),
-            1 => try std.fmt.allocPrint(arena, "{s} ›", .{short}),
-            else => try std.fmt.allocPrint(arena, "{d} »", .{to.year}),
-        },
+        .label = label,
+        .aria_label = aria_label,
     };
 }
 
@@ -122,15 +124,18 @@ pub fn calendar(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer, 
     var days_buf: [upload_calendar.max_starts - 1]upload_calendar.Day = undefined;
     const days = upload_calendar.group(rows, starts, picture, &days_buf);
 
+    const today = upload_calendar.dayAt(zone, @divFloor(now_ms, 1000));
     const lead: usize = upload_calendar.firstWeekday(month);
     const weeks = try arena.alloc([7]view.Cell, (lead + days.len + 6) / 7);
     for (weeks) |*week| week.* = @splat(.{});
     for (days, 0..) |d, i| {
         const cell = &weeks[(lead + i) / 7][(lead + i) % 7];
         cell.day = @intCast(i + 1);
+        cell.today = tz.epochDay(month.year, month.month, cell.day) == today;
         if (d.count == 0) continue;
         cell.date = try std.fmt.allocPrint(arena, "{d:0>4}-{d:0>2}-{d:0>2}", .{ month.year, month.month, cell.day });
         cell.label = try std.fmt.allocPrint(arena, "{d} {s}", .{ d.count, if (d.count == 1) "file" else "files" });
+        cell.aria_label = try std.fmt.allocPrint(arena, "{s} {d}, {d}: {s}", .{ upload_calendar.monthName(month), cell.day, month.year, cell.label });
         cell.pictures = try arena.dupe(u64, d.pictures[0..d.shown]);
     }
 
@@ -422,6 +427,7 @@ test "calendar: a day shows its count and the four newest pictures, and links to
     try testing.expect(has(r.body, ">January 2027<"));
     try testing.expect(has(r.body, "href=\"/u/uploads?from=2027-01-10&amp;to=2027-01-10\""));
     try testing.expect(has(r.body, ">6 files<"));
+    try testing.expect(has(r.body, "aria-label=\"January 10, 2027: 6 files\""));
     // The link's name is its text: without the blank a screen reader says "106 files".
     try testing.expect(has(r.body, "<span>10</span> <span class=\"count\">6 files</span>"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, r.body, "/u/uploads?from="));
@@ -512,7 +518,12 @@ test "calendar: the month asked for, this month of the user's zone otherwise, an
     const me = try fx.signIn(t0);
     const asked = try fx.getQuery("/u/uploads/calendar", "month=2026-12", me, t0);
     try testing.expect(has(asked.body, ">December 2026<"));
-    for ([_][]const u8{ "2025-12\">« 2025<", "2026-11\">‹ Nov<", "2027-01\">Jan ›<", "2027-12\">2027 »<" }) |link| {
+    for ([_][]const u8{
+        "2025-12\" aria-label=\"Previous year (2025)\">« 2025<",
+        "2026-11\" aria-label=\"Previous month (Nov 2026)\">‹ Nov<",
+        "2027-01\" aria-label=\"Next month (Jan 2027)\">Jan ›<",
+        "2027-12\" aria-label=\"Next year (2027)\">2027 »<",
+    }) |link| {
         try testing.expect(has(asked.body, try std.fmt.allocPrint(fx.arena(), "href=\"/u/uploads/calendar?month={s}", .{link})));
     }
     const oldest = try fx.getQuery("/u/uploads/calendar", "month=1970-01", me, t0);
@@ -533,6 +544,29 @@ test "calendar: the month asked for, this month of the user's zone otherwise, an
     try testing.expect(has((try tokyo.get("/u/uploads/calendar", utc_user, now_ms)).body, ">December 2026<"));
     try tokyo.db.seedPreferences(7, "Asia/Tokyo", 6);
     try testing.expect(has((try tokyo.get("/u/uploads/calendar", utc_user, now_ms)).body, ">January 2027<"));
+}
+
+test "calendar: today is marked, on the clocks of the user's zone and only in its month" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const me = try fx.signIn(t0); // t0 is 2027-01-15
+    const mark = "<td class=\"today\" aria-current=\"date\">";
+    const january = try fx.get("/u/uploads/calendar", me, t0);
+    try testing.expect(has(january.body, mark ++ "<span class=\"day\">15</span>"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, january.body, "aria-current"));
+    const december = try fx.getQuery("/u/uploads/calendar", "month=2026-12", me, t0);
+    try testing.expect(!has(december.body, "aria-current") and !has(december.body, "class=\"today\""));
+
+    // 2026-12-31 20:00 UTC is already 1 January in Tokyo.
+    var late: Fx = undefined;
+    try late.setup("");
+    defer late.deinit();
+    const now_ms = (dayStart(2026, 12, 31) + 20 * 3600) * 1000;
+    const user = try late.signIn(now_ms);
+    try testing.expect(has((try late.get("/u/uploads/calendar", user, now_ms)).body, mark ++ "<span class=\"day\">31</span>"));
+    try late.db.seedPreferences(7, "Asia/Tokyo", 6);
+    try testing.expect(has((try late.get("/u/uploads/calendar", user, now_ms)).body, mark ++ "<span class=\"day\">1</span>"));
 }
 
 test "calendar: needs a session, takes only GET, and keeps the base path" {

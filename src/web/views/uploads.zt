@@ -141,7 +141,7 @@ pub templ ConfirmDeleteAll(shell: pages.Shell, signed: pages.Signed) {
 /// A link to another month; nothing past the first and the last.
 templ MonthAnchor(ctx: pages.Ctx, link: ?uploads_pages.MonthLink) {
     if (link) |l| {
-        <a href="{ctx.base}/u/uploads/calendar?month={l.month}">{l.label}</a>
+        <a href="{ctx.base}/u/uploads/calendar?month={l.month}" aria-label={l.aria_label}>{l.label}</a>
     }
 }
 
@@ -149,7 +149,7 @@ templ MonthAnchor(ctx: pages.Ctx, link: ?uploads_pages.MonthLink) {
 /// two at a time.
 templ DayCell(ctx: pages.Ctx, c: uploads_pages.Cell) {
     if (c.date.len > 0) {
-        <a href="{ctx.base}/u/uploads?from={c.date}&amp;to={c.date}">
+        <a href="{ctx.base}/u/uploads?from={c.date}&amp;to={c.date}" aria-label={c.aria_label}>
             <span class="day"><span>{c.day}</span>{" "}<span class="count">{c.label}</span></span>
             if (c.pictures.len > 0) {
                 <span class="thumbs">
@@ -183,9 +183,15 @@ pub templ Calendar(shell: pages.Shell, v: uploads_pages.CalendarView) {
                 for (v.weeks) |week| {
                     <tr>
                         for (week) |cell| {
-                            <td>
-                                @DayCell(shell.ctx, cell)
-                            </td>
+                            if (cell.today) {
+                                <td class="today" aria-current="date">
+                                    @DayCell(shell.ctx, cell)
+                                </td>
+                            } else {
+                                <td>
+                                    @DayCell(shell.ctx, cell)
+                                </td>
+                            }
                         }
                     </tr>
                 }
