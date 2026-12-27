@@ -458,6 +458,8 @@ test "admin: accounts with their counts, the guards of spec 2c, and the foreign 
     try testing.expect(!(try db.findAccount(a, 1)).?.banned and !(try db.findAccount(a, 6)).?.banned);
     try testing.expect(try db.setBanned(4, 5, true, now));
     try testing.expect((try db.findAccount(a, 5)).?.banned);
+    // The same again in a later second changes no row, though `updated_at` would differ.
+    try testing.expect(!try db.setBanned(4, 5, true, "2026-12-20 01:02:04"));
     try testing.expect(try db.setBanned(4, 5, false, now));
     try testing.expect(try db.setBanned(1, 6, true, now));
 

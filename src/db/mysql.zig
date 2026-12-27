@@ -1311,18 +1311,19 @@ fn findAccountOp(conn: *c.MYSQL, arena: std.mem.Allocator, id_in: u64) Error!?mo
 
 fn setBannedOp(conn: *c.MYSQL, actor_in: u64, target_in: u64, banned_in: bool, now: []const u8) Error!bool {
     const st = try Stmt.open(conn, "UPDATE users SET banned = ?, updated_at = ? " ++
-        "WHERE id = ? AND id <> 1 AND id <> ? AND (admin = 0 OR ? = 1)");
+        "WHERE id = ? AND id <> 1 AND id <> ? AND (admin = 0 OR ? = 1) AND banned <> ?");
     defer st.close();
     var banned: u64 = @intFromBool(banned_in);
     var target = target_in;
     var actor = actor_in;
     var l: c_ulong = undefined;
-    var params: [5]c.MYSQL_BIND = undefined;
+    var params: [6]c.MYSQL_BIND = undefined;
     inU64(&params[0], &banned);
     inStr(&params[1], now, &l);
     inU64(&params[2], &target);
     inU64(&params[3], &actor);
     inU64(&params[4], &actor);
+    inU64(&params[5], &banned);
     try st.execute(&params);
     return st.affected() > 0;
 }
