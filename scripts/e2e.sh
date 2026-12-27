@@ -4,6 +4,9 @@
 #   zig build --release=safe && scripts/e2e.sh   (the production build mode; needs libmariadb and its
 #                                                  auth plugins, see docs/ops.md)
 set -u
+# The checks read the log: pin its form, whatever the caller's environment says. The JSON and the
+# ACCESS_LOG=false instances set their own.
+export LOG_FORMAT=logfmt ACCESS_LOG=true
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/lib.sh"
 BIN="${ZUP_BIN:-$HERE/../zig-out/bin/zup}"
@@ -731,6 +734,58 @@ if "$HERE/test-mail.sh" running; then
 else
   echo "skip - mail: the test mail servers are not running (scripts/test-mail.sh start)"
 fi
+
+# ---- the log (spec 2026-12-27-zup-access-log) -------------------------------------------------------
+lines() { wc -l < "$WORK/server.log" | tr -d ' '; }
+in_log() { grep -c -E "$1" "$WORK/server.log"; }
+sleep 0.5 # the lines of the requests above
+before=$(lines)
+curl -s -m 5 -o /dev/null -H "$H" -A "$(printf 'x" user=1 \\ a=b \200\377')" "$U/log-ua"
+sleep 0.5
+check "log: a forged user agent adds one line" "1" "$(($(lines) - before))"
+check "log: and stays one field" "1" "$(grep -c -F "$(printf 'ua="x\\" user=1 \\\\ a=b \357\277\275\357\277\275"')" "$WORK/server.log")"
+
+before=$(lines)
+curl -s -m 5 -o /dev/null -H "$H" "$U/%0A/password/reset/sekrit-token-123"
+sleep 0.5
+check "log: a path with a newline in it adds one line" "1" "$(($(lines) - before))"
+check "log: with the token hidden" "1" "$(grep -c -F 'path="/\n/password/reset/-"' "$WORK/server.log")"
+
+printf '0123456789\n' > "$WORK/logged"
+R=$(curl -s -m 10 -A zup-e2e-log-upload -F key=E2EKEY -F "file=@$WORK/logged;filename=logged.txt" "$U/api/upload")
+LOGGED=$(json_name "$R")
+curl -s -m 5 -o /dev/null -I -H "$H" "$U/$LOGGED"
+curl -s -m 5 -o /dev/null -H "$H" -H 'Range: bytes=0-3' "$U/$LOGGED"
+sleep 0.5
+check "log: HEAD counts no body" "yes" "$(grep -q -E " method=HEAD path=/$LOGGED status=200 bytes=0 " "$WORK/server.log" && echo yes || echo no)"
+check "log: a range counts its own length" "yes" "$(grep -q -E " method=GET path=/$LOGGED status=206 bytes=4 " "$WORK/server.log" && echo yes || echo no)"
+
+check "log: the upload is recorded, with its user and file" "1" "$(in_log " level=info scope=audit event=upload user=1 ip=127\.0\.0\.1 file=$LOGGED\$")"
+check "log: the access line of an API upload names the user" "1" "$(in_log " scope=access ip=127\.0\.0\.1 user=1 method=POST path=/api/upload status=201 .* ua=zup-e2e-log-upload\$")"
+# A wrong key, in the query string: refused and recorded, and the key is in no line.
+REFUSED=' level=warn scope=audit event=upload_refused reason=invalid_api_key ip=127\.0\.0\.1$'
+before=$(in_log "$REFUSED")
+curl -s -m 10 -o /dev/null -F "file=@$WORK/logged;filename=logged.txt" "$U/api/upload?key=E2EWRONGKEY"
+sleep 0.5
+check "log: a wrong key is recorded with its reason" "1" "$(($(in_log "$REFUSED") - before))"
+check "log: no API key and no token in any server log" "0" "$(cat "$WORK"/server*.log | grep -c -e 'E2EKEY' -e 'E2EWRONGKEY' -e 'BADKEY' -e 'WAITKEY' -e 'WEBKEY' -e 'ADMKEY' -e 'GONEKEY' -e 'MAILKEY' -e "$NEWKEY" -e 'sekrit-token-123' -e '?key=')"
+
+start_extra 18096 LOG_FORMAT=json
+J="http://127.0.0.1:18096"
+seq 1 40 | xargs -P 20 -I{} curl -s -m 20 -o /dev/null -A 'x" y={}' -F key=E2EKEY -F "file=@$WORK/rand.bin;filename=j{}.bin" "$J/api/upload?key=E2EKEY"
+sleep 0.5
+stop_extra
+check "log: every JSON line parses" "ok" "$(jq -R 'fromjson' "$WORK/server-18096.log" >/dev/null 2>&1 && echo ok || echo bad)"
+check "log: 40 uploads at once, 40 access lines" "40" "$(jq -c 'select(.scope == "access" and .path == "/api/upload")' "$WORK/server-18096.log" 2>/dev/null | wc -l | tr -d ' ')"
+check "log: the JSON has no API key" "0" "$(grep -c 'E2EKEY' "$WORK/server-18096.log")"
+
+start_extra 18097 ACCESS_LOG=false
+printf 'quiet' > "$WORK/quiet"
+curl -s -m 10 -o /dev/null -F key=E2EKEY -F "file=@$WORK/quiet;filename=quiet.txt" "http://127.0.0.1:18097/api/upload"
+sleep 0.5
+stop_extra
+check "log: ACCESS_LOG=false writes no access line" "0" "$(grep -c ' scope=access ' "$WORK/server-18097.log")"
+check "log: and still records the upload" "1" "$(grep -c ' event=upload ' "$WORK/server-18097.log")"
 
 # Outage: the database goes away, zup answers 503 (not 500, not a hang), and recovers by itself.
 printf 'z' > "$WORK/three"

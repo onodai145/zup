@@ -47,6 +47,8 @@ docker compose -f deploy/docker/compose.example.yml up -d --build
 
 zup のポートは、ホストに公開しない(`ports:` を書かない)。Traefik とのあいだは Docker ネットワークだけでつなぐ。
 
+- ログは `docker logs` で読む。形式は `LOG_FORMAT`(`logfmt` か `json`)、リクエストごとの行は `ACCESS_LOG`(`docs/ops.md` の「ログ」)。IP アドレスとファイルの公開名が残るので、`logging` の `max-size` などで保管の量を決め、読める人を絞る。
+
 ## ルーティング
 
 zup は、ホスト全体を受ける(画面、管理画面、API、ファイル配信)。compose の例のルーターは、`Host` の条件だけで `priority=100`。

@@ -78,6 +78,74 @@ connect failed: Plugin caching_sha2_password could not be loaded: .../caching_sh
     nginx の上限のほうが小さいと、nginx の 413(HTML)になる。
 - unit は `LimitNOFILE=65536` を指定している。同時接続が多いと fd が尽きて `accept` が失敗する(zup は、5 ms から倍にしながら、最大 1 秒待って再試行する)ので、この値を下げない。
 
+## ログ
+
+設計: `docs/superpowers/specs/2026-12-27-zup-access-log-design.md`。
+
+zup のログは、標準エラー出力に、1 行 1 記録で出る。この形式の外は、起動に失敗したときの Zig の `error: …` と、異常終了のスタックトレースだけ。
+
+- `LOG_FORMAT`: `logfmt`(既定)か `json`(1 行が 1 つのオブジェクト)。ほかの値では起動しない。
+- `ACCESS_LOG`: `true`(既定)か `false`。`false` は `access` の行だけを止める。`audit` とほかの行は止まらない。
+
+```
+time=2026-12-27T04:03:26.474Z level=info scope=access ip=203.0.113.5 user=3 method=POST path=/api/upload status=201 bytes=112 ms=48 ua=ShareX/17.0
+time=2026-12-27T04:03:27.010Z level=warn scope=audit event=login_failed reason=bad_credentials user=3 ip=203.0.113.5
+```
+
+どの行も、`time`(UTC、ミリ秒まで)、`level`、`scope` で始まる。`access` と `audit` 以外の行は、文を `msg` に持つ(この文書が引用するログの文は、`msg` の中身)。値の中の改行や制御文字はエスケープし、UTF-8 でないバイトは U+FFFD にする。長い値は切る(`path` は 1024、`ua` は 256、`msg` は 4096、ほかは 1024 バイトまで)。
+
+### `access`
+
+処理まで届いたリクエストごとに、応答を送り終えたとき(送信に失敗したときも)に 1 行。
+
+| 項目 | 内容 |
+|---|---|
+| `ip` | 接続元(`TRUSTED_PROXIES` と `CLIENT_IP_HEADER` の規則) |
+| `user` | 利用者が分かったときだけ(画面はセッション、`/api/upload` は API キー)。ファイルの配信には付かない |
+| `method`、`path` | `path` はクエリ文字列を落とし、`/password/reset`、`/register/verify`、`key=` の後ろを `-` にする |
+| `status` | 応答の番号 |
+| `bytes` | zup が送る予定の本文の長さ(実際に届いた量ではない)。`HEAD` は 0。`SENDFILE_METHOD` が `x-accel`、`x-sendfile` のときのダウンロードも 0(ファイルは前段が送る) |
+| `ms` | 処理の開始から、送信が終わる(失敗する)まで |
+| `ua` | `User-Agent`(あるときだけ) |
+| `error` | 送信などに失敗したときだけ |
+
+**`access` の行がないリクエスト**(Issue #49): HTTP のライブラリ(dusty)が、zup の処理に渡す前に、自分で答えるか閉じるもの。
+
+- 壊れたリクエスト行やヘッダ、`FOO` のような知らないメソッド、`Host` がない、または 2 つある(400)。
+- ヘッダが大きすぎる、または多すぎる(431。URL だけで大きすぎるときは 414)。
+- 対応していない HTTP の版(505)や転送の符号化(501)、`100-continue` でない `Expect`(417)、32 個を超えるクエリのパラメータ(400)。
+- ヘッダを受け取り終える前に切れた接続や、接続の上限とヘッダの期限で閉じた接続(下の「接続の守り」)。
+
+`MAX_REQUESTS_PER_IP` の 429 と、`PROPFIND` のような zup が使わないメソッドの 400 は、zup が答えるので、行が出る。
+
+### `audit`
+
+| event | level | 項目(`ip` はすべてに付く) |
+|---|---|---|
+| `login` | info | `user`、`via`(`password`、`password_reset`、`register`) |
+| `logout` | info | `user` |
+| `login_failed` | warn | `reason`(`bad_credentials`、`banned`、`not_approved`、`not_confirmed`、`rate_limited`、`busy`)、分かれば `user` |
+| `upload` | info | `user`、`file` |
+| `upload_refused` | warn | `reason`(`missing_api_key`、`invalid_api_key`、`banned`、`not_approved`、`not_confirmed`、`quota`、`rate_limited`)、分かれば `user` |
+| `delete` | info | `user`、`file`(全件削除は、1 件に 1 行) |
+| `apikey_reset` | info | `user` |
+| `register`、`register_confirmed`、`password_reset_requested`、`password_reset` | info | `user` |
+| `register_refused` | warn | `reason`(`rate_limited`、`honeypot`、`form`、`captcha`) |
+| `password_reset_refused` | warn | `reason`(`rate_limited`、`captcha`)。`rate_limited` には、同じアドレスの 1 時間 3 通の上限も含む(画面の応答は変わらない) |
+| `user_banned`、`user_unbanned`、`user_accepted`、`user_rejected`、`user_deleted` | info | `user`(管理者)、`target`、`target_name` |
+| `upload_deleted` | info | `user`(管理者)、`target`、`target_name`、`file` |
+| `admin_refused` | warn | `user`(管理者)、`target`、`action`(`ban`、`unban`、`delete`、`delete an upload`、`accept`、`reject`) |
+
+アップロードの記録の注意:
+
+- 同じ内容をもう一度送ると、ファイルは前に保存したもののままで(名前も同じ)、そのときも `upload` を記録する。
+- 次の場合は、`audit` の行がない(`access` の行には状態の番号が残る)。
+  - API キーを調べる前に断るもの: `MAX_REQUESTS_PER_IP` の 429、multipart でないもの(400)、`Content-Length` が上限を超えるもの(413)。
+  - キーが通ったあとで断るもの: ファイルがない、名前が不正、画像が壊れている(400)、ファイルが大きすぎる(413)。
+  - 失敗したもの: 本文が壊れている(400)、DB が使えない(503)、内部の失敗(500)。
+
+**ログを読める人は、ファイルも開ける。** `file` と `path` に公開名が残り、zup のファイルは URL を知っていれば開ける。ログには、IP アドレス、User-Agent、管理の操作の対象のユーザー名も入る。閲覧できる人を絞り、保管の期間は Docker や journald の設定で決める。`access` と `audit` の行は、クエリ文字列、本文、Cookie を記録せず、メールアドレス、パスワード、API キー、セッション、トークン、確認コードの項目もない。ただし、`path` と `ua` には、送られてきた文字列が(上の伏せる箇所を除いて)そのまま入る。DB のエラーの行は、サーバーが返した文をそのまま含む。
+
 ## 接続の守り
 
 設計: `docs/superpowers/specs/2026-12-24-zup-connection-guard-design.md`。HTTPS は終端しないので、前段のリバースプロキシは引き続き必要。
@@ -181,7 +249,7 @@ GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'12
   行が消えたのに応答がエラーだったとき(DB が切れた、など)は、その削除のフォームをもう一度送ると(ブラウザの再送信)、行がもうないので 404 になり、残ったディレクトリを消して `was already gone` の警告を出す。
 - BAN も解除も、相手のセッションをすべて消す。解除しても、元のセッションは戻らない。BAN された人のファイルは、配信されない。
 - 管理者が、ほかの人のアップロードの一覧を開くと、表示した画像が、閲覧数に加わる(同じ接続元と名前は 60 分に 1 回)。
-- 操作は info、拒否は warn で、ログに残る(`admin 5 banned user 6 "name"`、`refused an admin action: by user 5, ban of user 1`)。拒否の記録は書き込み(POST)だけで、確認画面を GET で開いて断られたときは残らない。ユーザー名は 1 行に収まる形にエスケープして出し、メールアドレスは出さない。
+- 操作は info、拒否は warn で、`audit` の行に残る(`event=user_banned user=5 ip=203.0.113.5 target=6 target_name=name`、`event=admin_refused user=5 ip=203.0.113.5 target=1 action=ban`。上の「ログ」)。拒否の記録は書き込み(POST)だけで、確認画面を GET で開いて断られたときは残らない。ユーザー名は 1 行に収まる形にエスケープして出し、メールアドレスは出さない。
 - 本番の前提(`docs/cutover.md` の第 1 節): `uploads` と `preferences` の、`users` への外部キーが `ON DELETE CASCADE` であること。
 
 ### パスワードのリセット(`/password/email`)
@@ -194,7 +262,7 @@ GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'12
   数はメモリにあり、再起動で消える。アドレスごと(と接続元ごと)の表は 10,000 件までで、満杯で期限切れもないときは、最も古い記録を消して新しいアドレスを数える(消された側は数え直しになる)。別々のアドレスを 1 時間に 10,000 件依頼されると、その前に数えていたアドレスは、また 3 通まで受けられる。依頼は接続元ごとに 1 分 5 回までなので、これには、たくさんの接続元が要る。
 - 検査に通らないアドレス(非 ASCII など。設計の第 4.1 節)のアカウントは、リセットを依頼できない(422)。
 - アカウントのあるアドレスの依頼は、DB への書き込みが 2 回多いので、応答が少し遅い。応答の時間から、アカウントの有無を推測される余地が残る(上の回数制限で、数える回数は絞られる)。直すなら、書き込みとメールを待ち行列に渡して、応答を先に返す形になる。
-- **リンクの URL にトークンが入る。前段のプロキシ(Traefik、nginx)のアクセスログに、`/password/reset/<トークン>` が残る。** ログを読める人は、有効な 60 分の間にそのリンクを使えるので、ログの閲覧者を絞るか、このパスを記録しない設定にする。zup のログには、トークンもアドレスも出さない。
+- **リンクの URL にトークンが入る。前段のプロキシ(Traefik、nginx)のアクセスログに、`/password/reset/<トークン>` が残る。** ログを読める人は、有効な 60 分の間にそのリンクを使えるので、ログの閲覧者を絞るか、このパスを記録しない設定にする。zup のログには、トークンもメールアドレスも出さない(IP アドレスは出る)。
 - 設定に成功すると、そのユーザーの zup のセッションはすべて消え、`remember_token` を作り直して、旧 PHP の「ログインを記憶」の Cookie も効かなくする。旧 PHP のログイン中のセッションは、消えない。
 
 ### 登録、メール確認、承認と却下(`/register`、`/a/users/requests`)
@@ -205,14 +273,14 @@ GRANT UPDATE (confirmed, confirmation_code, enabled) ON upste.users TO 'zup'@'12
   空の `users` に 2 件の登録が同時に来ると、片方がデッドロックで戻されて失敗することがある(その人は、エラーの画面から、もう一度登録できる)。管理者が 2 人になることはない。この規則は、登録の文の読み取り側が取るロックに頼るので、zup は登録のトランザクションだけ `REPEATABLE READ` に固定する(サーバーの既定が `READ COMMITTED` でも守られる)。実 DB で、同時の登録を繰り返して確かめた(MariaDB 10.6 と 10.11。既定が `READ COMMITTED` の場合も)。**MySQL 8 と MariaDB 11.4 では未検証。** 本番がそれらなら、`scripts/test-db.sh` の `ZUP_TEST_MYSQL_IMAGE` で、`zig build test-db` を流してから使う。
 - 確認のメールのリンクは、GET で開いた時点で確認になる(旧 PHP と同じ)。メールの検査やプレビューが先にリンクを開くと、本人より先に確認される。本人が開くと 404 になるが、アカウントは確認済みなので、そのままログインできる(承認が要るなら、承認を待つ)。HEAD と POST では確認されない。
   確認のリンクは、誰もログインさせない(ログイン中の人のセッションも変わらない)。確認した人は、ログイン画面からログインする(承認待ちは、ログイン画面に「承認はまだ」と出る)。
-- honeypot と最短時間: 隠し欄が埋まっている、フォームを出してから 5 秒未満、署名が不正、24 時間を超える、のいずれかの登録は、理由を伝えずに 422 で断る(ログに `warn` で、接続元と、どれかだけを書く)。
+- honeypot と最短時間: 隠し欄が埋まっている、フォームを出してから 5 秒未満、署名が不正、24 時間を超える、のいずれかの登録は、理由を伝えずに 422 で断る(ログには `event=register_refused` の行が出る。`reason` は、隠し欄が `honeypot`、ほかは `form` で、ほかに書くのは接続元だけ)。
   署名の鍵はプロセスごとに作る。**再起動すると、その前に開いたフォームは断られる**(開き直せばよい)。
 - 回数制限: 登録の投稿は、接続元ごとに 1 分に 5 回まで(超えると 429 と `Retry-After`)。パスワードの検証(bcrypt)の前に数え、断った投稿も数える。数はメモリにあり、再起動で消える。
 - 名前と、メールのアドレスの重複は、登録の画面で具体的に伝える(`The name has already been taken.` など)。リセットと違い、登録の仕組み上、避けられない。回数制限が、一覧にされるのを抑える。
 - 通知のメール: 新規登録は `OWNER_EMAIL` へ(承認が要るときは、`/a/users/requests` へのリンクつき。確認が要るときは、確認が済んだときに送る)。承認と却下は、申請者へ。却下のメールの IRC の行は、`IRC_CHANNEL` と `IRC_SERVER` の両方があるときだけ。
 - 承認と却下: 却下は、アカウントと設定の行を消す(元に戻せない)。メールは、DB の操作が成功したあとに出す。2 人の管理者が同時に承認しても、メールは 1 通。承認の最中に別の管理者が先に承認を済ませたときは、成功として扱い、メールは出さない(あとから押すと、もう申請ではないので 404)。却下の最中に承認か削除が済んでいたときは、404 で、削除もメールもしない。
   ほかの管理者の申請は、番号 1 だけが承認と却下ができる(2c の規則と同じ)。
-- ログ: `register: user {id} created / confirmed`、`admin {id}: accepted user {id}`、`admin {id}: rejected user {id}`。アドレス、確認コード、パスワードは出ない。
+- ログ(`audit`): 登録は `event=register user=<番号>`(すぐにログインする場合は、続けて `event=login via=register`)、確認は `event=register_confirmed user=<番号>`、承認と却下は `event=user_accepted` と `event=user_rejected`(`user=<管理者> … target=<番号> target_name=<名前>`)。アドレス、確認コード、パスワードは出ない。
 - **確認リンクの URL にコードが入る。** 前段のプロキシのアクセスログに、`/register/verify/<コード>` が残る。コードは 1 回で使い切るので、パスワードのリセットほどの危険はないが、ログの閲覧者は絞る。
 
 ### キャプチャ(`/register` と `/password/email`。3b)
