@@ -6,6 +6,7 @@ const Io = std.Io;
 const http = std.http;
 const dusty = @import("dusty");
 const access = @import("access.zig");
+const audit = @import("audit.zig");
 const clock = @import("clock.zig");
 const conn_guard = @import("conn_guard.zig");
 const Config = @import("config.zig").Config;
@@ -259,6 +260,7 @@ pub fn App(comptime Db: type) type {
             const source = switch (self.uploads.begin(self.io, now_ms, headers.client_ip)) {
                 .ok => |key| key,
                 .retry_after => |seconds| {
+                    self.ui.audit.record(.{ .event = .upload_refused, .reason = .rate_limited, .ip = headers.client_ip });
                     try addHeader(res, "retry-after", try std.fmt.allocPrint(arena, "{d}", .{seconds}));
                     return reply(res, .too_many_requests, try json.errorArray(arena, "Too Many Requests"));
                 },
@@ -306,6 +308,8 @@ pub fn App(comptime Db: type) type {
                 break :blk upload.Reply{ .status = 500, .body = try json.errorArray(arena, "Internal Server Error") };
             };
             status = result.status;
+            req.ctx(Self).user = result.user;
+            if (audit.ofUpload(result.user, result.refused, result.file, headers.client_ip)) |r| self.ui.audit.record(r);
             reply(res, @fromBackingInt(@intCast(result.status)), result.body);
         }
 

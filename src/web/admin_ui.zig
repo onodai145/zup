@@ -200,7 +200,7 @@ pub fn deleteUser(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer
         db: Db,
         target: u64,
         actor: u64,
-        pub fn delete(rows: @This(), upload_id: u64) !bool {
+        pub fn delete(rows: @This(), upload_id: u64, _: []const u8) !bool {
             return rows.db.adminDeleteUpload(rows.actor, rows.target, upload_id);
         }
     };

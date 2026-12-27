@@ -59,6 +59,7 @@ pub fn resetKey(self: anytype, arena: Allocator, v: ui.Viewer, now_ms: i64) !ui.
         };
         break;
     }
+    self.state.audit.record(.{ .event = .apikey_reset, .user = v.user.id, .ip = v.ip });
     try notifyKeyReset(self, arena, v.user);
     return self.redirect(arena, .see_other, "/?done=apikey");
 }
@@ -450,4 +451,14 @@ test "resources, script and FAQ" {
     for ([_][]const u8{ "/z/u/resources", "/z/u/resources/scripts/bash", "/z/u/faq", "/z/u/preferences" }) |path| {
         try testing.expectEqualStrings("/z/login", (try fx.get(path, null, t0)).location.?);
     }
+}
+
+test "a new API key is recorded, and the key is not" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const me = try fx.signIn(t0);
+    _ = try fx.takeAudit();
+    _ = try fx.signedPost("/u/resetkey", me, "", t0);
+    try testing.expectEqualStrings("level=info scope=audit event=apikey_reset user=7 ip=203.0.113.5\n", try fx.takeAudit());
 }

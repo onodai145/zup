@@ -5,6 +5,7 @@
 //! testable without MySQL or a network.
 const std = @import("std");
 const Io = std.Io;
+const audit = @import("audit.zig");
 const Config = @import("config.zig").Config;
 const format = @import("format.zig");
 const json = @import("json.zig");
@@ -21,6 +22,12 @@ pub const Reply = struct {
     status: u16,
     /// JSON text, allocated from the request arena.
     body: []const u8,
+    /// The account of the key, when the key named one.
+    user: ?u64 = null,
+    /// Why the sender was refused.
+    refused: ?audit.Reason = null,
+    /// The public name the answer gives.
+    file: ?[]const u8 = null,
 };
 
 pub const Request = struct {
@@ -43,14 +50,20 @@ fn errReply(arena: std.mem.Allocator, status: u16, message: []const u8) !Reply {
     return .{ .status = status, .body = try json.errorArray(arena, message) };
 }
 
-/// Handles one upload. Unexpected failures (DB, filesystem) are returned as
-/// errors for the caller to turn into a generic 500.
+fn refuseReply(arena: std.mem.Allocator, status: u16, message: []const u8, why: audit.Reason) !Reply {
+    var r = try errReply(arena, status, message);
+    r.refused = why;
+    return r;
+}
+
 pub fn limitMessage(arena: std.mem.Allocator, comptime before: []const u8, limit: u64, comptime after: []const u8) ![]const u8 {
     var buf: [48]u8 = undefined;
     const human = try format.formatBytes(&buf, limit);
     return std.fmt.allocPrint(arena, before ++ "{s}" ++ after, .{human});
 }
 
+/// Handles one upload. Unexpected failures (DB, filesystem) are returned as
+/// errors for the caller to turn into a generic 500.
 pub fn handle(
     arena: std.mem.Allocator,
     io: Io,
@@ -60,6 +73,24 @@ pub fn handle(
     root: Io.Dir,
     parser: *multipart.Parser,
     req: Request,
+) !Reply {
+    var account: ?u64 = null;
+    var reply = try run(arena, io, rng, cfg, db, root, parser, req, &account);
+    reply.user = account;
+    return reply;
+}
+
+/// `handle`, with `account` set to the key's account once the key has named one.
+fn run(
+    arena: std.mem.Allocator,
+    io: Io,
+    rng: anytype,
+    cfg: *const Config,
+    db: anytype,
+    root: Io.Dir,
+    parser: *multipart.Parser,
+    req: Request,
+    account: *?u64,
 ) !Reply {
     var key: ?[]const u8 = req.query_key;
     var file: File = .none;
@@ -76,7 +107,7 @@ pub fn handle(
     while (try parser.next(&header_buf)) |part| {
         if (std.mem.eql(u8, part.name, "key")) {
             const v = parser.readField(&key_buf) catch |e| switch (e) {
-                error.PartTooLarge => return errReply(arena, 401, "invalid_api_key"),
+                error.PartTooLarge => return refuseReply(arena, 401, "invalid_api_key", .invalid_api_key),
                 else => return e,
             };
             key = try arena.dupe(u8, v);
@@ -97,11 +128,12 @@ pub fn handle(
     }
 
     // ---- authentication (same order as uPste's ApiAuthenticate) ----------------
-    const k = key orelse return errReply(arena, 401, "missing_api_key");
-    const user = (try db.findUserByApiKey(arena, k)) orelse return errReply(arena, 401, "invalid_api_key");
-    if (cfg.require_email_verification and !user.confirmed) return errReply(arena, 401, "email_not_confirmed");
-    if (cfg.require_user_approval and !user.enabled) return errReply(arena, 401, "account_not_approved");
-    if (user.banned) return errReply(arena, 401, "user_banned");
+    const k = key orelse return refuseReply(arena, 401, "missing_api_key", .missing_api_key);
+    const user = (try db.findUserByApiKey(arena, k)) orelse return refuseReply(arena, 401, "invalid_api_key", .invalid_api_key);
+    account.* = user.id;
+    if (cfg.require_email_verification and !user.confirmed) return refuseReply(arena, 401, "email_not_confirmed", .not_confirmed);
+    if (cfg.require_user_approval and !user.enabled) return refuseReply(arena, 401, "account_not_approved", .not_approved);
+    if (user.banned) return refuseReply(arena, 401, "user_banned", .banned);
 
     // ---- upload checks (same order as UploadController::post) ------------------
     const stored = switch (file) {
@@ -211,13 +243,13 @@ pub fn handle(
 }
 
 fn quotaReply(arena: std.mem.Allocator, cfg: *const Config) !Reply {
-    return errReply(arena, 403, try limitMessage(arena, "You have reached the per-user storage quota of ", cfg.user_storage_quota, "."));
+    return refuseReply(arena, 403, try limitMessage(arena, "You have reached the per-user storage quota of ", cfg.user_storage_quota, "."), .quota);
 }
 
 fn success(arena: std.mem.Allocator, cfg: *const Config, req: Request, name: []const u8) !Reply {
     const url = try std.fmt.allocPrint(arena, "{s}{s}", .{ cfg.upload_url, name });
     const delete_url = try std.fmt.allocPrint(arena, "{s}://{s}/u/uploads/{s}/delete", .{ req.scheme, req.host, name });
-    return .{ .status = 201, .body = try json.uploadResult(arena, url, delete_url) };
+    return .{ .status = 201, .body = try json.uploadResult(arena, url, delete_url), .file = name };
 }
 
 // ---- tests ------------------------------------------------------------------
@@ -368,15 +400,21 @@ test "authentication failures use the uPste codes and leave nothing behind" {
     try h.db.addUser("K2", .{ .id = 8, .admin = false, .enabled = false, .banned = false, .confirmed = true });
     r = try h.run(comptime "--XB\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nK2\r\n" ++ f ++ "--XB--\r\n", null);
     try testing.expectEqualStrings("[\"account_not_approved\"]", r.body);
+    try testing.expectEqual(audit.Reason.not_approved, r.refused.?);
+    try testing.expectEqual(@as(?u64, 8), r.user);
 
     try h.db.addUser("K3", .{ .id = 9, .admin = false, .enabled = true, .banned = true, .confirmed = true });
     r = try h.run(comptime "--XB\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nK3\r\n" ++ f ++ "--XB--\r\n", null);
     try testing.expectEqualStrings("[\"user_banned\"]", r.body);
+    try testing.expectEqual(audit.Reason.banned, r.refused.?);
+    try testing.expectEqual(@as(?u64, 9), r.user);
 
     h.cfg.require_email_verification = true;
     try h.db.addUser("K4", .{ .id = 10, .admin = false, .enabled = true, .banned = false, .confirmed = false });
     r = try h.run(comptime "--XB\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nK4\r\n" ++ f ++ "--XB--\r\n", null);
     try testing.expectEqualStrings("[\"email_not_confirmed\"]", r.body);
+    try testing.expectEqual(audit.Reason.not_confirmed, r.refused.?);
+    try testing.expectEqual(@as(?u64, 10), r.user);
 
     try testing.expectEqual(@as(usize, 0), h.db.uploads.items.len);
     try testing.expect(try h.tmpIsEmpty());
@@ -421,6 +459,8 @@ test "quota: reached is 403, privileged users are exempt" {
     try h.db.seedUpload(7, "old.txt", 6, "old.txt", "deadbeef");
     var r = try h.run(comptime body(key_part, filePart("a.txt", "1234")), null);
     try testing.expectEqual(@as(u16, 403), r.status); // 6 + 4 >= 10
+    try testing.expectEqual(audit.Reason.quota, r.refused.?);
+    try testing.expectEqual(@as(?u64, 7), r.user);
     try testing.expectEqualStrings("[\"You have reached the per-user storage quota of 10 B.\"]", r.body);
     r = try h.run(comptime body(key_part, filePart("a.txt", "123")), null);
     try testing.expectEqual(@as(u16, 201), r.status); // 6 + 3 < 10
@@ -437,6 +477,9 @@ test "quota: an upload that another one overtook between the check and the inser
     h.db.racing_upload_once = 6; // 0 + 4 < 10 at the check, 6 + 4 >= 10 once both are recorded
     const r = try h.run(comptime body(key_part, filePart("a.txt", "1234")), null);
     try testing.expectEqual(@as(u16, 403), r.status);
+    try testing.expectEqual(audit.Reason.quota, r.refused.?);
+    try testing.expectEqual(@as(?u64, 7), r.user);
+    try testing.expect(r.file == null);
     try testing.expectEqualStrings("[\"You have reached the per-user storage quota of 10 B.\"]", r.body);
     try testing.expectEqual(@as(usize, 1), h.db.uploads.items.len); // only the other one
     try testing.expectEqualStrings("racer.bin", h.db.uploads.items[0].name);
@@ -724,4 +767,29 @@ test "a copy that cannot be made is an error for the caller (a 500), not a bad i
     try testing.expectError(error.PathAlreadyExists, h.run(comptime body(key_part, filePart("p.jpg", jpeg_dirty)), null));
     try testing.expect(!storage.exists(testing.io, h.tmp.dir, "tmp/AAAAAAAAAAAAAAAA")); // the received file is gone
     try testing.expectEqual(@as(usize, 0), h.db.uploads.items.len);
+}
+
+test "the reply says who sent it, why it was refused and what was stored" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const ok = try h.run(comptime body(key_part, filePart("a.txt", "hello")), null);
+    try testing.expectEqual(@as(u16, 201), ok.status);
+    try testing.expectEqual(@as(?u64, 7), ok.user);
+    try testing.expect(ok.refused == null);
+    try testing.expect(std.mem.indexOf(u8, ok.body, ok.file.?) != null);
+    // The same file again: nothing new is stored, and the answer names it all the same.
+    const again = try h.run(comptime body(key_part, filePart("a.txt", "hello")), null);
+    try testing.expectEqualStrings(ok.file.?, again.file.?);
+
+    const none = try h.run(comptime body("", filePart("a.txt", "hello")), null);
+    try testing.expectEqual(audit.Reason.missing_api_key, none.refused.?);
+    try testing.expect(none.user == null and none.file == null);
+    const wrong = try h.run(comptime body("", filePart("a.txt", "hello")), "nope");
+    try testing.expectEqual(audit.Reason.invalid_api_key, wrong.refused.?);
+    try testing.expect(wrong.user == null);
+    // Not an authentication refusal: the sender is known, nothing is recorded.
+    const empty = try h.run(comptime body(key_part, ""), null);
+    try testing.expectEqual(@as(u16, 400), empty.status);
+    try testing.expectEqual(@as(?u64, 7), empty.user);
+    try testing.expect(empty.refused == null and empty.file == null);
 }

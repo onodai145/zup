@@ -85,6 +85,13 @@ pub fn fields(r: Record, buf: *[max_fields]logging.Field) []const logging.Field 
     return list.items;
 }
 
+/// The record of an upload's answer; null when there is nothing to record (a bad request, say).
+pub fn ofUpload(user: ?u64, refused: ?Reason, file: ?[]const u8, ip: []const u8) ?Record {
+    if (refused) |why| return .{ .event = .upload_refused, .reason = why, .user = user, .ip = ip };
+    if (file) |name| return .{ .event = .upload, .user = user, .file = name, .ip = ip };
+    return null;
+}
+
 test "the fields of a record, and the level of its event" {
     var buf: [max_fields]logging.Field = undefined;
     var out: [512]u8 = undefined;
@@ -92,4 +99,13 @@ test "the fields of a record, and the level of its event" {
     const r: Record = .{ .event = .admin_refused, .user = 5, .ip = "::1", .target = 6, .action = "delete an upload" };
     try logging.writeRecord(&w, .logfmt, 0, r.event.level(), "audit", fields(r, &buf));
     try std.testing.expectEqualStrings("time=1970-01-01T00:00:00.000Z level=warn scope=audit event=admin_refused user=5 ip=::1 target=6 action=\"delete an upload\"\n", w.buffered());
+}
+
+test "an upload is recorded when it was stored or refused for who sent it" {
+    try std.testing.expectEqual(Event.upload, ofUpload(7, null, "a.txt", "ip").?.event);
+    try std.testing.expectEqualStrings("a.txt", ofUpload(7, null, "a.txt", "ip").?.file.?);
+    const r = ofUpload(null, .invalid_api_key, null, "ip").?;
+    try std.testing.expectEqual(Event.upload_refused, r.event);
+    try std.testing.expectEqual(Reason.invalid_api_key, r.reason.?);
+    try std.testing.expect(ofUpload(7, null, null, "ip") == null);
 }
