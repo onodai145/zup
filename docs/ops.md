@@ -104,7 +104,7 @@ time=2026-12-27T04:03:27.010Z level=warn scope=audit event=login_failed reason=b
 |---|---|
 | `ip` | 接続元(`TRUSTED_PROXIES` と `CLIENT_IP_HEADER` の規則) |
 | `user` | 利用者が分かったときだけ(画面はセッション、`/api/upload` は API キー)。認証の後で失敗した 500、503 にも付く。認証の途中で失敗した行(DB の障害など)には付かない。ファイルの配信には付かない |
-| `method`、`path` | `path` はクエリ文字列を落とし、`/password/reset`、`/register/verify`、`key=` の後ろを `-` にする |
+| `method`、`path` | `path` はクエリ文字列を落とし、`/password/reset`、`/register/verify`、`key=` の後ろを `-` にする。`%` の二重のエンコード、`\`、`;`、`.`、`..` を使った書き方も同じ。伏せるときは、解いて整えた後のパスを出す |
 | `status` | 応答の番号 |
 | `bytes` | zup が送る予定の本文の長さ(実際に届いた量ではない)。`HEAD` は 0。`SENDFILE_METHOD` が `x-accel`、`x-sendfile` のときのダウンロードも 0(ファイルは前段が送る) |
 | `ms` | 処理の開始から、送信が終わる(失敗する)まで |
