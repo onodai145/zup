@@ -1438,6 +1438,29 @@ test "a change seen by a request before the store ends the sessions is recorded 
     try testing.expectEqualStrings("", try fx.takeAudit());
 }
 
+/// Ends #7's sessions while a request's database check is under way.
+const Meanwhile = struct {
+    fx: *Fx,
+    fn run(ctx: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        _ = self.fx.state.sessions.destroyAllForUser(testing.io, t0, 7, .banned);
+    }
+};
+
+test "the store ending the sessions during a request's database check still gives one line" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const me = try fx.signIn(t0);
+    _ = try fx.takeAudit();
+    // The database's own reason would be another one: the line has to be the store's.
+    fx.db.logins.items[0].enabled = false;
+    var meanwhile: Meanwhile = .{ .fx = &fx };
+    fx.db.during_find_user = .{ .ctx = &meanwhile, .run = Meanwhile.run };
+    _ = try visitAway(&fx, me, t0);
+    try testing.expectEqualStrings(revokedLine("banned"), try fx.takeAudit());
+}
+
 test "an IPv6 source is its /64, for both limits" {
     var fx: Fx = undefined;
     try fx.setup("");

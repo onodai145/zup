@@ -136,7 +136,8 @@ pub const Store = struct {
     fn keepEnded(self: *Store, now_ms: i64, key: [32]u8, e: Ended) void {
         if (self.revoked.count() >= self.max_revoked) {
             self.sweepEnded(now_ms);
-            if (self.revoked.count() >= self.max_revoked) self.dropOldestEnded();
+            // Full of live ones: the oldest session goes, which may be this one.
+            if (self.revoked.count() >= self.max_revoked and !self.dropEndedOlderThan(e.created_ms)) return;
         }
         // Without memory there is no line later; the session ends all the same.
         self.revoked.put(self.gpa, key, e) catch {};
@@ -149,7 +150,8 @@ pub const Store = struct {
         }
     }
 
-    fn dropOldestEnded(self: *Store) void {
+    /// Drops the ended session made longest ago; false when all are younger than `created_ms`.
+    fn dropEndedOlderThan(self: *Store, created_ms: i64) bool {
         var oldest: ?[32]u8 = null;
         var oldest_ms: i64 = std.math.maxInt(i64);
         var it = self.revoked.iterator();
@@ -159,7 +161,9 @@ pub const Store = struct {
                 oldest = e.key_ptr.*;
             }
         }
-        if (oldest) |k| _ = self.revoked.remove(k);
+        const k = oldest orelse return false;
+        if (created_ms < oldest_ms) return false;
+        return self.revoked.remove(k);
     }
 
     /// At the per-user cap, that user's least recently used session goes (spec section 17): one
@@ -413,6 +417,22 @@ test "sessions ended with no reason are not told of" {
     try std.testing.expectEqual(@as(usize, 1), st.destroyAllForUser(io, 1, 1, null));
     try std.testing.expect(st.lookup(io, 2, &a.id, false) == null);
     try std.testing.expect(st.takeRevoked(io, 2, &a.id) == null);
+}
+
+test "a session older than every ended one kept does not take the place of one" {
+    const io = std.testing.io;
+    var st = Store.init(std.testing.allocator, idle);
+    defer st.deinit();
+    st.max_revoked = 2;
+    const oldest = try st.create(io, 10, 1, no_fp);
+    const middle = try st.create(io, 20, 2, no_fp);
+    const newest = try st.create(io, 30, 3, no_fp);
+    _ = st.destroyAllForUser(io, 40, 2, .banned);
+    _ = st.destroyAllForUser(io, 40, 3, .banned);
+    _ = st.destroyAllForUser(io, 40, 1, .banned);
+    try std.testing.expect(st.takeRevoked(io, 41, &oldest.id) == null);
+    try std.testing.expect(st.takeRevoked(io, 41, &middle.id) != null);
+    try std.testing.expect(st.takeRevoked(io, 41, &newest.id) != null);
 }
 
 test "ended sessions do not count against the per-user cap" {

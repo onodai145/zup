@@ -25,6 +25,8 @@ pub const FakeDb = struct {
     /// Runs while `findUserByEmail` is under way, so a test can send another request before this
     /// one has its answer.
     during_find_login: ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } = null,
+    /// The same for `findUserById`, the check of every request with a session.
+    during_find_user: ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } = null,
     /// When set, the next updatePassword fails with this error.
     fail_update_password_once: ?anyerror = null,
     prefs: std.ArrayList(PrefRow) = .empty,
@@ -174,6 +176,7 @@ pub const FakeDb = struct {
     }
 
     pub fn findUserById(self: *FakeDb, arena: std.mem.Allocator, id: u64) !?model.LoginUser {
+        if (self.during_find_user) |hook| hook.run(hook.ctx);
         if (self.fail_find_login_once) |e| {
             self.fail_find_login_once = null;
             return e;
