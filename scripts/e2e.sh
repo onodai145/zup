@@ -838,10 +838,16 @@ sql "INSERT INTO users (id,name,email,apikey,password,admin,enabled,banned,confi
 start_extra 18098
 printf 'f' > "$WORK/fails"
 check "log: an upload that fails after its key is a 500" "500" "$(curl -s -m 10 -o /dev/null -w '%{http_code}' -F key=FAILKEY -F "file=@$WORK/fails;filename=fails.txt" "http://127.0.0.1:18098/api/upload")"
+# The same for a page: the header of a signed-in page counts the user's uploads, after the session was taken.
+check "log: sign in on that instance" "303 /" "$(ui_login "$WORK/ui-jar-fail" fail@example.com 'correct horse' 18098)"
+sql "RENAME TABLE uploads TO uploads_away" >/dev/null
+check "log: a page that fails after its session is a 500" "500" "$(curl -s -m 10 -A zup-e2e-ui-fail -H "$H" -b "$WORK/ui-jar-fail" -o /dev/null -w '%{http_code}' "http://127.0.0.1:18098/")"
+sql "RENAME TABLE uploads_away TO uploads" >/dev/null
 i=0
-while [ "$(grep -c ' scope=access ' "$WORK/server-18098.log")" -lt 1 ] && [ "$i" -lt 300 ]; do i=$((i + 1)); sleep 0.1; done
+while { [ "$(grep -c ' path=/api/upload ' "$WORK/server-18098.log")" -lt 1 ] || [ "$(grep -c ' ua=zup-e2e-ui-fail$' "$WORK/server-18098.log")" -lt 1 ]; } && [ "$i" -lt 300 ]; do i=$((i + 1)); sleep 0.1; done
 stop_extra
 check "log: and its access line names the user" "1" "$(grep -c -E ' scope=access ip=127\.0\.0\.1 user=95 method=POST path=/api/upload status=500 ' "$WORK/server-18098.log")"
+check "log: the access line of the failed page names the user" "1" "$(grep -c -E ' scope=access ip=127\.0\.0\.1 user=95 method=GET path=/ status=500 .* ua=zup-e2e-ui-fail$' "$WORK/server-18098.log")"
 check "log: and no line of it has the key" "0" "$(grep -c 'FAILKEY' "$WORK/server-18098.log")"
 rm "$ST/uploads/$(md5 95)"
 sql "DELETE FROM users WHERE id = 95" >/dev/null
@@ -860,6 +866,7 @@ check "download during an outage is a 503" "503" "$(curl -s -m 20 -o /dev/null -
 check "the account page during an outage is a 503" "503" "$(curl -s -m 20 -o /dev/null -w '%{http_code}' -A zup-e2e-outage-ui -H "$H" -b "$WORK/ui-jar2" "$U/")"
 "$HERE/test-db.sh" up
 # The user was never confirmed during the outage (spec 3.3).
+wait_log " status=503 .* ua=zup-e2e-outage-api\$" 1
 wait_log " status=503 .* ua=zup-e2e-outage-ui\$" 1
 check "log: an outage during authentication names nobody" "2" "$(in_log ' scope=access ip=127\.0\.0\.1 method=[A-Z]+ path=[^ ]+ status=503 .* ua=zup-e2e-outage-(api|ui)$')"
 check "upload works again after the database returns" "201" "$(curl -s -m 20 -o /dev/null -w '%{http_code}' -F key=E2EKEY -F "file=@$WORK/three;filename=back.txt" "$U/api/upload")"

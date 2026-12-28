@@ -754,7 +754,7 @@ test "a copy that cannot be made is an error for the caller (a 500), not a bad i
     try testing.expectEqual(@as(usize, 0), h.db.uploads.items.len);
 }
 
-test "the reply says who sent it, why it was refused and what was stored" {
+test "an upload says who sent it, why it was refused and what was stored" {
     const h = try Harness.init();
     defer h.deinit();
     const ok = try h.run(comptime body(key_part, filePart("a.txt", "hello")), null);

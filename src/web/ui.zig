@@ -2073,7 +2073,7 @@ test "paths are taken as written: a doubled or trailing slash, or a percent sign
     }
 }
 
-test "a response names the signed-in user, for the access line" {
+test "a request names the signed-in user, for the access line" {
     var fx: Fx = undefined;
     try fx.setup("");
     defer fx.deinit();
