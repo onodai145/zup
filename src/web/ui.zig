@@ -709,22 +709,40 @@ pub fn Ui(comptime Db: type) type {
             const sid = forms.cookie(req.cookie, cookieName(req.secure)) orelse return a;
             a.sid = sid;
             const s = self.state.sessions.lookup(self.io, now_ms, sid, true) orelse {
+                self.reportRevoked(req, sid, now_ms);
                 a.stale_cookie = true;
                 return a;
             };
-            const user = (try self.db.findUserById(arena, s.user_id)) orelse return self.drop(a, sid);
-            if (self.refusal(user) != null) return self.drop(a, sid);
-            if (!std.mem.eql(u8, &password.fingerprint(user.password), &s.pw_fp)) return self.drop(a, sid);
+            const user = (try self.db.findUserById(arena, s.user_id)) orelse return self.drop(a, req, now_ms, s.user_id, .account_deleted);
+            if (self.refusal(user)) |why| return self.drop(a, req, now_ms, s.user_id, why.reason());
+            if (!std.mem.eql(u8, &password.fingerprint(user.password), &s.pw_fp)) return self.drop(a, req, now_ms, s.user_id, .password_hash_changed);
             a.session = s;
             a.user = user;
             return a;
         }
 
-        fn drop(self: Self, a: Auth, sid: []const u8) Auth {
-            _ = self.state.sessions.destroy(self.io, sid);
+        /// The database no longer allows the session of this request's cookie.
+        fn drop(self: Self, a: Auth, req: Request, now_ms: i64, user_id: u64, why: audit.Reason) Auth {
+            const sid = a.sid.?;
+            // Not there any more: another request recorded it, or the store ended it meanwhile.
+            if (self.state.sessions.destroy(self.io, sid)) self.recordRevoked(req, user_id, why) else self.reportRevoked(req, sid, now_ms);
             var out = a;
             out.stale_cookie = true;
             return out;
+        }
+
+        /// Records it if this cookie is of a session that the store ended for its user (spec 4.2).
+        fn reportRevoked(self: Self, req: Request, sid: []const u8, now_ms: i64) void {
+            const r = self.state.sessions.takeRevoked(self.io, now_ms, sid) orelse return;
+            self.recordRevoked(req, r.user_id, switch (r.why) {
+                .banned => .banned,
+                .account_deleted => .account_deleted,
+                .password_hash_changed => .password_hash_changed,
+            });
+        }
+
+        fn recordRevoked(self: Self, req: Request, user_id: u64, why: audit.Reason) void {
+            self.state.audit.record(.{ .event = .session_revoked, .reason = why, .user = user_id, .ip = req.client_ip });
         }
 
         /// Why this account may not sign in (order as in the original: confirmation, approval, ban).
@@ -956,7 +974,10 @@ pub fn Ui(comptime Db: type) type {
 
         fn logout(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
             const sid = forms.cookie(req.cookie, cookieName(req.secure)) orelse return self.toLogin(arena, .{}, req.secure);
-            const s = self.state.sessions.lookup(self.io, now_ms, sid, false) orelse return self.toLogin(arena, .{ .stale_cookie = true }, req.secure);
+            const s = self.state.sessions.lookup(self.io, now_ms, sid, false) orelse {
+                self.reportRevoked(req, sid, now_ms);
+                return self.toLogin(arena, .{ .stale_cookie = true }, req.secure);
+            };
             if (!csrf.originOk(req.origin, req.host) or !csrf.tokenMatches(&s.csrf, try forms.field(arena, req.body, "csrf"))) {
                 var no = try self.forbidden(arena, .{}, req.secure);
                 no.user = s.user_id;
@@ -1326,6 +1347,95 @@ test "a sign-in post refused for its Origin or its token is recorded" {
         try testing.expectEqual(http.Status.forbidden, (try fx.post("/login", p[0], p[1], t0)).status);
         try testing.expectEqualStrings(csrf_line, try fx.takeAudit());
     }
+}
+
+/// The account page asked for with `cookie` from another source than the sign-in.
+fn visitAway(fx: *Fx, cookie: []const u8, now_ms: i64) !Response {
+    return fx.call(.{ .method = .GET, .path = "/", .host = host, .cookie = cookie, .client_ip = "198.51.100.7" }, now_ms);
+}
+
+fn revokedLine(comptime reason: []const u8) []const u8 {
+    return "level=warn scope=audit event=session_revoked reason=" ++ reason ++ " user=7 ip=198.51.100.7\n";
+}
+
+test "a session found invalid against the database is recorded once, with why" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const other = try password.hash(testing.io, "something else", 4);
+    const Change = enum { banned, not_approved, not_confirmed, password_hash, gone };
+    const lines = [_][]const u8{ revokedLine("banned"), revokedLine("not_approved"), revokedLine("not_confirmed"), revokedLine("password_hash_changed"), revokedLine("account_deleted") };
+    for ([_]Change{ .banned, .not_approved, .not_confirmed, .password_hash, .gone }, lines) |change, line| {
+        const me = try fx.signIn(t0);
+        _ = try fx.takeAudit();
+        const before = fx.db.logins.items[0];
+        switch (change) {
+            .banned => fx.db.logins.items[0].banned = true,
+            .not_approved => fx.db.logins.items[0].enabled = false,
+            .not_confirmed => fx.db.logins.items[0].confirmed = false,
+            .password_hash => fx.db.logins.items[0].password = &other,
+            .gone => _ = fx.db.logins.orderedRemove(0), // the fixture's row owns nothing of its own
+        }
+        try testing.expectEqualStrings("/login", (try visitAway(&fx, me, t0)).location.?);
+        try testing.expectEqualStrings(line, try fx.takeAudit());
+        _ = try visitAway(&fx, me, t0);
+        try testing.expectEqualStrings("", try fx.takeAudit());
+        if (change == .gone) try fx.db.addLogin(before) else fx.db.logins.items[0] = before;
+    }
+}
+
+test "a cookie of a session the store ended is recorded once, where it comes back" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const me = try fx.signIn(t0);
+    const second = try fx.signIn(t0);
+    const token = try fx.csrfOf(second, t0);
+    _ = try fx.takeAudit();
+    _ = fx.state.sessions.destroyAllForUser(testing.io, t0, 7, .banned);
+    // a file request neither records nor uses up
+    try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 1, me, 7));
+    try testing.expectEqualStrings("", try fx.takeAudit());
+    const r = try visitAway(&fx, me, t0 + 1);
+    try testing.expectEqualStrings("/login", r.location.?);
+    try testing.expect(has(r.set_cookie.?, "Max-Age=0"));
+    try testing.expect(r.user == null);
+    try testing.expectEqualStrings(revokedLine("banned"), try fx.takeAudit());
+    _ = try visitAway(&fx, me, t0 + 1);
+    try testing.expectEqualStrings("", try fx.takeAudit());
+    // a logout with such a cookie
+    const body = try std.fmt.allocPrint(fx.arena(), "csrf={s}", .{token});
+    _ = try fx.call(.{ .method = .POST, .path = "/logout", .host = host, .cookie = second, .body = body, .client_ip = "198.51.100.7" }, t0 + 1);
+    try testing.expectEqualStrings(revokedLine("banned"), try fx.takeAudit());
+}
+
+test "signing in again with a revoked cookie: the revocation, then the login" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const me = try fx.signIn(t0);
+    const page = try fx.loginPage("/login", t0);
+    _ = fx.state.sessions.destroyAllForUser(testing.io, t0, 7, .password_hash_changed);
+    _ = try fx.takeAudit();
+    const both = try std.fmt.allocPrint(fx.arena(), "{s}; {s}", .{ me, page.cookie });
+    const r = try fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), both, t0);
+    try testing.expectEqual(http.Status.see_other, r.status);
+    try testing.expectEqualStrings("level=warn scope=audit event=session_revoked reason=password_hash_changed user=7 ip=203.0.113.5\n" ++
+        "level=info scope=audit event=login via=password user=7 ip=203.0.113.5\n", try fx.takeAudit());
+}
+
+test "a change seen by a request before the store ends the sessions is recorded once" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const me = try fx.signIn(t0);
+    _ = try fx.takeAudit();
+    fx.db.logins.items[0].banned = true;
+    _ = try visitAway(&fx, me, t0);
+    try testing.expectEqualStrings(revokedLine("banned"), try fx.takeAudit());
+    _ = fx.state.sessions.destroyAllForUser(testing.io, t0, 7, .banned);
+    _ = try visitAway(&fx, me, t0);
+    try testing.expectEqualStrings("", try fx.takeAudit());
 }
 
 test "an IPv6 source is its /64, for both limits" {

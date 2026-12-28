@@ -6,6 +6,7 @@ const logging = @import("logging.zig");
 pub const Event = enum {
     login,
     logout,
+    session_revoked,
     login_failed,
     upload,
     upload_refused,
@@ -28,7 +29,7 @@ pub const Event = enum {
 
     pub fn level(e: Event) std.log.Level {
         return switch (e) {
-            .login_failed, .upload_refused, .register_refused, .password_reset_refused, .admin_refused => .warn,
+            .session_revoked, .login_failed, .upload_refused, .register_refused, .password_reset_refused, .admin_refused => .warn,
             else => .info,
         };
     }
@@ -62,6 +63,10 @@ pub const Reason = enum {
     token_expired,
     /// Any other reset link that does not work: never made, used, replaced, misshapen, or of no account.
     token_unknown,
+    /// A session of an account that is no more.
+    account_deleted,
+    /// A session made with another hash than the stored one: a new password, or a rehash by zup or the PHP application.
+    password_hash_changed,
 };
 
 /// How a session came about.

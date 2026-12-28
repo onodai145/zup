@@ -667,6 +667,9 @@ test "reset: the new password works, every old session ends and a new one starts
     for ([_][]const u8{ old_a, old_b }) |c| try testing.expect(fx.state.sessions.lookup(testing.io, t0, sessionId(c), false) == null);
     const new = fixture.cookiePair(r.set_cookie.?);
     try testing.expectEqual(http.Status.ok, (try fx.get("/z/", new, t0)).status);
+    _ = try fx.takeAudit();
+    _ = try fx.get("/z/", old_a, t0);
+    try testing.expectEqualStrings("level=warn scope=audit event=session_revoked reason=password_hash_changed user=7 ip=203.0.113.5\n", try fx.takeAudit());
 }
 
 test "reset: a link works once" {

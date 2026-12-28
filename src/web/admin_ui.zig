@@ -390,6 +390,36 @@ test "ban and unban: token and Origin needed; the old session does not come back
     try testing.expectEqualStrings("/login", (try fx.get("/", theirs, t0)).location.?);
 }
 
+test "the holder of a session that a ban or a deletion ended is recorded with that reason" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    try fx.addAccount(9, "nine", "nine@example.com", false);
+    const me = try fx.signIn(t0);
+    const theirs = try fx.signInAs("user%40example.com", t0);
+    const deleted = try fx.signInAs("nine%40example.com", t0);
+    _ = try fx.signedPost("/a/users/8/ban", me, "", t0);
+    _ = try fx.signedPost("/a/users/8/unban", me, "", t0);
+    _ = try fx.signedPost("/a/users/9/delete", me, "", t0);
+    _ = try fx.takeAudit();
+    _ = try fx.get("/", theirs, t0);
+    try testing.expectEqualStrings("level=warn scope=audit event=session_revoked reason=banned user=8 ip=203.0.113.5\n", try fx.takeAudit());
+    _ = try fx.get("/", deleted, t0);
+    try testing.expectEqualStrings("level=warn scope=audit event=session_revoked reason=account_deleted user=9 ip=203.0.113.5\n", try fx.takeAudit());
+}
+
+test "an unban that changes nothing ends the sessions and records nothing" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    const me = try fx.signIn(t0);
+    const theirs = try fx.signInAs("user%40example.com", t0);
+    _ = try fx.takeAudit();
+    _ = try fx.signedPost("/a/users/8/unban", me, "", t0);
+    try testing.expectEqualStrings("/login", (try fx.get("/", theirs, t0)).location.?);
+    try testing.expectEqualStrings("", try fx.takeAudit());
+}
+
 test "ban: what the rules refuse is a 403 and changes nothing; #1 may act on an admin" {
     var fx: Fx = undefined;
     try cast(&fx, "");
