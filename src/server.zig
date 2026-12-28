@@ -291,12 +291,13 @@ pub fn App(comptime Db: type) type {
             var limited = body.interface.limited(.limited64(max_body), &limit_buf);
             var parser = multipart.Parser.init(&limited.interface, boundary, .{});
 
+            const account = &req.ctx(Self).user;
             const result = upload.handle(arena, self.io, self.io, self.cfg, self.db, self.root, &parser, .{
                 .query_key = query_key,
                 .host = headers.host,
                 .scheme = scheme,
                 .now = now,
-            }) catch |err| blk: {
+            }, account) catch |err| blk: {
                 if (isMalformedBody(err)) {
                     break :blk upload.Reply{ .status = 400, .body = try json.errorArray(arena, "The file you're trying to upload isn't a valid form upload.") };
                 }
@@ -310,8 +311,7 @@ pub fn App(comptime Db: type) type {
                 break :blk upload.Reply{ .status = 500, .body = try json.errorArray(arena, "Internal Server Error") };
             };
             status = result.status;
-            req.ctx(Self).user = result.user;
-            if (audit.ofUpload(result.user, result.refused, result.file, headers.client_ip)) |r| self.ui.audit.record(r);
+            if (audit.ofUpload(account.*, result.refused, result.file, headers.client_ip)) |r| self.ui.audit.record(r);
             reply(res, @fromBackingInt(@intCast(result.status)), result.body);
         }
 

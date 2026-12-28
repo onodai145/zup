@@ -11,6 +11,8 @@ pub const FakeDb = struct {
     views: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     /// When set, insertUpload fails with this error once (e.g. error.Boom).
     fail_insert_once: ?anyerror = null,
+    /// When set, the next findUserByApiKey fails with this error.
+    fail_find_api_key_once: ?anyerror = null,
     /// Emulates a case-insensitive PAD SPACE collation for findDownloadTarget.
     loose_name_match: bool = false,
     /// When set, another upload of this many bytes by the same user is recorded just before the next
@@ -161,6 +163,10 @@ pub const FakeDb = struct {
 
     pub fn findUserByApiKey(self: *FakeDb, arena: std.mem.Allocator, key: []const u8) !?model.User {
         _ = arena;
+        if (self.fail_find_api_key_once) |e| {
+            self.fail_find_api_key_once = null;
+            return e;
+        }
         for (self.users.items) |e| if (std.mem.eql(u8, e.api_key, key)) return e.user;
         return null;
     }
