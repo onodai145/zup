@@ -385,7 +385,7 @@ and the race below it:
 - [ ] **Step 4: Run the tests**
 
 Run: `zig build test`
-Expected: PASS.
+Expected: PASS. If an older test now sees an extra line in `takeAudit`, that record is wanted: add the expected line to that test, do not drop the record.
 
 - [ ] **Step 5: Commit**
 
@@ -410,7 +410,7 @@ git commit -m "feat(audit): record password reset tokens that do not work" -m "C
   - `pub const Revocation = enum { banned, account_deleted, password_hash_changed };`
   - `pub const Revoked = struct { user_id: u64, why: Revocation };`
   - `pub fn destroy(self: *Store, io: Io, id: []const u8) bool` — true when it removed a session.
-  - `pub fn destroyAllForUser(self: *Store, io: Io, now_ms: i64, user_id: u64, why: Revocation) usize` — the number removed from the live table.
+  - `pub fn destroyAllForUser(self: *Store, io: Io, now_ms: i64, user_id: u64, why: ?Revocation) usize` — the number removed from the live table; with a null `why` nothing is kept.
   - `pub fn takeRevoked(self: *Store, io: Io, now_ms: i64, id: []const u8) ?Revoked` — once per cookie.
   - fields `revoked`, `max_revoked: usize = 4096`.
 
@@ -491,6 +491,16 @@ test "ended sessions are bounded: the one of the oldest session goes first" {
     try std.testing.expect(st.takeRevoked(io, 41, &newest.id) != null);
 }
 
+test "sessions ended with no reason are not told of" {
+    const io = std.testing.io;
+    var st = Store.init(std.testing.allocator, idle);
+    defer st.deinit();
+    const a = try st.create(io, 0, 1, no_fp);
+    try std.testing.expectEqual(@as(usize, 1), st.destroyAllForUser(io, 1, 1, null));
+    try std.testing.expect(st.lookup(io, 2, &a.id, false) == null);
+    try std.testing.expect(st.takeRevoked(io, 2, &a.id) == null);
+}
+
 test "ended sessions do not count against the per-user cap" {
     const io = std.testing.io;
     var st = Store.init(std.testing.allocator, idle);
@@ -548,8 +558,8 @@ Replace `destroy` and `destroyAllForUser`, and add `takeRevoked`:
     }
 
     /// Ends every session of a user (a ban, a deletion or a password reset) and keeps why, for
-    /// `takeRevoked`; returns how many.
-    pub fn destroyAllForUser(self: *Store, io: Io, now_ms: i64, user_id: u64, why: Revocation) usize {
+    /// `takeRevoked`; returns how many. A null `why` keeps nothing: there is nothing to tell of.
+    pub fn destroyAllForUser(self: *Store, io: Io, now_ms: i64, user_id: u64, why: ?Revocation) usize {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         var n: usize = 0;
@@ -558,7 +568,9 @@ Replace `destroy` and `destroyAllForUser`, and add `takeRevoked`:
             const s = e.value_ptr.*;
             if (s.user_id != user_id) continue;
             // One that had run out was over already.
-            if (!self.expired(s, now_ms)) self.keepEnded(now_ms, e.key_ptr.*, .{ .user_id = user_id, .why = why, .created_ms = s.created_ms });
+            if (why) |w| {
+                if (!self.expired(s, now_ms)) self.keepEnded(now_ms, e.key_ptr.*, .{ .user_id = user_id, .why = w, .created_ms = s.created_ms });
+            }
             self.map.removeByPtr(e.key_ptr);
             n += 1;
         }
@@ -623,7 +635,8 @@ fn writeBanned(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, banned_no
 and its last lines:
 
 ```zig
-    _ = self.state.sessions.destroyAllForUser(self.io, now_ms, id, why);
+    // An unban of an account that was not banned changes nothing, and nothing is told of it (#53).
+    _ = self.state.sessions.destroyAllForUser(self.io, now_ms, id, if (changed or banned_now) why else null);
 ```
 
 In `setBanned`: `writeBanned(self, arena, v, id, banned_now, if (banned_now) "ban" else "unban", .banned, now_ms)`.
@@ -657,7 +670,7 @@ git commit -m "feat(session): keep why a user's sessions were ended" -m "Co-Auth
 - Test: `src/web/ui.zig`, `src/web/admin_ui.zig`, `src/web/password_ui.zig`
 
 **Interfaces:**
-- Consumes: `Store.takeRevoked`, `Store.destroy` returning `bool`, `Store.destroyAllForUser(io, now_ms, user_id, why)` from Task 4.
+- Consumes: `Store.takeRevoked`, `Store.destroy` returning `bool`, `Store.destroyAllForUser(io, now_ms, user_id, why: ?Revocation)` from Task 4.
 - Produces: `audit.Event.session_revoked` (warn), `audit.Reason.account_deleted`, `audit.Reason.password_hash_changed`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -787,10 +800,26 @@ test "the holder of a session that a ban or a deletion ended is recorded with th
     try testing.expectEqualStrings("level=warn scope=audit event=session_revoked reason=password_hash_changed user=7 ip=203.0.113.5\n", try fx.takeAudit());
 ```
 
+And after it:
+
+```zig
+test "an unban that changes nothing ends the sessions and records nothing" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    const me = try fx.signIn(t0);
+    const theirs = try fx.signInAs("user%40example.com", t0);
+    _ = try fx.takeAudit();
+    _ = try fx.signedPost("/a/users/8/unban", me, "", t0);
+    try testing.expectEqualStrings("/login", (try fx.get("/", theirs, t0)).location.?);
+    try testing.expectEqualStrings("", try fx.takeAudit());
+}
+```
+
 - [ ] **Step 2: Run them and see them fail**
 
 Run: `zig build test`
-Expected: FAIL (empty audit output where a `session_revoked` line is expected).
+Expected: FAIL (empty audit output where a `session_revoked` line is expected; the unban test passes already).
 
 - [ ] **Step 3: Implement**
 
@@ -860,7 +889,7 @@ In `logout`, replace the `lookup` line:
 - [ ] **Step 4: Run the tests**
 
 Run: `zig build test`
-Expected: PASS.
+Expected: PASS. If an older test now sees an extra line in `takeAudit`, that record is wanted: add the expected line to that test, do not drop the record.
 
 - [ ] **Step 5: Commit**
 
@@ -931,7 +960,7 @@ In the `audit` table:
 Add to the list under `理由の読み方:`:
 
 ```markdown
-- `origin` は、サインインしていない人の投稿の `Origin` ヘッダが別のホストを指していた(別のサイトからの投稿が疑われる)。`csrf` は、フォームの Cookie かトークンがないか一致しない(古い画面や、zup の再起動をまたいだ画面でも出る)。サインインした後の投稿を断った場合は、`audit` の行がない。
+- `origin` は、サインインしていない人の投稿の `Origin` ヘッダが別のホストを指していた(別のサイトからの投稿が疑われる)。`csrf` は、フォームの Cookie かトークンがないか一致しない(古い画面や、zup の再起動をまたいだ画面でも出る)。回数制限より前の確認なので、送られた数だけ行が出る(`ACCESS_LOG=false` でも止まらない)。サインインした後の投稿を断った場合は、`audit` の行がない。
 - `token_expired` は zup が発行して 1 時間を過ぎたリンク、`token_unknown` はそれ以外(未発行、使用済み、新しいリンクで置き換わった、形式違い、アカウントがない)。リンクを開く GET には回数制限がないので、叩かれた数だけ行が出る。
 ```
 
@@ -942,8 +971,8 @@ Add a paragraph after the `記録と実際の操作:` list:
 
 - BAN、BAN の解除、ユーザーの削除、パスワードの再設定で消したセッションは、その Cookie が次にページかログアウトに届いたときに 1 回記録する。`ip` は Cookie を送ってきた接続元。Cookie が届かなければ行はない。
 - PHP 版や DB の直接の操作で変えた場合は、次のリクエストの確認で記録する。
-- `password_hash_changed` は、パスワードの変更のほか、PHP 版がコストの違いでハッシュを書き直したときにも出る。
-- zup はこの控えをメモリに持つので、再起動すると失われる(元のセッションの作成から 24 時間、4096 件まで)。ログアウト、時間切れ、上限で追い出されたセッションは記録しない。
+- `password_hash_changed` は、パスワードの変更のほか、zup か PHP 版がコストの違いでハッシュを書き直したときにも出る。
+- zup はこの控えをメモリに持つので、再起動すると失われる(元のセッションの作成から 24 時間、4096 件まで)。ログアウト、時間切れ、上限で追い出されたセッションは記録しない。BAN されていないユーザーへの解除でも、セッションは終わるが記録しない。
 ```
 
 - [ ] **Step 4: Run the unit tests once more and commit**
