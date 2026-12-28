@@ -69,6 +69,7 @@ time=… level=info scope=access ip=203.0.113.5 user=3 method=POST path=/api/upl
    - 各区切りは、最初の `;` から後ろを外す。
    - 残りが空か `.` なら加えない。`..` なら N の最後の区切りを取り消す。ほかは N に加える。
    - 区切りを加えるたびに、N に `/password/reset` か `/register/verify` があるかを、小文字にして調べる。あって、その後ろに何かある(N の残り、または D のまだ読んでいない部分。外した `;` 以降を含む)ときは、そこで打ち切り、N のそこまでに `/-` を付ける。
+   - `;…` を含むパスは、解く前に外す読み方でも調べる。受け取ったパスの各 `;` から次の `/`(受け取ったままのもの)までを空にしてから、2 と 3 を行う。`;` の中の `%2F` や `\` を区切りにしないサーバー向けの書き方を塞ぐため。この読み方で当たり、上の結果と違う(または上では当たらない)ときは、リクエストの中身は出さず、`/password/reset/-` か `/register/verify/-` だけを出す。4 と 5 は行わない。
 4. `key=` は D を小文字にして探し、後ろを `-` にする。`;` や `..` を外す前の写しなので、N で消える場所にあっても当たる。3 にも当たるときは、伏せる範囲が広いほうを取る。`key=` が、3 で打ち切った区切りより前にあれば `key=` で切り、なければ 3 の結果を出す。`key=` の後ろが N で外れる区切りにあっても、残らないようにするため。
 5. 3 か 4 に当てはまるときは、伏せた写し(大文字と小文字はそのまま)を出す。当てはまらなければ、受け取ったままのパスを出す。
 
@@ -81,6 +82,7 @@ time=… level=info scope=access ip=203.0.113.5 user=3 method=POST path=/api/upl
 | `/password\reset\TOKEN` | `/password/reset/-` |
 | `/password;x/reset/TOKEN` | `/password/reset/-` |
 | `/password/x/../reset/TOKEN` | `/password/reset/-` |
+| `/password;%2Fx/reset/TOKEN` | `/password/reset/-` |
 | `/password/reset/TOKEN/../..` | `/password/reset/-` |
 | `/x;key=/SECRET/password/reset/TOKEN` | `/x;key=-` |
 | `/a%252Fb//c` | `/a%252Fb//c`(伏せるものがない) |

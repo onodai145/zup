@@ -18,6 +18,15 @@ pub fn redact(arena: Allocator, url: []const u8) Allocator.Error![]const u8 {
     const path = url[0 .. std.mem.indexOfScalar(u8, url, '?') orelse url.len];
     const copy = try matchCopy(arena, path);
     const cut = try cutAfterToken(arena, copy);
+    // A server that takes `;…` off before it decodes does not split a segment at a `%2F` in it. Where that
+    // reading cuts elsewhere, nothing of the request can be trusted to be free of the token.
+    if (std.mem.indexOfScalar(u8, path, ';') != null) {
+        if (try cutAfterToken(arena, try matchCopy(arena, try emptyParams(arena, path)))) |early| {
+            if (cut == null or !std.mem.eql(u8, cut.?.shown, early.shown)) {
+                return std.mem.concat(arena, u8, &.{ early.token, "/-" });
+            }
+        }
+    }
     // The cut that keeps the least. `key=` is looked for where nothing has been taken out, and what follows
     // it may be in a segment the token walk drops.
     if (std.ascii.findIgnoreCase(copy, "key=")) |k| {
@@ -50,8 +59,25 @@ fn matchCopy(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
     return out[0..m];
 }
 
-/// What the log shows for a token path, and where in the copy the segment that completed the match starts.
-const TokenCut = struct { shown: []const u8, from: usize };
+/// `path` with each `;…` emptied up to the next `/` as it was sent.
+fn emptyParams(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    const out = try arena.alloc(u8, path.len);
+    var n: usize = 0;
+    var in_param = false;
+    for (path) |c| {
+        if (c == '/') in_param = false;
+        if (in_param) continue;
+        out[n] = c;
+        n += 1;
+        // The `;` stays: the token walk takes it off, and counts it as something after its segment.
+        if (c == ';') in_param = true;
+    }
+    return out[0..n];
+}
+
+/// What the log shows for a token path, the token path that matched, and where in the copy the segment
+/// that completed the match starts.
+const TokenCut = struct { shown: []const u8, token: []const u8, from: usize };
 
 /// `copy` cut after a token path, or null when it has none with something after it. `;…`, `.` and `..`
 /// are taken out of the segments from the left, and the first match ends the walk, so that a later `..`
@@ -80,7 +106,7 @@ fn cutAfterToken(arena: Allocator, copy: []const u8) Allocator.Error!?TokenCut {
             // Something after it: more of the segment, its `;…`, or more of the path.
             if (at == n and seg.len == raw.len and segments.index == null) continue;
             const start: usize = if (copy[0] == '/') 0 else 1;
-            return .{ .shown = try std.mem.concat(arena, u8, &.{ norm[start..at], "/-" }), .from = raw_at };
+            return .{ .shown = try std.mem.concat(arena, u8, &.{ norm[start..at], "/-" }), .token = prefix, .from = raw_at };
         }
     }
     return null;
@@ -260,6 +286,18 @@ test "key= before a token cuts first, also where `;` or `..` would take it out" 
     try expectPath("/password/key=-", "/password/key=/../reset/TOKEN");
 }
 
+test "an encoded slash in a `;…` does not take a token path apart" {
+    try expectPath("/password/reset/-", "/password;%2Fx/reset/TOKEN");
+    try expectPath("/password/reset/-", "/password;%5Cx/reset/TOKEN");
+    try expectPath("/password/reset/-", "/password;\\x/reset/TOKEN");
+    try expectPath("/register/verify/-", "/register;%2Fx/verify/CODE");
+    try expectPath("/password/reset/-", "/password;%2Fx/reset;TOKEN");
+    // The two readings cut at different places: nothing but the token path is shown.
+    try expectPath("/password/reset/-", "/password;%2Fx/reset/TOKEN/password/reset/y");
+    try expectPath("/password/reset/-", "/password;%2Fx/reset/TOKEN/key=1");
+    try expectPath("/a;%2Fb/c", "/a;%2Fb/c");
+}
+
 test "a target that does not start with a slash" {
     try expectPath("password/reset/-", "x/../password/reset/TOKEN");
     try expectPath("http:/h/password/reset/-", "http://h/password/reset/TOKEN");
@@ -271,11 +309,11 @@ test "dots, semicolons and backslashes with nothing to hide stay as sent" {
     try expectPath("/password/./reset", "/password/./reset");
 }
 
-test "an escape nested thousands of times is decoded" {
+test "an escape nested 100,000 times is decoded, in one pass" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const twos: [4000][2]u8 = @splat("25".*);
+    const twos: [100_000][2]u8 = @splat("25".*);
     const nest: []const u8 = @ptrCast(&twos);
     const url = try std.mem.concat(arena, u8, &.{ "/password%", nest, "2Freset/TOKEN" });
     try testing.expectEqualStrings("/password/reset/-", try redact(arena, url));
