@@ -1,6 +1,7 @@
 //! Request handling of the web UI (2a spec, sections 5, 6, 8, 9, 10): login, logout, the account
-//! page and the embedded assets. `Ui(Db).handle` is a pure function of a `Request` value and the
-//! database, so it is tested without sockets; `server.zig` reads the request and writes the answer.
+//! page and the embedded assets. `Ui(Db).handle` depends only on a `Request` value and the
+//! database (and says who asked through `account`), so it is tested without sockets; `server.zig`
+//! reads the request and writes the answer.
 const std = @import("std");
 const Io = std.Io;
 const http = std.http;
@@ -149,8 +150,6 @@ pub const Response = struct {
     retry_after: ?[]const u8 = null,
     /// The page carries the widget of this provider: its CSP lets the provider in (3b spec, section 5.2).
     captcha: ?captcha.Provider = null,
-    /// Who the request was from, when a session said so: the `access` line's `user`.
-    user: ?u64 = null,
 
     /// The six fixed headers of `headers` and its six optional ones.
     pub const max_headers = 12;
@@ -536,6 +535,9 @@ pub fn Ui(comptime Db: type) type {
         state: *State,
         /// STORAGE_PATH: deletions remove files below it.
         root: Io.Dir,
+        /// Set to the request's user as soon as one is known (spec 2026-12-27-zup-access-log,
+        /// section 3.3), so the caller has it also when `handle` fails.
+        account: *?u64,
 
         /// Errors are the database's (and out-of-memory): the caller turns them into a 503 / 500.
         pub fn handle(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
@@ -578,10 +580,7 @@ pub fn Ui(comptime Db: type) type {
             if (!admin) if (methodRefusal(row.methods, req.method)) |no| return no;
             const a = try self.authenticate(arena, req, call.now_ms);
             const user = a.user orelse return self.toLogin(arena, a, req.secure);
-            // Whatever is answered from here on, refusals included, the session has told who asked.
-            var resp = try self.userRoute(row, call, user, a.session.?);
-            resp.user = user.id;
-            return resp;
+            return self.userRoute(row, call, user, a.session.?);
         }
 
         /// The rest of `signedRoute`, for the account its session named.
@@ -716,6 +715,7 @@ pub fn Ui(comptime Db: type) type {
             const user = (try self.db.findUserById(arena, s.user_id)) orelse return self.drop(a, req, now_ms, s.user_id, .account_deleted);
             if (self.refusal(user)) |why| return self.drop(a, req, now_ms, s.user_id, why.reason());
             if (!std.mem.eql(u8, &password.fingerprint(user.password), &s.pw_fp)) return self.drop(a, req, now_ms, s.user_id, .password_hash_changed);
+            self.account.* = user.id;
             a.session = s;
             a.user = user;
             return a;
@@ -777,11 +777,7 @@ pub fn Ui(comptime Db: type) type {
         /// account page instead.
         pub fn visitorPage(self: Self, arena: Allocator, req: Request, now_ms: i64) !Entry {
             const a = try self.authenticate(arena, req, now_ms);
-            if (a.user) |u| {
-                var r = try self.redirect(arena, .see_other, "/");
-                r.user = u.id;
-                return .{ .answer = r };
-            }
+            if (a.user != null) return .{ .answer = try self.redirect(arena, .see_other, "/") };
 
             // The form's token comes from a cookie of its own and the server keeps nothing, so
             // opening this page any number of times cannot get in anybody's way (spec section 17).
@@ -804,11 +800,7 @@ pub fn Ui(comptime Db: type) type {
         /// refusal is recorded as `event`, the one the page uses for what it turns away.
         pub fn visitorPost(self: Self, arena: Allocator, req: Request, now_ms: i64, event: audit.Event) !Entry {
             const a = try self.authenticate(arena, req, now_ms);
-            if (a.user) |u| {
-                var r = try self.redirect(arena, .see_other, "/");
-                r.user = u.id;
-                return .{ .answer = r };
-            }
+            if (a.user != null) return .{ .answer = try self.redirect(arena, .see_other, "/") };
             if (!csrf.originOk(req.origin, req.host)) return self.turnAway(arena, req, a, event, .origin);
             const value = loginCookie(req) orelse return self.turnAway(arena, req, a, event, .csrf);
             const token = csrf.loginToken(&self.state.login_key, &value);
@@ -942,10 +934,10 @@ pub fn Ui(comptime Db: type) type {
         pub fn signIn(self: Self, arena: Allocator, req: Request, now_ms: i64, old: ?[]const u8, user_id: u64, stored: []const u8, via: audit.Via) !Response {
             if (old) |sid| _ = self.state.sessions.destroy(self.io, sid);
             const created = try self.state.sessions.create(self.io, now_ms, user_id, password.fingerprint(stored));
+            self.account.* = user_id;
             self.state.audit.record(.{ .event = .login, .via = via, .user = user_id, .ip = req.client_ip });
             var r = try self.redirect(arena, .see_other, "/");
             r.set_cookie = try newCookie(arena, cookieName(req.secure), &created.id, req.secure);
-            r.user = user_id;
             return r;
         }
 
@@ -978,16 +970,14 @@ pub fn Ui(comptime Db: type) type {
                 self.reportRevoked(req, sid, now_ms);
                 return self.toLogin(arena, .{ .stale_cookie = true }, req.secure);
             };
+            self.account.* = s.user_id;
             if (!csrf.originOk(req.origin, req.host) or !csrf.tokenMatches(&s.csrf, try forms.field(arena, req.body, "csrf"))) {
-                var no = try self.forbidden(arena, .{}, req.secure);
-                no.user = s.user_id;
-                return no;
+                return self.forbidden(arena, .{}, req.secure);
             }
             _ = self.state.sessions.destroy(self.io, sid);
             self.state.audit.record(.{ .event = .logout, .user = s.user_id, .ip = req.client_ip });
             var r = try self.redirect(arena, .see_other, "/login?msg=loggedout");
             r.set_cookie = clearCookie(req.secure);
-            r.user = s.user_id;
             return r;
         }
 
@@ -1399,7 +1389,7 @@ test "a cookie of a session the store ended is recorded once, where it comes bac
     const r = try visitAway(&fx, me, t0 + 1);
     try testing.expectEqualStrings("/login", r.location.?);
     try testing.expect(has(r.set_cookie.?, "Max-Age=0"));
-    try testing.expect(r.user == null);
+    try testing.expect(fx.account == null);
     try testing.expectEqualStrings(revokedLine("banned"), try fx.takeAudit());
     _ = try visitAway(&fx, me, t0 + 1);
     try testing.expectEqualStrings("", try fx.takeAudit());
@@ -2083,21 +2073,44 @@ test "paths are taken as written: a doubled or trailing slash, or a percent sign
     }
 }
 
-test "a response names the signed-in user, for the access line" {
+test "a request names the signed-in user, for the access line" {
     var fx: Fx = undefined;
     try fx.setup("");
     defer fx.deinit();
-    try testing.expect((try fx.get("/login", null, t0)).user == null);
+    _ = try fx.get("/login", null, t0);
+    try testing.expect(fx.account == null);
     const page = try fx.loginPage("/login", t0);
-    const bad = try fx.post("/login", try fx.form(page.token, "me%40example.com", "wrong"), page.cookie, t0);
-    try testing.expect(bad.user == null);
+    _ = try fx.post("/login", try fx.form(page.token, "me%40example.com", "wrong"), page.cookie, t0);
+    try testing.expect(fx.account == null);
     const good = try fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), page.cookie, t0);
-    try testing.expectEqual(@as(?u64, 7), good.user);
+    try testing.expectEqual(@as(?u64, 7), fx.account);
     const me = cookiePair(good.set_cookie.?);
-    try testing.expectEqual(@as(?u64, 7), (try fx.get("/", me, t0)).user);
-    try testing.expectEqual(@as(?u64, 7), (try fx.get("/login", me, t0)).user);
-    const out = try fx.signedPost("/logout", me, "", t0);
-    try testing.expectEqual(@as(?u64, 7), out.user);
+    _ = try fx.get("/", me, t0);
+    try testing.expectEqual(@as(?u64, 7), fx.account);
+    _ = try fx.get("/login", me, t0);
+    try testing.expectEqual(@as(?u64, 7), fx.account);
+    _ = try fx.signedPost("/logout", me, "", t0);
+    try testing.expectEqual(@as(?u64, 7), fx.account);
+}
+
+test "a request that fails after the session was taken still says whose it was" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const me = try fx.signIn(t0);
+    fx.db.fail_user_stats_once = error.ConnectionLost;
+    try testing.expectError(error.ConnectionLost, fx.get("/", me, t0 + 1));
+    try testing.expectEqual(@as(?u64, 7), fx.account);
+}
+
+test "a request that fails while the session is checked names nobody" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const me = try fx.signIn(t0);
+    fx.db.fail_find_login_once = error.ConnectionLost;
+    try testing.expectError(error.ConnectionLost, fx.get("/", me, t0 + 1));
+    try testing.expect(fx.account == null);
 }
 
 test "a refused request of a signed-in user names them too" {
@@ -2112,21 +2125,21 @@ test "a refused request of a signed-in user names them too" {
     // Not an admin: the pages under /a are not there.
     const hidden = try fx.get("/a/users", me, t0);
     try testing.expectEqual(http.Status.not_found, hidden.status);
-    try testing.expectEqual(@as(?u64, 7), hidden.user);
+    try testing.expectEqual(@as(?u64, 7), fx.account);
     // An admin, with a method the page does not take.
     const boss = try fx.signInAs("boss%40example.com", t0);
     const method = try fx.get("/a/users/7/ban", boss, t0);
     try testing.expectEqual(http.Status.method_not_allowed, method.status);
-    try testing.expectEqual(@as(?u64, 2), method.user);
+    try testing.expectEqual(@as(?u64, 2), fx.account);
 
     // A wrong token, then another origin with the right one. Logout looks up the session itself.
     for ([_][]const u8{ "/u/resetkey", "/logout" }) |path| {
         const bad = try fx.post(path, "csrf=nope", me, t0 + 1);
         try testing.expectEqual(http.Status.forbidden, bad.status);
-        try testing.expectEqual(@as(?u64, 7), bad.user);
+        try testing.expectEqual(@as(?u64, 7), fx.account);
         const foreign = try fx.call(.{ .method = .POST, .path = path, .host = host, .cookie = me, .body = good, .client_ip = "1.2.3.4", .origin = "https://evil.example" }, t0 + 2);
         try testing.expectEqual(http.Status.forbidden, foreign.status);
-        try testing.expectEqual(@as(?u64, 7), foreign.user);
+        try testing.expectEqual(@as(?u64, 7), fx.account);
     }
 }
 

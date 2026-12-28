@@ -830,13 +830,45 @@ check "log: ACCESS_LOG=false writes no access line" "0" "$(grep -c ' scope=acces
 check "log: and still records the upload" "1" "$(grep -c ' event=upload ' "$WORK/server-18097.log")"
 check "log: no API key and no token in any server log" "0" "$(cat "$WORK"/server*.log | grep -c -e 'E2EKEY' -e 'E2EWRONGKEY' -e 'BADKEY' -e 'WAITKEY' -e 'WEBKEY' -e 'ADMKEY' -e 'GONEKEY' -e 'MAILKEY' -e "$NEWKEY" -e 'sekrit-token-123' -e '?key=')"
 
+# A failure after the key was taken (spec 3.3): user 95's directory cannot be made, so the file cannot be
+# placed. On an instance of its own: its error line must not count against the last check.
+sql "INSERT INTO users (id,name,email,apikey,password,admin,enabled,banned,confirmed) VALUES
+ (95,'fail','fail@example.com','FAILKEY','$PWHASH',0,1,0,1);" >/dev/null
+: > "$ST/uploads/$(md5 95)"
+start_extra 18098
+printf 'f' > "$WORK/fails"
+check "log: an upload that fails after its key is a 500" "500" "$(curl -s -m 10 -o /dev/null -w '%{http_code}' -F key=FAILKEY -F "file=@$WORK/fails;filename=fails.txt" "http://127.0.0.1:18098/api/upload")"
+# The same for a page: the header of a signed-in page counts the user's uploads, after the session was taken.
+check "log: sign in on that instance" "303 /" "$(ui_login "$WORK/ui-jar-fail" fail@example.com 'correct horse' 18098)"
+sql "RENAME TABLE uploads TO uploads_away" >/dev/null
+check "log: a page that fails after its session is a 500" "500" "$(curl -s -m 10 -A zup-e2e-ui-fail -H "$H" -b "$WORK/ui-jar-fail" -o /dev/null -w '%{http_code}' "http://127.0.0.1:18098/")"
+sql "RENAME TABLE uploads_away TO uploads" >/dev/null
+i=0
+while { [ "$(grep -c ' path=/api/upload ' "$WORK/server-18098.log")" -lt 1 ] || [ "$(grep -c ' ua=zup-e2e-ui-fail$' "$WORK/server-18098.log")" -lt 1 ]; } && [ "$i" -lt 300 ]; do i=$((i + 1)); sleep 0.1; done
+stop_extra
+check "log: and its access line names the user" "1" "$(grep -c -E ' scope=access ip=127\.0\.0\.1 user=95 method=POST path=/api/upload status=500 ' "$WORK/server-18098.log")"
+check "log: the access line of the failed page names the user" "1" "$(grep -c -E ' scope=access ip=127\.0\.0\.1 user=95 method=GET path=/ status=500 .* ua=zup-e2e-ui-fail$' "$WORK/server-18098.log")"
+check "log: and no line of it has the key" "0" "$(grep -c 'FAILKEY' "$WORK/server-18098.log")"
+rm "$ST/uploads/$(md5 95)"
+sql "DELETE FROM users WHERE id = 95" >/dev/null
+
+# A signed-in page names the user; an anonymous request on the same connection does not inherit it.
+check "log: two pages on one connection" "0" "$(curl -s -m 10 -A zup-e2e-ui-user -H "$H" -b "$WORK/ui-jar2" -o /dev/null "$U/" --next -s -m 10 -A zup-e2e-ui-anon -H "$H" -o /dev/null -w '%{num_connects}' "$U/login")"
+wait_log " method=GET path=/login .* ua=zup-e2e-ui-anon\$" 1
+check "log: the access line of a signed-in page names the user" "1" "$(in_log ' user=[0-9]+ method=GET path=/ status=200 .* ua=zup-e2e-ui-user$')"
+check "log: the next request on the connection names nobody" "1" "$(in_log ' scope=access ip=127\.0\.0\.1 method=GET path=/login status=200 .* ua=zup-e2e-ui-anon$')"
+
 # Outage: the database goes away, zup answers 503 (not 500, not a hang), and recovers by itself.
 printf 'z' > "$WORK/three"
 "$HERE/test-db.sh" down
-check "database outage is a 503" '["Service Unavailable"] 503' "$(curl -s -m 20 -w ' %{http_code}' -F key=E2EKEY -F "file=@$WORK/three" "$U/api/upload")"
+check "database outage is a 503" '["Service Unavailable"] 503' "$(curl -s -m 20 -w ' %{http_code}' -A zup-e2e-outage-api -F key=E2EKEY -F "file=@$WORK/three" "$U/api/upload")"
 check "download during an outage is a 503" "503" "$(curl -s -m 20 -o /dev/null -w '%{http_code}' -H "$H" "$U/old.txt")"
-check "the account page during an outage is a 503" "503" "$(curl -s -m 20 -o /dev/null -w '%{http_code}' -H "$H" -b "$WORK/ui-jar2" "$U/")"
+check "the account page during an outage is a 503" "503" "$(curl -s -m 20 -o /dev/null -w '%{http_code}' -A zup-e2e-outage-ui -H "$H" -b "$WORK/ui-jar2" "$U/")"
 "$HERE/test-db.sh" up
+# The user was never confirmed during the outage (spec 3.3).
+wait_log " status=503 .* ua=zup-e2e-outage-api\$" 1
+wait_log " status=503 .* ua=zup-e2e-outage-ui\$" 1
+check "log: an outage during authentication names nobody" "2" "$(in_log ' scope=access ip=127\.0\.0\.1 method=[A-Z]+ path=[^ ]+ status=503 .* ua=zup-e2e-outage-(api|ui)$')"
 check "upload works again after the database returns" "201" "$(curl -s -m 20 -o /dev/null -w '%{http_code}' -F key=E2EKEY -F "file=@$WORK/three;filename=back.txt" "$U/api/upload")"
 check "no temp files after the outage" "0" "$(ls "$ST/tmp" 2>/dev/null | wc -l | tr -d ' ')"
 

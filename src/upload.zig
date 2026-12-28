@@ -22,8 +22,6 @@ pub const Reply = struct {
     status: u16,
     /// JSON text, allocated from the request arena.
     body: []const u8,
-    /// The account of the key, when the key named one.
-    user: ?u64 = null,
     /// Why the sender was refused.
     refused: ?audit.Reason = null,
     /// The public name the answer gives.
@@ -62,26 +60,10 @@ pub fn limitMessage(arena: std.mem.Allocator, comptime before: []const u8, limit
     return std.fmt.allocPrint(arena, before ++ "{s}" ++ after, .{human});
 }
 
-/// Handles one upload. Unexpected failures (DB, filesystem) are returned as
+/// Handles one upload. `account` is set to the key's account as soon as the key has named one, so
+/// the caller has it also when this fails. Unexpected failures (DB, filesystem) are returned as
 /// errors for the caller to turn into a generic 500.
 pub fn handle(
-    arena: std.mem.Allocator,
-    io: Io,
-    rng: anytype,
-    cfg: *const Config,
-    db: anytype,
-    root: Io.Dir,
-    parser: *multipart.Parser,
-    req: Request,
-) !Reply {
-    var account: ?u64 = null;
-    var reply = try run(arena, io, rng, cfg, db, root, parser, req, &account);
-    reply.user = account;
-    return reply;
-}
-
-/// `handle`, with `account` set to the key's account once the key has named one.
-fn run(
     arena: std.mem.Allocator,
     io: Io,
     rng: anytype,
@@ -301,6 +283,8 @@ const Harness = struct {
     db: FakeDb,
     cfg: Config,
     rng: FakeRng = .{},
+    /// What the last `run` said about its sender.
+    account: ?u64 = null,
 
     fn init() !*Harness {
         const h = try testing.allocator.create(Harness);
@@ -322,12 +306,13 @@ const Harness = struct {
     fn run(h: *Harness, raw: []const u8, query_key: ?[]const u8) !Reply {
         var r: Io.Reader = .fixed(raw);
         var parser = multipart.Parser.init(&r, "XB", .{});
+        h.account = null;
         return handle(h.arena_state.allocator(), testing.io, &h.rng, &h.cfg, &h.db, h.tmp.dir, &parser, .{
             .query_key = query_key,
             .host = "u.example.com",
             .scheme = "https",
             .now = "2026-12-18 00:00:00",
-        });
+        }, &h.account);
     }
     fn tmpIsEmpty(h: *Harness) !bool {
         var d = h.tmp.dir.openDir(testing.io, "tmp", .{ .iterate = true }) catch return true;
@@ -401,20 +386,20 @@ test "authentication failures use the uPste codes and leave nothing behind" {
     r = try h.run(comptime "--XB\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nK2\r\n" ++ f ++ "--XB--\r\n", null);
     try testing.expectEqualStrings("[\"account_not_approved\"]", r.body);
     try testing.expectEqual(audit.Reason.not_approved, r.refused.?);
-    try testing.expectEqual(@as(?u64, 8), r.user);
+    try testing.expectEqual(@as(?u64, 8), h.account);
 
     try h.db.addUser("K3", .{ .id = 9, .admin = false, .enabled = true, .banned = true, .confirmed = true });
     r = try h.run(comptime "--XB\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nK3\r\n" ++ f ++ "--XB--\r\n", null);
     try testing.expectEqualStrings("[\"user_banned\"]", r.body);
     try testing.expectEqual(audit.Reason.banned, r.refused.?);
-    try testing.expectEqual(@as(?u64, 9), r.user);
+    try testing.expectEqual(@as(?u64, 9), h.account);
 
     h.cfg.require_email_verification = true;
     try h.db.addUser("K4", .{ .id = 10, .admin = false, .enabled = true, .banned = false, .confirmed = false });
     r = try h.run(comptime "--XB\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nK4\r\n" ++ f ++ "--XB--\r\n", null);
     try testing.expectEqualStrings("[\"email_not_confirmed\"]", r.body);
     try testing.expectEqual(audit.Reason.not_confirmed, r.refused.?);
-    try testing.expectEqual(@as(?u64, 10), r.user);
+    try testing.expectEqual(@as(?u64, 10), h.account);
 
     try testing.expectEqual(@as(usize, 0), h.db.uploads.items.len);
     try testing.expect(try h.tmpIsEmpty());
@@ -460,7 +445,7 @@ test "quota: reached is 403, privileged users are exempt" {
     var r = try h.run(comptime body(key_part, filePart("a.txt", "1234")), null);
     try testing.expectEqual(@as(u16, 403), r.status); // 6 + 4 >= 10
     try testing.expectEqual(audit.Reason.quota, r.refused.?);
-    try testing.expectEqual(@as(?u64, 7), r.user);
+    try testing.expectEqual(@as(?u64, 7), h.account);
     try testing.expectEqualStrings("[\"You have reached the per-user storage quota of 10 B.\"]", r.body);
     r = try h.run(comptime body(key_part, filePart("a.txt", "123")), null);
     try testing.expectEqual(@as(u16, 201), r.status); // 6 + 3 < 10
@@ -478,7 +463,7 @@ test "quota: an upload that another one overtook between the check and the inser
     const r = try h.run(comptime body(key_part, filePart("a.txt", "1234")), null);
     try testing.expectEqual(@as(u16, 403), r.status);
     try testing.expectEqual(audit.Reason.quota, r.refused.?);
-    try testing.expectEqual(@as(?u64, 7), r.user);
+    try testing.expectEqual(@as(?u64, 7), h.account);
     try testing.expect(r.file == null);
     try testing.expectEqualStrings("[\"You have reached the per-user storage quota of 10 B.\"]", r.body);
     try testing.expectEqual(@as(usize, 1), h.db.uploads.items.len); // only the other one
@@ -769,12 +754,12 @@ test "a copy that cannot be made is an error for the caller (a 500), not a bad i
     try testing.expectEqual(@as(usize, 0), h.db.uploads.items.len);
 }
 
-test "the reply says who sent it, why it was refused and what was stored" {
+test "an upload says who sent it, why it was refused and what was stored" {
     const h = try Harness.init();
     defer h.deinit();
     const ok = try h.run(comptime body(key_part, filePart("a.txt", "hello")), null);
     try testing.expectEqual(@as(u16, 201), ok.status);
-    try testing.expectEqual(@as(?u64, 7), ok.user);
+    try testing.expectEqual(@as(?u64, 7), h.account);
     try testing.expect(ok.refused == null);
     try testing.expect(std.mem.indexOf(u8, ok.body, ok.file.?) != null);
     // The same file again: nothing new is stored, and the answer names it all the same.
@@ -783,13 +768,31 @@ test "the reply says who sent it, why it was refused and what was stored" {
 
     const none = try h.run(comptime body("", filePart("a.txt", "hello")), null);
     try testing.expectEqual(audit.Reason.missing_api_key, none.refused.?);
-    try testing.expect(none.user == null and none.file == null);
+    try testing.expect(h.account == null and none.file == null);
     const wrong = try h.run(comptime body("", filePart("a.txt", "hello")), "nope");
     try testing.expectEqual(audit.Reason.invalid_api_key, wrong.refused.?);
-    try testing.expect(wrong.user == null);
+    try testing.expect(h.account == null);
     // Not an authentication refusal: the sender is known, nothing is recorded.
     const empty = try h.run(comptime body(key_part, ""), null);
     try testing.expectEqual(@as(u16, 400), empty.status);
-    try testing.expectEqual(@as(?u64, 7), empty.user);
+    try testing.expectEqual(@as(?u64, 7), h.account);
     try testing.expect(empty.refused == null and empty.file == null);
+}
+
+test "an upload that fails after its key was taken still says whose it was" {
+    const h = try Harness.init();
+    defer h.deinit();
+    h.db.fail_insert_once = error.ConnectionLost;
+    try testing.expectError(error.ConnectionLost, h.run(comptime body(key_part, filePart("a.txt", "x")), null));
+    try testing.expectEqual(@as(?u64, 7), h.account);
+    try testing.expect(try h.tmpIsEmpty());
+}
+
+test "an upload that fails while its key is looked up names nobody" {
+    const h = try Harness.init();
+    defer h.deinit();
+    h.db.fail_find_api_key_once = error.ConnectionLost;
+    try testing.expectError(error.ConnectionLost, h.run(comptime body(key_part, filePart("a.txt", "x")), null));
+    try testing.expect(h.account == null);
+    try testing.expect(try h.tmpIsEmpty());
 }
