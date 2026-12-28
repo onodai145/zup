@@ -59,6 +59,8 @@ pub const FakeDb = struct {
     during_admin_write: ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } = null,
     /// When set, the next `deleteUser` fails with this error.
     fail_delete_user_once: ?anyerror = null,
+    /// When set, the next userUploadStats (the header of every signed-in page) fails with this error.
+    fail_user_stats_once: ?anyerror = null,
 
     pub const ResetRow = struct { email: []const u8, token: []const u8, created: i64 };
 
@@ -495,6 +497,10 @@ pub const FakeDb = struct {
     }
 
     pub fn userUploadStats(self: *FakeDb, user_id: u64) !model.UploadStats {
+        if (self.fail_user_stats_once) |e| {
+            self.fail_user_stats_once = null;
+            return e;
+        }
         var out: model.UploadStats = .{ .count = 0, .bytes = 0 };
         for (self.uploads.items) |r| if (r.user_id == user_id) {
             out.count += 1;

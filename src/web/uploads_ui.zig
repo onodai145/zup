@@ -838,7 +838,8 @@ test "deleteExisting removes the files only of the rows the given delete removed
             return rows.db.deleteUpload(id, 8);
         }
     };
-    const handler: ui.Ui(FakeDb) = .{ .cfg = &fx.cfg, .db = &fx.db, .io = testing.io, .state = &fx.state, .root = fx.tmp.dir };
+    fx.account = null;
+    const handler: ui.Ui(FakeDb) = .{ .cfg = &fx.cfg, .db = &fx.db, .io = testing.io, .state = &fx.state, .root = fx.tmp.dir, .account = &fx.account };
     try deleteExisting(handler, fx.arena(), 8, Rows{ .db = &fx.db, .keep = kept.id });
     var a: [160]u8 = undefined;
     var b: [160]u8 = undefined;

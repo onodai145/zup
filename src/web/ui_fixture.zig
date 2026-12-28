@@ -45,10 +45,13 @@ pub const Fx = struct {
     tmp: testing.TmpDir,
     /// The audit records `state` has made.
     trail: Trail,
+    /// What the last request said about its sender.
+    account: ?u64,
 
     pub fn setup(self: *Fx, base: []const u8) !void {
         self.arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         self.tmp = testing.tmpDir(.{});
+        self.account = null;
         self.db = FakeDb.init(testing.allocator);
         self.cfg = .{
             .db_host = "",
@@ -97,7 +100,8 @@ pub const Fx = struct {
     }
 
     pub fn call(self: *Fx, req: ui.Request, now_ms: i64) !ui.Response {
-        const handler: ui.Ui(FakeDb) = .{ .cfg = &self.cfg, .db = &self.db, .io = testing.io, .state = &self.state, .root = self.tmp.dir };
+        self.account = null;
+        const handler: ui.Ui(FakeDb) = .{ .cfg = &self.cfg, .db = &self.db, .io = testing.io, .state = &self.state, .root = self.tmp.dir, .account = &self.account };
         return handler.handle(self.arena(), req, now_ms);
     }
 

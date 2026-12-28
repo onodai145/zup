@@ -224,7 +224,7 @@ pub fn App(comptime Db: type) type {
                 };
             }
 
-            const handler_ui: ui.Ui(Db) = .{ .cfg = self.cfg, .db = self.db, .io = self.io, .state = self.ui, .root = self.root };
+            const handler_ui: ui.Ui(Db) = .{ .cfg = self.cfg, .db = self.db, .io = self.io, .state = self.ui, .root = self.root, .account = &req.ctx(Self).user };
             const now_ms: i64 = Io.Timestamp.now(self.io, .real).toMilliseconds();
             const resp = handler_ui.handle(arena, .{
                 .method = method,
@@ -247,7 +247,6 @@ pub fn App(comptime Db: type) type {
             };
             var hbuf: [ui.Response.max_headers]http.Header = undefined;
             for (resp.headers(&hbuf)) |hd| try addHeader(res, hd.name, hd.value);
-            req.ctx(Self).user = resp.user;
             res.status = statusOf(resp.status);
             res.body = resp.body;
         }
