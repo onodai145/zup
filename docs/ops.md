@@ -94,7 +94,7 @@ time=2026-12-27T04:03:26.474Z level=info scope=access ip=203.0.113.5 user=3 meth
 time=2026-12-27T04:03:27.010Z level=warn scope=audit event=login_failed reason=bad_credentials user=3 ip=203.0.113.5
 ```
 
-どの行も、`time`(UTC、ミリ秒まで)、`level`、`scope` で始まる。`access` と `audit` 以外の行は、文を `msg` に持つ(この文書が引用するログの文は、`msg` の中身)。値の中の改行や制御文字はエスケープし、UTF-8 でないバイトは U+FFFD にする。長い値は切る(`path` は 1024、`ua` は 256、`msg` は 4096、ほかは 1024 バイトまで)。
+どの行も、`time`(UTC、ミリ秒まで)、`level`、`scope` で始まる。`access` と `audit` 以外の行は、文を `msg` に持つ(この文書が引用するログの文は、`msg` の中身)。値の中の改行や制御文字、行と段落の区切り(U+2028、U+2029)、双方向制御文字(U+202E など)はエスケープし、UTF-8 でないバイトは U+FFFD にする。長い値は切る(`path` は 1024、`ua` は 256、`msg` は 4096、ほかは 1024 バイトまで)。
 
 ### `access`
 
