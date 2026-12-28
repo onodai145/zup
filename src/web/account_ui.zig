@@ -118,7 +118,10 @@ pub fn preferences(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewe
     }
     var buf: [19]u8 = undefined;
     const now = clock.formatUtc(&buf, @intCast(@divFloor(now_ms, 1000)));
+    // Looked at before the write: a save that changes nothing is not recorded (spec 4.5).
+    const changed = !std.mem.eql(u8, zone, stored.timezone) or items.? != stored.pagination_items;
     try self.db.savePreferences(v.user.id, zone, items.?, now);
+    if (changed) self.state.audit.record(.{ .event = .preferences_changed, .user = v.user.id, .ip = v.ip });
     return self.redirect(arena, .see_other, "/u/preferences?done=saved");
 }
 
@@ -390,6 +393,32 @@ test "preferences: what is not allowed is a 400 and changes nothing" {
     // The stored value may be kept, even though the list does not offer it.
     try testing.expectEqual(std.http.Status.see_other, (try fx.signedPost("/u/preferences", me, "timezone=Old%2FName&pagination-items=4", t0)).status);
     try testing.expectEqual(std.http.Status.forbidden, (try fx.post("/u/preferences", "timezone=UTC&pagination-items=9", me, t0)).status);
+}
+
+test "preferences: a change is recorded once, a save that changes nothing is not" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const me = try fx.signIn(t0);
+    _ = try fx.takeAudit();
+    const line = "level=info scope=audit event=preferences_changed user=7 ip=203.0.113.5\n";
+    const cases = [_]struct { fields: []const u8, record: []const u8 }{
+        // no row yet: the defaults are what is stored
+        .{ .fields = "timezone=UTC&pagination-items=6", .record = "" },
+        .{ .fields = "timezone=UTC&pagination-items=9", .record = line },
+        .{ .fields = "timezone=UTC&pagination-items=9", .record = "" },
+        .{ .fields = "timezone=Asia%2FTokyo&pagination-items=9", .record = line },
+        // refused: nothing is saved
+        .{ .fields = "timezone=Mars%2FBase&pagination-items=4", .record = "" },
+    };
+    for (cases) |c| {
+        _ = try fx.signedPost("/u/preferences", me, c.fields, t0);
+        try testing.expectEqualStrings(c.record, try fx.takeAudit());
+    }
+    // a stored zone that the list no longer has, sent back as it is
+    try fx.db.savePreferences(7, "Old/Name", 9, "now");
+    _ = try fx.signedPost("/u/preferences", me, "timezone=Old%2FName&pagination-items=9", t0);
+    try testing.expectEqualStrings("", try fx.takeAudit());
 }
 
 test "shellQuote keeps a quote inside the word" {

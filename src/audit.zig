@@ -11,6 +11,7 @@ pub const Event = enum {
     upload_refused,
     delete,
     apikey_reset,
+    preferences_changed,
     register,
     register_confirmed,
     password_reset_requested,
