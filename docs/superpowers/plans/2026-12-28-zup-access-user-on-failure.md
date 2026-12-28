@@ -12,14 +12,14 @@
 
 ## Global Constraints
 
-- ブランチは `feat/access-user-on-failure`。コミットメッセージは件名 1 行と `Co-Authored-By` などのトレーラーだけ。`--no-verify` は使わない。コミットが失敗したら再試行せず報告する。`push` はしない。
+- ブランチは `feat/access-user-on-failure`。コミットメッセージは件名 1 行と `Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>` だけ(下の `git commit` は件名だけを示すので、このトレーラーを足す)。`--no-verify` は使わない。コミットが失敗したら再試行せず報告する。`push` はしない。
 - 応答と `audit` の行は変えない。変わるのは `access` の行の `user` の有無だけ。
 - 認証の途中(`findUserById`、`findUserByApiKey`)で失敗した行には `user` を付けない。
 - 着手前の基準: 単体 615 件。
 
 ## Review Focus
 
-- keep-alive の接続で、サインイン中のリクエストの次に来た匿名のリクエストに、前の `user` が残らないこと。dusty は `req.ctx` をリクエストごとに作る(`server.zig` の `Executor`)。Task 3 の e2e で確かめる。
+- keep-alive の接続で、サインイン中のリクエストの次に来た匿名のリクエストに、前の `user` が残らないこと。dusty は `req.ctx` をリクエストごとに作る(`zig-pkg/dusty-0.6.0-*/src/server.zig` が `Executor` を作り、`middleware.zig` の `Executor.ctx` は `.{}` で始まる)。Task 3 の e2e で確かめる。
 - DB の障害中の 503(画面も API も)には `user` が付かないこと(Task 1、2 の単体テスト、Task 3 の e2e)。
 - サインイン中の人が `/login` などを開いた転送(303)に、今までどおり `user` が付くこと(Task 2 の既存テスト)。
 - 失効したセッションの Cookie、間違ったパスワードには、今までどおり `user` が付かないこと(Task 2 の既存テスト)。
@@ -342,6 +342,14 @@ Expected: コンパイルエラー(`ui.Ui` に `account` がない)
             }
 ```
 
+`src/web/ui.zig` の冒頭のコメントの「`Ui(Db).handle` is a pure function of a `Request` value and the database」を、次に直す。
+
+```zig
+//! page and the embedded assets. `Ui(Db).handle` depends only on a `Request` value and the
+//! database (and says who asked through `account`), so it is tested without sockets; `server.zig`
+//! reads the request and writes the answer.
+```
+
 - [ ] **Step 4: `server.zig` をつなぐ**(`handleUi`)
 
 ```zig
@@ -435,7 +443,9 @@ Expected: すべて `ok`。失敗したチェックがあれば、`$WORK/server.
             const account = &unused;
 ```
 
-Expected: `log: and its access line names the user` と、API のアップロードの `user` のチェックが FAIL。確かめたら `git checkout src/server.zig` で戻し、ビルドし直す。
+あわせて `handleUi` の `.account = &req.ctx(Self).user` を一時的に `.account = &unused_ui` にし、直前に `var unused_ui: ?u64 = null;` を置く。
+
+Expected: `log: and its access line names the user`、API のアップロードの `user` のチェック、`log: the access line of a signed-in page names the user` が FAIL。確かめたら `git checkout src/server.zig` で戻し、ビルドし直す。
 
 - [ ] **Step 4: `docs/ops.md` を直す**
 
