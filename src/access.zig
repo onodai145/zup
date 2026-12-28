@@ -18,10 +18,12 @@ pub fn redact(arena: Allocator, url: []const u8) Allocator.Error![]const u8 {
     const path = url[0 .. std.mem.indexOfScalar(u8, url, '?') orelse url.len];
     const copy = try matchCopy(arena, path);
     const cut = try cutAfterToken(arena, copy);
-    // A server that takes `;…` off before it decodes does not split a segment at a `%2F` in it. Where that
-    // reading cuts elsewhere, nothing of the request can be trusted to be free of the token.
-    if (std.mem.indexOfScalar(u8, path, ';') != null) {
-        if (try cutAfterToken(arena, try matchCopy(arena, try emptyParams(arena, path)))) |early| {
+    // A server that takes `;…` off before it decodes the separators does not split a segment at a `%2F`
+    // in it, however the `;` is written. Where that reading cuts elsewhere,
+    // nothing of the request can be trusted to be free of the token.
+    const parted = try decode(arena, path, .keep_separators);
+    if (std.mem.indexOfScalar(u8, parted, ';') != null) {
+        if (try cutAfterToken(arena, try matchCopy(arena, try emptyParams(arena, parted)))) |early| {
             if (cut == null or !std.mem.eql(u8, cut.?.shown, early.shown)) {
                 return std.mem.concat(arena, u8, &.{ early.token, "/-" });
             }
@@ -35,22 +37,30 @@ pub fn redact(arena: Allocator, url: []const u8) Allocator.Error![]const u8 {
     return if (cut) |c| c.shown else path;
 }
 
-/// The copy that is matched: escapes decoded until none is left, `\` as `/`, repeated slashes as one.
-/// Decoding is one pass: an escape is taken as its last digit arrives, and what it gives may complete
-/// the one before it.
-fn matchCopy(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+/// `path` with its escapes decoded until none is left, in one pass: an escape is taken as its last digit
+/// arrives, and what it gives may complete the one before it. With `.keep_separators`, an escape that
+/// would give `/` or `\` stays as it is.
+fn decode(arena: Allocator, path: []const u8, separators: enum { decode_separators, keep_separators }) Allocator.Error![]u8 {
     const out = try arena.alloc(u8, path.len);
     var n: usize = 0;
     for (path) |c| {
         out[n] = c;
         n += 1;
         while (n >= 3 and out[n - 3] == '%') {
-            out[n - 3] = hexByte(out[n - 2 ..][0..2]) orelse break;
+            const byte = hexByte(out[n - 2 ..][0..2]) orelse break;
+            if (separators == .keep_separators and (byte == '/' or byte == '\\')) break;
+            out[n - 3] = byte;
             n -= 2;
         }
     }
+    return out[0..n];
+}
+
+/// The copy that is matched: decoded, `\` as `/`, repeated slashes as one.
+fn matchCopy(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    const out = try decode(arena, path, .decode_separators);
     var m: usize = 0;
-    for (out[0..n]) |c| {
+    for (out) |c| {
         const d: u8 = if (c == '\\') '/' else c;
         if (d == '/' and m > 0 and out[m - 1] == '/') continue;
         out[m] = d;
@@ -59,7 +69,7 @@ fn matchCopy(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
     return out[0..m];
 }
 
-/// `path` with each `;…` emptied up to the next `/` as it was sent.
+/// `path` with each `;…` emptied up to the next `/` that is written as one.
 fn emptyParams(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
     const out = try arena.alloc(u8, path.len);
     var n: usize = 0;
@@ -295,6 +305,11 @@ test "an encoded slash in a `;…` does not take a token path apart" {
     // The two readings cut at different places: nothing but the token path is shown.
     try expectPath("/password/reset/-", "/password;%2Fx/reset/TOKEN/password/reset/y");
     try expectPath("/password/reset/-", "/password;%2Fx/reset/TOKEN/key=1");
+    // The `;` encoded too, once or twice.
+    try expectPath("/password/reset/-", "/password%3B%2Fx/reset/TOKEN");
+    try expectPath("/password/reset/-", "/password%253B%252Fx/reset/TOKEN");
+    try expectPath("/password/reset/-", "/password%3Bx%2Fy/reset/TOKEN");
+    try expectPath("/password/reset/-", "/password%3B%25%32%46x/reset/TOKEN");
     try expectPath("/a;%2Fb/c", "/a;%2Fb/c");
 }
 

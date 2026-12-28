@@ -790,13 +790,14 @@ check "log: with the token hidden" "1" "$(grep -c -F 'path="/\n/password/reset/-
 # Written so that no route takes it (spec, section 3.1). `--path-as-is`: curl would resolve the dots itself.
 before=$(lines)
 for p in '/password/./reset/sekrit-52' '/password%252Freset%252Fsekrit-52' '/password%5Creset%5Csekrit-52' \
-  '/password;x/reset/sekrit-52' '/password/reset/sekrit-52/../..'; do
+  '/password;x/reset/sekrit-52' '/password/reset/sekrit-52/../..' '/password;%2Fx/reset/sekrit-52' \
+  '/password%3B%2Fx/reset/sekrit-52'; do
   curl -s -m 5 -o /dev/null --path-as-is -H "$H" "$U$p"
 done
-wait_lines $((before + 5))
+wait_lines $((before + 7))
 settle
 check "log: a token written another way is not logged" "0" "$(grep -c -F 'sekrit-52' "$WORK/server.log")"
-check "log: and each of those requests has its hidden path" "5" \
+check "log: and each of those requests has its hidden path" "7" \
   "$(tail -n +$((before + 1)) "$WORK/server.log" | grep -c -F ' path=/password/reset/- ')"
 
 # U+202E, which would show the rest of a line backwards (spec, section 2): in a path that is decoded to hide
