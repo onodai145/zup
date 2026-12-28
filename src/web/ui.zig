@@ -709,22 +709,40 @@ pub fn Ui(comptime Db: type) type {
             const sid = forms.cookie(req.cookie, cookieName(req.secure)) orelse return a;
             a.sid = sid;
             const s = self.state.sessions.lookup(self.io, now_ms, sid, true) orelse {
+                self.reportRevoked(req, sid, now_ms);
                 a.stale_cookie = true;
                 return a;
             };
-            const user = (try self.db.findUserById(arena, s.user_id)) orelse return self.drop(a, sid);
-            if (self.refusal(user) != null) return self.drop(a, sid);
-            if (!std.mem.eql(u8, &password.fingerprint(user.password), &s.pw_fp)) return self.drop(a, sid);
+            const user = (try self.db.findUserById(arena, s.user_id)) orelse return self.drop(a, req, now_ms, s.user_id, .account_deleted);
+            if (self.refusal(user)) |why| return self.drop(a, req, now_ms, s.user_id, why.reason());
+            if (!std.mem.eql(u8, &password.fingerprint(user.password), &s.pw_fp)) return self.drop(a, req, now_ms, s.user_id, .password_hash_changed);
             a.session = s;
             a.user = user;
             return a;
         }
 
-        fn drop(self: Self, a: Auth, sid: []const u8) Auth {
-            self.state.sessions.destroy(self.io, sid);
+        /// The database no longer allows the session of this request's cookie.
+        fn drop(self: Self, a: Auth, req: Request, now_ms: i64, user_id: u64, why: audit.Reason) Auth {
+            const sid = a.sid.?;
+            // Not there any more: another request recorded it, or the store ended it meanwhile.
+            if (self.state.sessions.destroy(self.io, sid)) self.recordRevoked(req, user_id, why) else self.reportRevoked(req, sid, now_ms);
             var out = a;
             out.stale_cookie = true;
             return out;
+        }
+
+        /// Records it if this cookie is of a session that the store ended for its user (spec 4.2).
+        fn reportRevoked(self: Self, req: Request, sid: []const u8, now_ms: i64) void {
+            const r = self.state.sessions.takeRevoked(self.io, now_ms, sid) orelse return;
+            self.recordRevoked(req, r.user_id, switch (r.why) {
+                .banned => .banned,
+                .account_deleted => .account_deleted,
+                .password_hash_changed => .password_hash_changed,
+            });
+        }
+
+        fn recordRevoked(self: Self, req: Request, user_id: u64, why: audit.Reason) void {
+            self.state.audit.record(.{ .event = .session_revoked, .reason = why, .user = user_id, .ip = req.client_ip });
         }
 
         /// Why this account may not sign in (order as in the original: confirmation, approval, ban).
@@ -782,19 +800,25 @@ pub fn Ui(comptime Db: type) type {
             } };
         }
 
-        /// The post of such a form: `Origin` and the token are checked before anything is read.
-        pub fn visitorPost(self: Self, arena: Allocator, req: Request, now_ms: i64) !Entry {
+        /// The post of such a form: `Origin` and the token are checked before anything is read. A
+        /// refusal is recorded as `event`, the one the page uses for what it turns away.
+        pub fn visitorPost(self: Self, arena: Allocator, req: Request, now_ms: i64, event: audit.Event) !Entry {
             const a = try self.authenticate(arena, req, now_ms);
             if (a.user) |u| {
                 var r = try self.redirect(arena, .see_other, "/");
                 r.user = u.id;
                 return .{ .answer = r };
             }
-            if (!csrf.originOk(req.origin, req.host)) return .{ .answer = try self.forbidden(arena, a, req.secure) };
-            const value = loginCookie(req) orelse return .{ .answer = try self.forbidden(arena, a, req.secure) };
+            if (!csrf.originOk(req.origin, req.host)) return self.turnAway(arena, req, a, event, .origin);
+            const value = loginCookie(req) orelse return self.turnAway(arena, req, a, event, .csrf);
             const token = csrf.loginToken(&self.state.login_key, &value);
-            if (!csrf.tokenMatches(&token, try forms.field(arena, req.body, "csrf"))) return .{ .answer = try self.forbidden(arena, a, req.secure) };
+            if (!csrf.tokenMatches(&token, try forms.field(arena, req.body, "csrf"))) return self.turnAway(arena, req, a, event, .csrf);
             return .{ .visitor = .{ .token = token, .sid = a.sid } };
+        }
+
+        fn turnAway(self: Self, arena: Allocator, req: Request, a: Auth, event: audit.Event, reason: audit.Reason) !Entry {
+            self.state.audit.record(.{ .event = event, .reason = reason, .ip = req.client_ip });
+            return .{ .answer = try self.forbidden(arena, a, req.secure) };
         }
 
         fn loginForm(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
@@ -835,7 +859,7 @@ pub fn Ui(comptime Db: type) type {
         }
 
         fn loginSubmit(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
-            const v = switch (try self.visitorPost(arena, req, now_ms)) {
+            const v = switch (try self.visitorPost(arena, req, now_ms, .login_failed)) {
                 .answer => |r| return r,
                 .visitor => |v| v,
             };
@@ -916,7 +940,7 @@ pub fn Ui(comptime Db: type) type {
         /// page. `old` is the id the browser held before: a new one at every sign-in (session
         /// fixation), and the old one is gone.
         pub fn signIn(self: Self, arena: Allocator, req: Request, now_ms: i64, old: ?[]const u8, user_id: u64, stored: []const u8, via: audit.Via) !Response {
-            if (old) |sid| self.state.sessions.destroy(self.io, sid);
+            if (old) |sid| _ = self.state.sessions.destroy(self.io, sid);
             const created = try self.state.sessions.create(self.io, now_ms, user_id, password.fingerprint(stored));
             self.state.audit.record(.{ .event = .login, .via = via, .user = user_id, .ip = req.client_ip });
             var r = try self.redirect(arena, .see_other, "/");
@@ -950,13 +974,16 @@ pub fn Ui(comptime Db: type) type {
 
         fn logout(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
             const sid = forms.cookie(req.cookie, cookieName(req.secure)) orelse return self.toLogin(arena, .{}, req.secure);
-            const s = self.state.sessions.lookup(self.io, now_ms, sid, false) orelse return self.toLogin(arena, .{ .stale_cookie = true }, req.secure);
+            const s = self.state.sessions.lookup(self.io, now_ms, sid, false) orelse {
+                self.reportRevoked(req, sid, now_ms);
+                return self.toLogin(arena, .{ .stale_cookie = true }, req.secure);
+            };
             if (!csrf.originOk(req.origin, req.host) or !csrf.tokenMatches(&s.csrf, try forms.field(arena, req.body, "csrf"))) {
                 var no = try self.forbidden(arena, .{}, req.secure);
                 no.user = s.user_id;
                 return no;
             }
-            self.state.sessions.destroy(self.io, sid);
+            _ = self.state.sessions.destroy(self.io, sid);
             self.state.audit.record(.{ .event = .logout, .user = s.user_id, .ip = req.client_ip });
             var r = try self.redirect(arena, .see_other, "/login?msg=loggedout");
             r.set_cookie = clearCookie(req.secure);
@@ -1301,6 +1328,137 @@ test "a refused source leaves nothing in the table of emails" {
     try testing.expectEqual(http.Status.unauthorized, (try fx.post("/login", try fx.form(page.token, "a%40example.com", "x"), page.cookie, t0)).status);
     try testing.expectEqual(http.Status.too_many_requests, (try fx.post("/login", try fx.form(page.token, "b%40example.com", "x"), page.cookie, t0)).status);
     try testing.expectEqual(@as(usize, 1), fx.state.throttle.map.count());
+}
+
+test "a sign-in post refused for its Origin or its token is recorded" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const page = try fx.loginPage("/login", t0);
+    const body = try fx.form(page.token, "me%40example.com", "correct+horse");
+    const foreign = try fx.call(.{ .method = .POST, .path = "/login", .host = host, .origin = "https://evil.example", .cookie = page.cookie, .body = body, .client_ip = "203.0.113.50" }, t0);
+    try testing.expectEqual(http.Status.forbidden, foreign.status);
+    try testing.expectEqualStrings("level=warn scope=audit event=login_failed reason=origin ip=203.0.113.50\n", try fx.takeAudit());
+    const csrf_line = "level=warn scope=audit event=login_failed reason=csrf ip=203.0.113.5\n";
+    const wrong = try fx.form(try wrongToken(fx.arena(), page.token), "me%40example.com", "correct+horse");
+    // no cookie of the form, a token that is not the cookie's, no token at all
+    const posts = [_]struct { []const u8, ?[]const u8 }{ .{ body, null }, .{ wrong, page.cookie }, .{ "x=1", page.cookie } };
+    for (posts) |p| {
+        try testing.expectEqual(http.Status.forbidden, (try fx.post("/login", p[0], p[1], t0)).status);
+        try testing.expectEqualStrings(csrf_line, try fx.takeAudit());
+    }
+}
+
+/// The account page asked for with `cookie` from another source than the sign-in.
+fn visitAway(fx: *Fx, cookie: []const u8, now_ms: i64) !Response {
+    return fx.call(.{ .method = .GET, .path = "/", .host = host, .cookie = cookie, .client_ip = "198.51.100.7" }, now_ms);
+}
+
+fn revokedLine(comptime reason: []const u8) []const u8 {
+    return "level=warn scope=audit event=session_revoked reason=" ++ reason ++ " user=7 ip=198.51.100.7\n";
+}
+
+test "a session found invalid against the database is recorded once, with why" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const other = try password.hash(testing.io, "something else", 4);
+    const Change = enum { banned, not_approved, not_confirmed, password_hash, gone };
+    const lines = [_][]const u8{ revokedLine("banned"), revokedLine("not_approved"), revokedLine("not_confirmed"), revokedLine("password_hash_changed"), revokedLine("account_deleted") };
+    for ([_]Change{ .banned, .not_approved, .not_confirmed, .password_hash, .gone }, lines) |change, line| {
+        const me = try fx.signIn(t0);
+        _ = try fx.takeAudit();
+        const before = fx.db.logins.items[0];
+        switch (change) {
+            .banned => fx.db.logins.items[0].banned = true,
+            .not_approved => fx.db.logins.items[0].enabled = false,
+            .not_confirmed => fx.db.logins.items[0].confirmed = false,
+            .password_hash => fx.db.logins.items[0].password = &other,
+            .gone => _ = fx.db.logins.orderedRemove(0), // the fixture's row owns nothing of its own
+        }
+        try testing.expectEqualStrings("/login", (try visitAway(&fx, me, t0)).location.?);
+        try testing.expectEqualStrings(line, try fx.takeAudit());
+        _ = try visitAway(&fx, me, t0);
+        try testing.expectEqualStrings("", try fx.takeAudit());
+        if (change == .gone) try fx.db.addLogin(before) else fx.db.logins.items[0] = before;
+    }
+}
+
+test "a cookie of a session the store ended is recorded once, where it comes back" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const me = try fx.signIn(t0);
+    const second = try fx.signIn(t0);
+    const token = try fx.csrfOf(second, t0);
+    _ = try fx.takeAudit();
+    _ = fx.state.sessions.destroyAllForUser(testing.io, t0, 7, .banned);
+    // a file request neither records nor uses up
+    try testing.expect(!fx.state.ownerIsViewing(testing.io, t0 + 1, me, 7));
+    try testing.expectEqualStrings("", try fx.takeAudit());
+    const r = try visitAway(&fx, me, t0 + 1);
+    try testing.expectEqualStrings("/login", r.location.?);
+    try testing.expect(has(r.set_cookie.?, "Max-Age=0"));
+    try testing.expect(r.user == null);
+    try testing.expectEqualStrings(revokedLine("banned"), try fx.takeAudit());
+    _ = try visitAway(&fx, me, t0 + 1);
+    try testing.expectEqualStrings("", try fx.takeAudit());
+    // a logout with such a cookie
+    const body = try std.fmt.allocPrint(fx.arena(), "csrf={s}", .{token});
+    _ = try fx.call(.{ .method = .POST, .path = "/logout", .host = host, .cookie = second, .body = body, .client_ip = "198.51.100.7" }, t0 + 1);
+    try testing.expectEqualStrings(revokedLine("banned"), try fx.takeAudit());
+}
+
+test "signing in again with a revoked cookie: the revocation, then the login" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const me = try fx.signIn(t0);
+    const page = try fx.loginPage("/login", t0);
+    _ = fx.state.sessions.destroyAllForUser(testing.io, t0, 7, .password_hash_changed);
+    _ = try fx.takeAudit();
+    const both = try std.fmt.allocPrint(fx.arena(), "{s}; {s}", .{ me, page.cookie });
+    const r = try fx.post("/login", try fx.form(page.token, "me%40example.com", "correct+horse"), both, t0);
+    try testing.expectEqual(http.Status.see_other, r.status);
+    try testing.expectEqualStrings("level=warn scope=audit event=session_revoked reason=password_hash_changed user=7 ip=203.0.113.5\n" ++
+        "level=info scope=audit event=login via=password user=7 ip=203.0.113.5\n", try fx.takeAudit());
+}
+
+test "a change seen by a request before the store ends the sessions is recorded once" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const me = try fx.signIn(t0);
+    _ = try fx.takeAudit();
+    fx.db.logins.items[0].banned = true;
+    _ = try visitAway(&fx, me, t0);
+    try testing.expectEqualStrings(revokedLine("banned"), try fx.takeAudit());
+    _ = fx.state.sessions.destroyAllForUser(testing.io, t0, 7, .banned);
+    _ = try visitAway(&fx, me, t0);
+    try testing.expectEqualStrings("", try fx.takeAudit());
+}
+
+/// Ends #7's sessions while a request's database check is under way.
+const Meanwhile = struct {
+    fx: *Fx,
+    fn run(ctx: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        _ = self.fx.state.sessions.destroyAllForUser(testing.io, t0, 7, .banned);
+    }
+};
+
+test "the store ending the sessions during a request's database check still gives one line" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const me = try fx.signIn(t0);
+    _ = try fx.takeAudit();
+    // The database's own reason would be another one: the line has to be the store's.
+    fx.db.logins.items[0].enabled = false;
+    var meanwhile: Meanwhile = .{ .fx = &fx };
+    fx.db.during_find_user = .{ .ctx = &meanwhile, .run = Meanwhile.run };
+    _ = try visitAway(&fx, me, t0);
+    try testing.expectEqualStrings(revokedLine("banned"), try fx.takeAudit());
 }
 
 test "an IPv6 source is its /64, for both limits" {

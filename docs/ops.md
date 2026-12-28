@@ -143,14 +143,16 @@ time=2026-12-27T04:04:28.200Z level=info scope=access refused=header_timeout sup
 |---|---|---|
 | `login` | info | `user`、`via`(`password`、`password_reset`、`register`) |
 | `logout` | info | `user` |
-| `login_failed` | warn | `reason`(`bad_credentials`、`banned`、`not_approved`、`not_confirmed`、`rate_limited`、`address_rate_limited`、`busy`)、分かれば `user` |
+| `session_revoked` | warn | `reason`(`banned`、`account_deleted`、`password_hash_changed`、`not_approved`、`not_confirmed`)、`user` |
+| `login_failed` | warn | `reason`(`bad_credentials`、`banned`、`not_approved`、`not_confirmed`、`rate_limited`、`address_rate_limited`、`busy`、`origin`、`csrf`)、分かれば `user` |
 | `upload` | info | `user`、`file` |
 | `upload_refused` | warn | `reason`(`missing_api_key`、`invalid_api_key`、`banned`、`not_approved`、`not_confirmed`、`quota`、`rate_limited`)、分かれば `user` |
 | `delete` | info | `user`、`file`(全件削除は、1 件に 1 行) |
 | `apikey_reset` | info | `user` |
+| `preferences_changed` | info | `user` |
 | `register`、`register_confirmed`、`password_reset_requested`、`password_reset` | info | `user` |
-| `register_refused` | warn | `reason`(`rate_limited`、`honeypot`、`form`、`form_too_early`、`form_expired`、`captcha`、`captcha_unavailable`) |
-| `password_reset_refused` | warn | `reason`(`rate_limited`、`address_rate_limited`、`captcha`、`captcha_unavailable`) |
+| `register_refused` | warn | `reason`(`rate_limited`、`honeypot`、`form`、`form_too_early`、`form_expired`、`captcha`、`captcha_unavailable`、`origin`、`csrf`) |
+| `password_reset_refused` | warn | `reason`(`rate_limited`、`address_rate_limited`、`captcha`、`captcha_unavailable`、`token_expired`、`token_unknown`、`origin`、`csrf`) |
 | `user_banned`、`user_unbanned`、`user_accepted`、`user_rejected`、`user_deleted` | info | `user`(管理者)、`target`、`target_name` |
 | `upload_deleted` | info | `user`(管理者)、`target`、`target_name`、`file` |
 | `admin_refused` | warn | `user`(管理者)、`target`、`action`(`ban`、`unban`、`delete`、`delete_upload`、`accept`、`reject`) |
@@ -160,12 +162,21 @@ time=2026-12-27T04:04:28.200Z level=info scope=access refused=header_timeout sup
 - `rate_limited` は接続元の上限。`address_rate_limited` は、ログインではアドレスと接続元の組の上限(1 つの接続元が同じアドレスを繰り返し試した)、パスワードの再設定ではアドレスの 1 時間 3 通の上限(画面の応答は変わらない)。複数の接続元から 1 つのアカウントを狙う試みは、ログインの理由だけでは分からない。
 - `form_too_early` は表示から 5 秒未満(未来の時刻を含む)、`form_expired` は 24 時間超。`form` は時刻の署名がないか不正で、zup の再起動より前に開いた画面の送信もここに入る。
 - `captcha` はトークンがないか拒否された、`captcha_unavailable` は提供元に問い合わせられないか、応答が使えない。
+- `origin` は、サインインしていない人の投稿の `Origin` ヘッダが別のホストを指していた(別のサイトからの投稿が疑われる)。`csrf` は、フォームの Cookie かトークンがないか一致しない(古い画面や、zup の再起動をまたいだ画面でも出る)。回数制限より前の確認なので、送られた数だけ行が出る(`ACCESS_LOG=false` でも止まらない)。サインインした後の投稿を断った場合は、`audit` の行がない。
+- `token_expired` は zup が発行して 1 時間を過ぎたリンク、`token_unknown` はそれ以外(未発行、使用済み、新しいリンクで置き換わった、形式違い、アカウントがない)。リンクを開く GET には回数制限がないので、叩かれた数だけ行が出る。
 
 記録と実際の操作:
 
 - `user_banned` / `user_unbanned` は状態が変わったとき、`delete` は行を消したときだけ記録する。
 - BAN、解除、承認、却下、ユーザーとファイルの削除は、文の実行中に DB の接続が切れて再試行した場合、0 件でも、行が目的の状態になっていれば行ったものとして記録する。先に行った操作でその状態になっていたときも区別できないので、記録と通知メールが 2 回になることがある。
 - 登録、メールの確認、パスワードの再設定は、DB の反映の直後に接続が切れると、記録が残らないことがある。
+
+セッションの失効(`session_revoked`):
+
+- BAN、BAN の解除、ユーザーの削除、パスワードの再設定で消したセッションは、その Cookie が次にページかログアウトに届いたときに 1 回記録する。`ip` は Cookie を送ってきた接続元。Cookie が届かなければ行はない。
+- PHP 版や DB の直接の操作で変えた場合は、次のリクエストの確認で記録する。
+- `password_hash_changed` は、パスワードの変更のほか、zup か PHP 版がコストの違いでハッシュを書き直したときにも出る。
+- zup はこの控えをメモリに持つので、再起動すると失われる(元のセッションの作成から 24 時間、4096 件まで)。ログアウト、時間切れ、上限で追い出されたセッションは記録しない。BAN されていないユーザーへの解除でも、セッションは終わるが記録しない。
 
 アップロードの記録の注意:
 

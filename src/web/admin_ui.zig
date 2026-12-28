@@ -9,6 +9,7 @@ const forms = @import("forms.zig");
 const model = @import("../model.zig");
 const names = @import("../names.zig");
 const pages = @import("pages.zig");
+const session = @import("session.zig");
 const storage_path = @import("../storage_path.zig");
 const tz = @import("tz.zig");
 const ui = @import("ui.zig");
@@ -95,7 +96,8 @@ const Write = union(enum) {
 
 /// Makes the account banned or not.
 /// `action` names what the admin asked for, for the log of a refusal: a deletion bans first.
-fn writeBanned(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, banned_now: bool, action: []const u8, now_ms: i64) !Write {
+/// `why` is what the holders of the account's sessions are told of in the log.
+fn writeBanned(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, banned_now: bool, action: []const u8, why: session.Revocation, now_ms: i64) !Write {
     var buf: [19]u8 = undefined;
     const now = clock.formatUtc(&buf, @intCast(@divFloor(now_ms, 1000)));
     const changed = try self.db.setBanned(v.user.id, id, banned_now, now);
@@ -108,14 +110,15 @@ fn writeBanned(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, banned_no
     }
     // A ban signs the account out. Lifting it signs it out too: a login that read the row before
     // the ban may have made its session after the ban, and must not come back to life now.
-    _ = self.state.sessions.destroyAllForUser(self.io, id);
+    // An unban of an account that was not banned changes nothing, and nothing is told of it (#53).
+    _ = self.state.sessions.destroyAllForUser(self.io, now_ms, id, if (changed or banned_now) why else null);
     return if (changed) .changed else .unchanged;
 }
 
 pub fn setBanned(self: anytype, arena: Allocator, v: ui.Viewer, id: u64, banned_now: bool, now_ms: i64) !ui.Response {
     const target = (try findTarget(self, arena, id)) orelse return self.notFound(arena);
     if (!mayManage(v.user.id, target)) return refused(self, arena, v, id, if (banned_now) "ban" else "unban", true);
-    switch (try writeBanned(self, arena, v, id, banned_now, if (banned_now) "ban" else "unban", now_ms)) {
+    switch (try writeBanned(self, arena, v, id, banned_now, if (banned_now) "ban" else "unban", .banned, now_ms)) {
         .answer => |answer| return answer,
         .unchanged => {},
         .changed => self.state.audit.record(.{ .event = if (banned_now) .user_banned else .user_unbanned, .user = v.user.id, .ip = v.ip, .target = id, .target_name = target.name }),
@@ -205,7 +208,7 @@ pub fn deleteUser(self: anytype, arena: Allocator, req: ui.Request, v: ui.Viewer
     }
 
     // No new sign-in and no new upload while the files go.
-    switch (try writeBanned(self, arena, v, id, true, "delete", now_ms)) {
+    switch (try writeBanned(self, arena, v, id, true, "delete", .account_deleted, now_ms)) {
         .answer => |answer| return answer,
         .changed, .unchanged => {},
     }
@@ -385,6 +388,36 @@ test "ban and unban: token and Origin needed; the old session does not come back
     try testing.expectEqualStrings("/a/users?done=unbanned", (try fx.signedPost("/a/users/8/unban", me, "", t0)).location.?);
     try testing.expect(!try banned(&fx, 8));
     try testing.expectEqualStrings("/login", (try fx.get("/", theirs, t0)).location.?);
+}
+
+test "the holder of a session that a ban or a deletion ended is recorded with that reason" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    try fx.addAccount(9, "nine", "nine@example.com", false);
+    const me = try fx.signIn(t0);
+    const theirs = try fx.signInAs("user%40example.com", t0);
+    const deleted = try fx.signInAs("nine%40example.com", t0);
+    _ = try fx.signedPost("/a/users/8/ban", me, "", t0);
+    _ = try fx.signedPost("/a/users/8/unban", me, "", t0);
+    _ = try fx.signedPost("/a/users/9/delete", me, "", t0);
+    _ = try fx.takeAudit();
+    _ = try fx.get("/", theirs, t0);
+    try testing.expectEqualStrings("level=warn scope=audit event=session_revoked reason=banned user=8 ip=203.0.113.5\n", try fx.takeAudit());
+    _ = try fx.get("/", deleted, t0);
+    try testing.expectEqualStrings("level=warn scope=audit event=session_revoked reason=account_deleted user=9 ip=203.0.113.5\n", try fx.takeAudit());
+}
+
+test "an unban that changes nothing ends the sessions and records nothing" {
+    var fx: Fx = undefined;
+    try cast(&fx, "");
+    defer fx.deinit();
+    const me = try fx.signIn(t0);
+    const theirs = try fx.signInAs("user%40example.com", t0);
+    _ = try fx.takeAudit();
+    _ = try fx.signedPost("/a/users/8/unban", me, "", t0);
+    try testing.expectEqualStrings("/login", (try fx.get("/", theirs, t0)).location.?);
+    try testing.expectEqualStrings("", try fx.takeAudit());
 }
 
 test "ban: what the rules refuse is a 403 and changes nothing; #1 may act on an admin" {

@@ -1,13 +1,13 @@
 # zup: アクセスログと操作の記録 設計
 
-日付: 2026-12-27 / Issue: #48
+日付: 2026-12-27 / Issue: #48(4 章の追加: 2026-12-28 / #50)
 
 ## 1. 目的と範囲
 
 - **不正アクセスの調査と監査**: 誰が、いつ、どの IP から、何をしたかを追える(`audit` の行)。
 - **不具合の調査**: どのリクエストが、どのステータスで、どれだけ時間がかかったかを見られる(`access` の行)。
 
-範囲の外: 利用状況の集計、ログの転送と保管、メトリクス、処理の手前で断ったリクエストと接続の記録(#49)、表示設定の変更の記録。
+範囲の外: 利用状況の集計、ログの転送と保管、メトリクス、処理の手前で断ったリクエストと接続の記録(#49)。
 
 ## 2. 出力の形式
 
@@ -87,17 +87,21 @@ time=… level=warn scope=audit event=login_failed reason=bad_credentials user=3
 |---|---|---|
 | `login` | info | `user`、`via`(`password`、`password_reset`、`register`) |
 | `logout` | info | `user` |
-| `login_failed` | warn | `reason`(`bad_credentials`、`banned`、`not_approved`、`not_confirmed`、`rate_limited`、`busy`)、分かれば `user` |
+| `login_failed` | warn | `reason`(`bad_credentials`、`banned`、`not_approved`、`not_confirmed`、`rate_limited`、`busy`、`origin`、`csrf`)、分かれば `user` |
 | `upload` | info | `user`、`file` |
 | `upload_refused` | warn | `reason`(`missing_api_key`、`invalid_api_key`、`banned`、`not_approved`、`not_confirmed`、`quota`、`rate_limited`)、分かれば `user` |
 | `delete` | info | `user`、`file`(一括削除も 1 件ずつ) |
 | `apikey_reset` | info | `user` |
 | `register`、`register_confirmed`、`password_reset_requested`、`password_reset` | info | `user` |
-| `register_refused`、`password_reset_refused` | warn | `reason`(`rate_limited`、`honeypot`、`form`、`captcha`) |
+| `register_refused` | warn | `reason`(`rate_limited`、`honeypot`、`form`、`captcha`、`origin`、`csrf`) |
+| `password_reset_refused` | warn | `reason`(`rate_limited`、`captcha`、`token_expired`、`token_unknown`、`origin`、`csrf`) |
+| `session_revoked` | warn | `reason`(`banned`、`account_deleted`、`password_hash_changed`、`not_approved`、`not_confirmed`)、`user` |
+| `preferences_changed` | info | `user` |
 | `user_banned`、`user_unbanned`、`user_accepted`、`user_rejected`、`user_deleted` | info | `user`(管理者)、`target`、`target_name` |
 | `upload_deleted` | info | `user`(管理者)、`target`、`target_name`、`file` |
 | `admin_refused` | warn | `user`、`target`、`action` |
 
+- 理由を分けた追加(`address_rate_limited`、`form_too_early` など)は、[操作の記録の精度](2026-12-27-zup-audit-precision-design.md)の 2 章。
 - `form` は、登録などの画面の時刻の署名が不正、早すぎる、古すぎる場合。入力の間違い(確認の不一致、使用済みの名前など)は記録しない。
 - 管理者による利用者の削除は `user_deleted` の 1 件だけで、そのファイルを 1 件ずつは出さない。
 - 今の `log.info` / `log.warn` のうち、この表にあたる行は置き換える(同じ操作を 2 行出さない)。失敗や不整合を知らせるほかの警告は、今のまま `msg` で出す。
@@ -112,6 +116,49 @@ time=… level=warn scope=audit event=login_failed reason=bad_credentials user=3
 - Web UI の操作は、行う場所で記録する。`ip` を渡すため、`ui.Viewer` に接続元を足す。`access` の `user` のため、`ui.Response` に利用者 ID を足す。
 - アップロードは、`upload.Reply` に利用者 ID、断った理由、公開名を足し、`server.zig` が記録する(`upload.zig` は接続元を知らないまま)。回数制限の 429 も `server.zig` が記録する。
 
+### 4.2 セッションの失効(`session_revoked`)
+
+BAN やパスワードの変更で無効になったサインインが、次に使われたときに記録する。`ip` は、その Cookie を送ってきた接続元。
+
+- **zup の操作でまとめて消すとき**(BAN、BAN の解除、利用者の削除、パスワードの再設定): `session.Store` が、消したセッションの控えを、有効なセッションの表とは別に持つ。控えは、Cookie を引くキー(ハッシュ)、利用者 ID、理由、元のセッションの作成時刻。
+- **控えにするもの**: 消す時点で有効なセッションだけ。期限切れは、そのまま捨てる。
+- **理由**: BAN と解除は `banned`、利用者の削除は `account_deleted`(先に BAN する処理も含む)、再設定は `password_hash_changed`。先に控えになったセッションの理由は、後の操作で変えない。
+- **行を出すとき**: その Cookie が次にサインインの確認かログアウトに届いたら、1 行出して控えを消す。取り出しと削除は 1 回の排他の中で行い、並行するリクエストでも 1 行にする。応答は今と同じ(Cookie を消し、サインインしていない扱い)。そのリクエストの `access` の行に `user` は出さない。
+- **zup の外の変更**(PHP 版、DB の直接の操作): 今あるリクエストごとの DB の確認でセッションを捨てるときに、同じ行を出す。実際に消した 1 回だけ記録する。利用者がなければ `account_deleted`、状態で断るなら `banned`、`not_approved`、`not_confirmed`、保存されたハッシュが違えば `password_hash_changed`。
+- `password_hash_changed` は、パスワードの変更のほか、zup か PHP 版がコストの違いでハッシュを書き直したときにも出る。
+- **控えの保持**: 元のセッションの作成から 24 時間(セッションの寿命の上限)まで。全体で 4096 件まで。超えたら、元のセッションが古いものから捨てる。利用者ごとの 16 件の上限と、有効なセッションの追い出しには数えない。
+- **行が出ないもの**: ログアウト、時間切れ、上限による追い出し、zup の再起動。BAN されていない利用者への解除(セッションは今までどおり終わるが、状態が変わらないので控えを作らない)。控えになった Cookie が二度と届かないときと、届く前に再起動したときも出ない。ファイルの表示(所有者の閲覧の判定)では、控えを読まず、消さない。
+
+### 4.3 再設定トークン(`password_reset_refused`)
+
+- リンクを開いたとき(GET)と、新しいパスワードを送ったとき(POST)の両方で記録する。画面と応答は変えない。
+- `token_expired`: zup が発行し、期限(1 時間)を過ぎたもの。
+- `token_unknown`: それ以外。形式違い、空、未発行、使用済み、新しいリンクで置き換わったもの、アカウントがないもの。POST の書き込みの直前に消えていた場合も含む。
+- `user` は付けない(ログのために DB を引かない)。
+- POST は、回数制限の後でトークンを見る。上限に届いた投稿は `rate_limited` だけになる。
+- サインイン中の人は、トークンを見る前に転送するので、行は出ない。
+- GET には回数制限がないので、叩かれた数だけ行が出る。`ACCESS_LOG=false` でも止まらない。
+
+### 4.4 CSRF / Origin で断った投稿
+
+サインインしていない人の投稿の確認は 4 つの画面で共通。呼び出し元が event を渡す。
+
+| 投稿 | event |
+|---|---|
+| サインイン | `login_failed` |
+| 登録 | `register_refused` |
+| 再設定の依頼、新しいパスワード | `password_reset_refused` |
+
+- `origin`: `Origin` ヘッダがあり、リクエストのホストと違う。
+- `csrf`: `Origin` は通り、フォーム用の Cookie かトークンがない、または一致しない。古い画面や、zup の再起動をまたいだ画面でも出る。
+- サインインした後の投稿(削除、設定など)とログアウトを断った場合は、記録しない(`access` の行の 403 で追う)。
+- この確認は回数制限より前にあるので、送られた数だけ行が出る。`ACCESS_LOG=false` でも止まらない。
+
+### 4.5 表示の設定(`preferences_changed`)
+
+- 保存に成功し、タイムゾーンか 1 ページの件数が保存前と違うときだけ記録する。設定の行がない利用者は、既定の値と比べる。
+- 値は出さない。
+
 ## 5. 構成
 
 | 単位 | 役割 |
@@ -121,11 +168,14 @@ time=… level=warn scope=audit event=login_failed reason=bad_credentials user=3
 | `src/access.zig`(新規) | ミドルウェアと、パスの伏せ方 |
 | `server.zig`、`main.zig`、`config.zig` | 組み込み、`LOG_FORMAT`、`ACCESS_LOG` |
 | `upload.zig`、`web/*.zig` | 利用者 ID と理由を返す。操作を記録する |
+| `web/session.zig` | 失効したセッションの控え(4.2) |
 
 ## 6. テスト
 
 - **単体**: エスケープ(改行や `"` で行や項目を偽造できない、不正な UTF-8、切り詰め、両形式)、パスの伏せ方(末尾の余計な部分、大文字、エンコード、二重の `/`)。
 - **操作ごと**: 各 event と reason が出る。行に、メールアドレス、パスワード、キー、トークンがない。
+- **失効の控え**(4.2): 1 回だけ読める。24 時間と件数の上限が効く。利用者ごとの上限に数えない。ファイルの表示では消えない。BAN、解除、削除、再設定の後の行の理由と `ip`。
+- **追加の拒否**(4.3〜4.5): 期限切れと不明のトークン、4 つの画面の `origin` と `csrf`、変更のない保存で行が出ないこと。
 - **単体(偽造)**: `a\" user=1` のような User-Agent が、`ua` の 1 つの項目のまま残る。生の制御文字はここで確かめる(HTTP のヘッダでは届かない)。
 - **e2e**: 操作の後のログに、API キー、リセットのトークン、確認コードがない。`"`、`\`、`=`、0x80 以上のバイトを含む User-Agent と、`/%0A/password/reset/x` のようなパスで、行が増えず項目も増えない。`LOG_FORMAT=json` の全行が解析できる。`ACCESS_LOG=false` で `access` だけが消える。
 - ログの文字列に一致させている今のチェック(`docker-smoke.sh` の版の行など)は、新しい形式に直す。

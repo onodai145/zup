@@ -6,11 +6,13 @@ const logging = @import("logging.zig");
 pub const Event = enum {
     login,
     logout,
+    session_revoked,
     login_failed,
     upload,
     upload_refused,
     delete,
     apikey_reset,
+    preferences_changed,
     register,
     register_confirmed,
     password_reset_requested,
@@ -27,7 +29,7 @@ pub const Event = enum {
 
     pub fn level(e: Event) std.log.Level {
         return switch (e) {
-            .login_failed, .upload_refused, .register_refused, .password_reset_refused, .admin_refused => .warn,
+            .session_revoked, .login_failed, .upload_refused, .register_refused, .password_reset_refused, .admin_refused => .warn,
             else => .info,
         };
     }
@@ -53,6 +55,18 @@ pub const Reason = enum {
     form_expired,
     captcha,
     captcha_unavailable,
+    /// The `Origin` of a visitor's post names another host.
+    origin,
+    /// A visitor's post without the form's cookie and token, or with ones that do not match.
+    csrf,
+    /// A reset link that zup made, after its hour.
+    token_expired,
+    /// Any other reset link that does not work: never made, used, replaced, misshapen, or of no account.
+    token_unknown,
+    /// A session of an account that is no more.
+    account_deleted,
+    /// A session made with another hash than the stored one: a new password, or a rehash by zup or the PHP application.
+    password_hash_changed,
 };
 
 /// How a session came about.

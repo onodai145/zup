@@ -74,7 +74,7 @@ fn tokenHash(token: []const u8) Token {
 }
 
 /// The source only: never the address that was asked for.
-fn refusedPost(self: anytype, client_ip: []const u8, reason: audit.Reason) void {
+fn recordRefusal(self: anytype, client_ip: []const u8, reason: audit.Reason) void {
     self.state.audit.record(.{ .event = .password_reset_refused, .reason = reason, .ip = client_ip });
 }
 
@@ -88,17 +88,28 @@ fn wellFormed(token: []const u8) bool {
     return true;
 }
 
-/// The account whose link carries `token`; null when the link does not work (any more).
-fn accountFor(self: anytype, arena: Allocator, now_ms: i64, token: []const u8) !?model.LoginUser {
-    if (!wellFormed(token)) return null;
-    const row = (try self.db.findResetToken(arena, &tokenHash(token))) orelse return null;
+/// What a link's token names.
+const Link = union(enum) {
+    account: model.LoginUser,
+    /// zup made it, and its hour is over.
+    expired,
+    /// Anything else.
+    unknown,
+};
+
+fn accountFor(self: anytype, arena: Allocator, now_ms: i64, token: []const u8) !Link {
+    if (!wellFormed(token)) return .unknown;
+    const row = (try self.db.findResetToken(arena, &tokenHash(token))) orelse return .unknown;
     // zup wrote the time and only zup reads it: a row from the future is not a live one either.
     const age = @divFloor(now_ms, 1000) - row.created;
-    if (row.created < 0 or age < 0 or age >= token_lifetime_s) return null;
-    return self.db.findUserByEmail(arena, row.email);
+    if (row.created < 0 or age < 0) return .unknown;
+    if (age >= token_lifetime_s) return .expired;
+    const user = (try self.db.findUserByEmail(arena, row.email)) orelse return .unknown;
+    return .{ .account = user };
 }
 
-fn badToken(self: anytype, arena: Allocator) !ui.Response {
+fn badToken(self: anytype, arena: Allocator, client_ip: []const u8, reason: audit.Reason) !ui.Response {
+    recordRefusal(self, client_ip, reason);
     return .{ .status = .not_found, .body = try layout.problem(arena, self.ctx(), "Reset Password", msg_bad_token) };
 }
 
@@ -107,8 +118,13 @@ fn linkPage(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, token
         .answer => |r| return r,
         .visitor => |v| v,
     };
-    if ((try accountFor(self, arena, now_ms, token)) == null) {
-        var r = try badToken(self, arena);
+    const why: ?audit.Reason = switch (try accountFor(self, arena, now_ms, token)) {
+        .account => null,
+        .expired => .token_expired,
+        .unknown => .token_unknown,
+    };
+    if (why) |reason| {
+        var r = try badToken(self, arena, req.client_ip, reason);
         r.set_cookie = v.set_cookie;
         return r;
     }
@@ -120,21 +136,25 @@ fn linkPage(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, token
 }
 
 fn setSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64) !ui.Response {
-    const v = switch (try self.visitorPost(arena, req, now_ms)) {
+    const v = switch (try self.visitorPost(arena, req, now_ms, .password_reset_refused)) {
         .answer => |r| return r,
         .visitor => |v| v,
     };
     const token = (try forms.field(arena, req.body, "token")) orelse "";
     const source = throttle.sourceKey(req.client_ip);
     if (self.state.reset_posts.tryAcquire(self.io, now_ms, source)) |seconds| {
-        refusedPost(self, req.client_ip, .rate_limited);
+        recordRefusal(self, req.client_ip, .rate_limited);
         return .{
             .status = .too_many_requests,
             .body = try pages.set(arena, self.ctx(), .{ .csrf = &v.token, .token = token, .message = .{ .is_error = true, .text = try tooManyText(arena, seconds) } }),
             .retry_after = try std.fmt.allocPrint(arena, "{d}", .{seconds}),
         };
     }
-    const user = (try accountFor(self, arena, now_ms, token)) orelse return badToken(self, arena);
+    const user = switch (try accountFor(self, arena, now_ms, token)) {
+        .account => |u| u,
+        .expired => return badToken(self, arena, req.client_ip, .token_expired),
+        .unknown => return badToken(self, arena, req.client_ip, .token_unknown),
+    };
     const pw = (try forms.field(arena, req.body, "password")) orelse "";
     const confirmation = (try forms.field(arena, req.body, "password_confirmation")) orelse "";
     if (password.newPasswordProblem(pw, confirmation)) |why| return .{
@@ -148,10 +168,10 @@ fn setSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64) !ui.
     // The write takes the token with it, in the same transaction: of two posts with one link,
     // one gets the password and the other finds the link gone.
     self.db.resetPassword(user.id, user.email, &tokenHash(token), &hash, &remember, clock.formatUtc(&ts_buf, @intCast(@divFloor(now_ms, 1000)))) catch |err| {
-        if (err == error.TokenGone) return badToken(self, arena);
+        if (err == error.TokenGone) return badToken(self, arena, req.client_ip, .token_unknown);
         return err;
     };
-    _ = self.state.sessions.destroyAllForUser(self.io, user.id);
+    _ = self.state.sessions.destroyAllForUser(self.io, now_ms, user.id, .password_hash_changed);
     self.state.audit.record(.{ .event = .password_reset, .user = user.id, .ip = req.client_ip });
     if (self.refusal(user) != null) return self.redirect(arena, .see_other, "/login?msg=reset_done");
     return self.signIn(arena, req, now_ms, v.sid, user.id, &hash, .password_reset);
@@ -185,14 +205,14 @@ fn requestAgain(self: anytype, arena: Allocator, token: []const u8, email: []con
 }
 
 fn requestSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail: *outbox.Outbox) !ui.Response {
-    const v = switch (try self.visitorPost(arena, req, now_ms)) {
+    const v = switch (try self.visitorPost(arena, req, now_ms, .password_reset_refused)) {
         .answer => |r| return r,
         .visitor => |v| v,
     };
     const email = (try forms.field(arena, req.body, "email")) orelse "";
     const source = throttle.sourceKey(req.client_ip);
     if (self.state.reset_requests.tryAcquire(self.io, now_ms, source)) |seconds| {
-        refusedPost(self, req.client_ip, .rate_limited);
+        recordRefusal(self, req.client_ip, .rate_limited);
         var r = try requestAgain(self, arena, &v.token, email, .too_many_requests, try tooManyText(arena, seconds));
         r.retry_after = try std.fmt.allocPrint(arena, "{d}", .{seconds});
         return r;
@@ -205,11 +225,11 @@ fn requestSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, 
         switch (checker.check(arena, token, req.client_ip)) {
             .passed => {},
             .rejected => {
-                refusedPost(self, req.client_ip, .captcha);
+                recordRefusal(self, req.client_ip, .captcha);
                 return requestAgain(self, arena, &v.token, email, .unprocessable_entity, msg_captcha);
             },
             .unavailable => {
-                refusedPost(self, req.client_ip, .captcha_unavailable);
+                recordRefusal(self, req.client_ip, .captcha_unavailable);
                 return requestAgain(self, arena, &v.token, email, .service_unavailable, msg_captcha_unavailable);
             },
         }
@@ -223,7 +243,7 @@ fn requestSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, 
 fn sendLink(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail: *outbox.Outbox, email: []const u8) !void {
     const key = throttle.emailKey(email);
     // Counted for every address, with an account or not, before the database is asked.
-    if (self.state.reset_mails.tryAcquire(self.io, now_ms, key) != null) return refusedPost(self, req.client_ip, .address_rate_limited);
+    if (self.state.reset_mails.tryAcquire(self.io, now_ms, key) != null) return recordRefusal(self, req.client_ip, .address_rate_limited);
     const found = self.db.findUserByEmail(arena, email) catch |err| {
         self.state.reset_mails.release(self.io, key);
         return err;
@@ -647,6 +667,9 @@ test "reset: the new password works, every old session ends and a new one starts
     for ([_][]const u8{ old_a, old_b }) |c| try testing.expect(fx.state.sessions.lookup(testing.io, t0, sessionId(c), false) == null);
     const new = fixture.cookiePair(r.set_cookie.?);
     try testing.expectEqual(http.Status.ok, (try fx.get("/z/", new, t0)).status);
+    _ = try fx.takeAudit();
+    _ = try fx.get("/z/", old_a, t0);
+    try testing.expectEqualStrings("level=warn scope=audit event=session_revoked reason=password_hash_changed user=7 ip=203.0.113.5\n", try fx.takeAudit());
 }
 
 test "reset: a link works once" {
@@ -1048,4 +1071,56 @@ test "a new password is recorded, then the sign-in it starts" {
     _ = try fx.takeAudit();
     _ = try setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", t0);
     try testing.expectEqualStrings("level=info scope=audit event=password_reset user=7 ip=203.0.113.5\nlevel=info scope=audit event=login via=password_reset user=7 ip=203.0.113.5\n", try fx.takeAudit());
+}
+
+test "reset posts refused for their Origin or their token are recorded" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    for ([_][]const u8{ "/password/email", "/password/reset" }) |path| {
+        const page = try fx.loginPage("/password/email", t0);
+        const body = try std.fmt.allocPrint(fx.arena(), "csrf={s}&email=me%40example.com", .{page.token});
+        const foreign = try fx.call(.{ .method = .POST, .path = path, .host = fixture.host, .origin = "https://evil.example", .cookie = page.cookie, .body = body, .client_ip = "203.0.113.5" }, t0);
+        try testing.expectEqual(http.Status.forbidden, foreign.status);
+        try testing.expectEqualStrings("level=warn scope=audit event=password_reset_refused reason=origin ip=203.0.113.5\n", try fx.takeAudit());
+        try testing.expectEqual(http.Status.forbidden, (try fx.post(path, "x=1", page.cookie, t0)).status);
+        try testing.expectEqualStrings("level=warn scope=audit event=password_reset_refused reason=csrf ip=203.0.113.5\n", try fx.takeAudit());
+    }
+}
+
+test "reset: a token that does not work is recorded as expired or unknown, with no user" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    const token = try mailedToken(&fx, &box, t0);
+    _ = try fx.takeAudit();
+    const expired = "level=warn scope=audit event=password_reset_refused reason=token_expired ip=203.0.113.5\n";
+    const unknown = "level=warn scope=audit event=password_reset_refused reason=token_unknown ip=203.0.113.5\n";
+    const late = t0 + 3_600_000;
+
+    _ = try fx.get(try linkPath(&fx, token), null, t0);
+    try testing.expectEqualStrings("", try fx.takeAudit());
+    _ = try fx.get(try linkPath(&fx, token), null, late);
+    try testing.expectEqualStrings(expired, try fx.takeAudit());
+    _ = try setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", late);
+    try testing.expectEqualStrings(expired, try fx.takeAudit());
+
+    const zeros: [64]u8 = @splat('0');
+    for ([_][]const u8{ "", "abc", &zeros }) |bad| {
+        _ = try fx.get(try linkPath(&fx, bad), null, t0);
+        try testing.expectEqualStrings(unknown, try fx.takeAudit());
+        _ = try setPassword(&fx, bad, "battery+staple", "battery+staple", "203.0.113.5", t0);
+        try testing.expectEqualStrings(unknown, try fx.takeAudit());
+    }
+
+    // an account that is gone
+    _ = fx.db.logins.orderedRemove(0); // the fixture's row owns nothing of its own
+    _ = try fx.get(try linkPath(&fx, token), null, t0);
+    try testing.expectEqualStrings(unknown, try fx.takeAudit());
 }
