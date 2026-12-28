@@ -120,7 +120,7 @@ fn linkPage(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, token
 }
 
 fn setSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64) !ui.Response {
-    const v = switch (try self.visitorPost(arena, req, now_ms)) {
+    const v = switch (try self.visitorPost(arena, req, now_ms, .password_reset_refused)) {
         .answer => |r| return r,
         .visitor => |v| v,
     };
@@ -185,7 +185,7 @@ fn requestAgain(self: anytype, arena: Allocator, token: []const u8, email: []con
 }
 
 fn requestSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail: *outbox.Outbox) !ui.Response {
-    const v = switch (try self.visitorPost(arena, req, now_ms)) {
+    const v = switch (try self.visitorPost(arena, req, now_ms, .password_reset_refused)) {
         .answer => |r| return r,
         .visitor => |v| v,
     };
@@ -1048,4 +1048,22 @@ test "a new password is recorded, then the sign-in it starts" {
     _ = try fx.takeAudit();
     _ = try setPassword(&fx, token, "battery+staple", "battery+staple", "203.0.113.5", t0);
     try testing.expectEqualStrings("level=info scope=audit event=password_reset user=7 ip=203.0.113.5\nlevel=info scope=audit event=login via=password_reset user=7 ip=203.0.113.5\n", try fx.takeAudit());
+}
+
+test "reset posts refused for their Origin or their token are recorded" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    var box: Mailbox = undefined;
+    try box.start(&fx);
+    defer box.deinit();
+    for ([_][]const u8{ "/password/email", "/password/reset" }) |path| {
+        const page = try fx.loginPage("/password/email", t0);
+        const body = try std.fmt.allocPrint(fx.arena(), "csrf={s}&email=me%40example.com", .{page.token});
+        const foreign = try fx.call(.{ .method = .POST, .path = path, .host = fixture.host, .origin = "https://evil.example", .cookie = page.cookie, .body = body, .client_ip = "203.0.113.5" }, t0);
+        try testing.expectEqual(http.Status.forbidden, foreign.status);
+        try testing.expectEqualStrings("level=warn scope=audit event=password_reset_refused reason=origin ip=203.0.113.5\n", try fx.takeAudit());
+        try testing.expectEqual(http.Status.forbidden, (try fx.post(path, "x=1", page.cookie, t0)).status);
+        try testing.expectEqualStrings("level=warn scope=audit event=password_reset_refused reason=csrf ip=203.0.113.5\n", try fx.takeAudit());
+    }
 }

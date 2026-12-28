@@ -782,19 +782,25 @@ pub fn Ui(comptime Db: type) type {
             } };
         }
 
-        /// The post of such a form: `Origin` and the token are checked before anything is read.
-        pub fn visitorPost(self: Self, arena: Allocator, req: Request, now_ms: i64) !Entry {
+        /// The post of such a form: `Origin` and the token are checked before anything is read. A
+        /// refusal is recorded as `event`, the one the page uses for what it turns away.
+        pub fn visitorPost(self: Self, arena: Allocator, req: Request, now_ms: i64, event: audit.Event) !Entry {
             const a = try self.authenticate(arena, req, now_ms);
             if (a.user) |u| {
                 var r = try self.redirect(arena, .see_other, "/");
                 r.user = u.id;
                 return .{ .answer = r };
             }
-            if (!csrf.originOk(req.origin, req.host)) return .{ .answer = try self.forbidden(arena, a, req.secure) };
-            const value = loginCookie(req) orelse return .{ .answer = try self.forbidden(arena, a, req.secure) };
+            if (!csrf.originOk(req.origin, req.host)) return self.turnAway(arena, req, a, event, .origin);
+            const value = loginCookie(req) orelse return self.turnAway(arena, req, a, event, .csrf);
             const token = csrf.loginToken(&self.state.login_key, &value);
-            if (!csrf.tokenMatches(&token, try forms.field(arena, req.body, "csrf"))) return .{ .answer = try self.forbidden(arena, a, req.secure) };
+            if (!csrf.tokenMatches(&token, try forms.field(arena, req.body, "csrf"))) return self.turnAway(arena, req, a, event, .csrf);
             return .{ .visitor = .{ .token = token, .sid = a.sid } };
+        }
+
+        fn turnAway(self: Self, arena: Allocator, req: Request, a: Auth, event: audit.Event, reason: audit.Reason) !Entry {
+            self.state.audit.record(.{ .event = event, .reason = reason, .ip = req.client_ip });
+            return .{ .answer = try self.forbidden(arena, a, req.secure) };
         }
 
         fn loginForm(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
@@ -835,7 +841,7 @@ pub fn Ui(comptime Db: type) type {
         }
 
         fn loginSubmit(self: Self, arena: Allocator, req: Request, now_ms: i64) !Response {
-            const v = switch (try self.visitorPost(arena, req, now_ms)) {
+            const v = switch (try self.visitorPost(arena, req, now_ms, .login_failed)) {
                 .answer => |r| return r,
                 .visitor => |v| v,
             };
@@ -1301,6 +1307,25 @@ test "a refused source leaves nothing in the table of emails" {
     try testing.expectEqual(http.Status.unauthorized, (try fx.post("/login", try fx.form(page.token, "a%40example.com", "x"), page.cookie, t0)).status);
     try testing.expectEqual(http.Status.too_many_requests, (try fx.post("/login", try fx.form(page.token, "b%40example.com", "x"), page.cookie, t0)).status);
     try testing.expectEqual(@as(usize, 1), fx.state.throttle.map.count());
+}
+
+test "a sign-in post refused for its Origin or its token is recorded" {
+    var fx: Fx = undefined;
+    try fx.setup("");
+    defer fx.deinit();
+    const page = try fx.loginPage("/login", t0);
+    const body = try fx.form(page.token, "me%40example.com", "correct+horse");
+    const foreign = try fx.call(.{ .method = .POST, .path = "/login", .host = host, .origin = "https://evil.example", .cookie = page.cookie, .body = body, .client_ip = "203.0.113.50" }, t0);
+    try testing.expectEqual(http.Status.forbidden, foreign.status);
+    try testing.expectEqualStrings("level=warn scope=audit event=login_failed reason=origin ip=203.0.113.50\n", try fx.takeAudit());
+    const csrf_line = "level=warn scope=audit event=login_failed reason=csrf ip=203.0.113.5\n";
+    const wrong = try fx.form(try wrongToken(fx.arena(), page.token), "me%40example.com", "correct+horse");
+    // no cookie of the form, a token that is not the cookie's, no token at all
+    const posts = [_]struct { []const u8, ?[]const u8 }{ .{ body, null }, .{ wrong, page.cookie }, .{ "x=1", page.cookie } };
+    for (posts) |p| {
+        try testing.expectEqual(http.Status.forbidden, (try fx.post("/login", p[0], p[1], t0)).status);
+        try testing.expectEqualStrings(csrf_line, try fx.takeAudit());
+    }
 }
 
 test "an IPv6 source is its /64, for both limits" {

@@ -54,6 +54,10 @@ pub const Reason = enum {
     form_expired,
     captcha,
     captcha_unavailable,
+    /// The `Origin` of a visitor's post names another host.
+    origin,
+    /// A visitor's post without the form's cookie and token, or with ones that do not match.
+    csrf,
 };
 
 /// How a session came about.

@@ -119,7 +119,7 @@ fn refusedPost(self: anytype, req: ui.Request, reason: audit.Reason) void {
 }
 
 fn submit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64, mail: *outbox.Outbox) !ui.Response {
-    const v = switch (try self.visitorPost(arena, req, now_ms)) {
+    const v = switch (try self.visitorPost(arena, req, now_ms, .register_refused)) {
         .answer => |r| return r,
         .visitor => |v| v,
     };
@@ -767,9 +767,11 @@ test "a post without the token or from another origin is refused before anything
     const path = "/z/register";
     const no_token = try fx.call(.{ .method = .POST, .path = path, .host = fixture.host, .cookie = form.cookie, .body = "name=alice", .client_ip = "203.0.113.5" }, waited);
     try testing.expectEqual(http.Status.forbidden, no_token.status);
+    try testing.expectEqualStrings("level=warn scope=audit event=register_refused reason=csrf ip=203.0.113.5\n", try fx.takeAudit());
     const body = try std.fmt.allocPrint(fx.arena(), "csrf={s}&my_time={s}&name=alice", .{ form.csrf, form.my_time });
     const foreign = try fx.call(.{ .method = .POST, .path = path, .host = fixture.host, .origin = "https://evil.example", .cookie = form.cookie, .body = body, .client_ip = "203.0.113.5" }, waited);
     try testing.expectEqual(http.Status.forbidden, foreign.status);
+    try testing.expectEqualStrings("level=warn scope=audit event=register_refused reason=origin ip=203.0.113.5\n", try fx.takeAudit());
     try testing.expectEqual(@as(usize, 1), fx.db.logins.items.len);
 }
 
