@@ -58,6 +58,10 @@ pub const Reason = enum {
     origin,
     /// A visitor's post without the form's cookie and token, or with ones that do not match.
     csrf,
+    /// A reset link that zup made, after its hour.
+    token_expired,
+    /// Any other reset link that does not work: never made, used, replaced, misshapen, or of no account.
+    token_unknown,
 };
 
 /// How a session came about.
