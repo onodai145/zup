@@ -721,7 +721,7 @@ pub fn Ui(comptime Db: type) type {
         }
 
         fn drop(self: Self, a: Auth, sid: []const u8) Auth {
-            self.state.sessions.destroy(self.io, sid);
+            _ = self.state.sessions.destroy(self.io, sid);
             var out = a;
             out.stale_cookie = true;
             return out;
@@ -922,7 +922,7 @@ pub fn Ui(comptime Db: type) type {
         /// page. `old` is the id the browser held before: a new one at every sign-in (session
         /// fixation), and the old one is gone.
         pub fn signIn(self: Self, arena: Allocator, req: Request, now_ms: i64, old: ?[]const u8, user_id: u64, stored: []const u8, via: audit.Via) !Response {
-            if (old) |sid| self.state.sessions.destroy(self.io, sid);
+            if (old) |sid| _ = self.state.sessions.destroy(self.io, sid);
             const created = try self.state.sessions.create(self.io, now_ms, user_id, password.fingerprint(stored));
             self.state.audit.record(.{ .event = .login, .via = via, .user = user_id, .ip = req.client_ip });
             var r = try self.redirect(arena, .see_other, "/");
@@ -962,7 +962,7 @@ pub fn Ui(comptime Db: type) type {
                 no.user = s.user_id;
                 return no;
             }
-            self.state.sessions.destroy(self.io, sid);
+            _ = self.state.sessions.destroy(self.io, sid);
             self.state.audit.record(.{ .event = .logout, .user = s.user_id, .ip = req.client_ip });
             var r = try self.redirect(arena, .see_other, "/login?msg=loggedout");
             r.set_cookie = clearCookie(req.secure);

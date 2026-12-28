@@ -2,7 +2,7 @@
 //! keyed by the SHA-256 of that id, so a dump of the process memory is no use as a cookie.
 //! Only a successful sign-in makes a session: a visitor without the password cannot use up
 //! anything here. Bounded in all and per user. All state is lost on restart (accepted).
-//! The five operations below are the whole interface; a Redis or database store would offer the same.
+//! The operations below are the whole interface; a Redis or database store would offer the same.
 const std = @import("std");
 const Io = std.Io;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -30,6 +30,14 @@ pub const Session = struct {
 
 pub const Created = struct { id: Id, session: Session };
 
+/// Why a session was ended from outside it (access log spec, section 4.2).
+pub const Revocation = enum { banned, account_deleted, password_hash_changed };
+
+pub const Revoked = struct { user_id: u64, why: Revocation };
+
+/// What is kept of an ended session, until its cookie comes back.
+const Ended = struct { user_id: u64, why: Revocation, created_ms: i64 };
+
 pub const Store = struct {
     gpa: std.mem.Allocator,
     /// Idle lifetime of a session (`SESSION_LIFETIME`).
@@ -39,6 +47,10 @@ pub const Store = struct {
     mutex: Io.Mutex = .init,
     map: std.AutoHashMapUnmanaged([32]u8, Session) = .empty,
     last_sweep_ms: i64 = 0,
+    /// Sessions ended for their users, by the same key as `map`. Apart from it: they are no session,
+    /// and take no place of one.
+    revoked: std.AutoHashMapUnmanaged([32]u8, Ended) = .empty,
+    max_revoked: usize = 4096,
 
     pub fn init(gpa: std.mem.Allocator, idle_ms: i64) Store {
         return .{ .gpa = gpa, .idle_ms = idle_ms };
@@ -46,6 +58,7 @@ pub const Store = struct {
 
     pub fn deinit(self: *Store) void {
         self.map.deinit(self.gpa);
+        self.revoked.deinit(self.gpa);
     }
 
     /// Makes a session and returns the id for the cookie. Fails only without memory or randomness.
@@ -82,25 +95,71 @@ pub const Store = struct {
         return p.*;
     }
 
-    pub fn destroy(self: *Store, io: Io, id: []const u8) void {
-        const key = keyFromCookie(id) orelse return;
+    /// Ends one session; true when there was one.
+    pub fn destroy(self: *Store, io: Io, id: []const u8) bool {
+        const key = keyFromCookie(id) orelse return false;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        _ = self.map.remove(key);
+        return self.map.remove(key);
     }
 
-    /// Ends every session of a user (a ban, a deletion or a password reset); returns how many.
-    pub fn destroyAllForUser(self: *Store, io: Io, user_id: u64) usize {
+    /// Ends every session of a user (a ban, a deletion or a password reset) and keeps why, for
+    /// `takeRevoked`; returns how many. A null `why` keeps nothing: there is nothing to tell of.
+    pub fn destroyAllForUser(self: *Store, io: Io, now_ms: i64, user_id: u64, why: ?Revocation) usize {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         var n: usize = 0;
         var it = self.map.iterator();
         while (it.next()) |e| {
-            if (e.value_ptr.user_id != user_id) continue;
+            const s = e.value_ptr.*;
+            if (s.user_id != user_id) continue;
+            // One that had run out was over already.
+            if (why) |w| {
+                if (!self.expired(s, now_ms)) self.keepEnded(now_ms, e.key_ptr.*, .{ .user_id = user_id, .why = w, .created_ms = s.created_ms });
+            }
             self.map.removeByPtr(e.key_ptr);
             n += 1;
         }
         return n;
+    }
+
+    /// Whether this cookie was of a session ended for its user; it is told only once.
+    pub fn takeRevoked(self: *Store, io: Io, now_ms: i64, id: []const u8) ?Revoked {
+        const key = keyFromCookie(id) orelse return null;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const e = (self.revoked.fetchRemove(key) orelse return null).value;
+        if (now_ms - e.created_ms >= absolute_ttl_ms) return null;
+        return .{ .user_id = e.user_id, .why = e.why };
+    }
+
+    fn keepEnded(self: *Store, now_ms: i64, key: [32]u8, e: Ended) void {
+        if (self.revoked.count() >= self.max_revoked) {
+            self.sweepEnded(now_ms);
+            if (self.revoked.count() >= self.max_revoked) self.dropOldestEnded();
+        }
+        // Without memory there is no line later; the session ends all the same.
+        self.revoked.put(self.gpa, key, e) catch {};
+    }
+
+    fn sweepEnded(self: *Store, now_ms: i64) void {
+        var it = self.revoked.iterator();
+        while (it.next()) |e| {
+            if (now_ms - e.value_ptr.created_ms >= absolute_ttl_ms) self.revoked.removeByPtr(e.key_ptr);
+        }
+    }
+
+    fn dropOldestEnded(self: *Store) void {
+        var oldest: ?[32]u8 = null;
+        var oldest_ms: i64 = std.math.maxInt(i64);
+        var it = self.revoked.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.created_ms < oldest_ms) {
+                oldest_ms = e.value_ptr.created_ms;
+                oldest = e.key_ptr.*;
+            }
+        }
+        if (oldest) |k| _ = self.revoked.remove(k);
     }
 
     /// At the per-user cap, that user's least recently used session goes (spec section 17): one
@@ -138,6 +197,7 @@ pub const Store = struct {
         while (it.next()) |e| {
             if (self.expired(e.value_ptr.*, now_ms)) self.map.removeByPtr(e.key_ptr);
         }
+        self.sweepEnded(now_ms);
     }
 
     /// Drops the least recently used session (only reached with the cap full of live ones).
@@ -278,14 +338,93 @@ test "destroy and destroyAllForUser" {
     const a = try st.create(io, 0, 1, no_fp);
     const b = try st.create(io, 0, 1, no_fp);
     const c = try st.create(io, 0, 2, no_fp);
-    st.destroy(io, &a.id);
+    try std.testing.expect(st.destroy(io, &a.id));
+    try std.testing.expect(!st.destroy(io, &a.id));
     try std.testing.expect(st.lookup(io, 1, &a.id, true) == null);
-    st.destroy(io, "not an id"); // harmless
-    try std.testing.expectEqual(@as(usize, 1), st.destroyAllForUser(io, 1));
+    try std.testing.expect(!st.destroy(io, "not an id")); // harmless
+    try std.testing.expectEqual(@as(usize, 1), st.destroyAllForUser(io, 1, 1, .banned));
     try std.testing.expect(st.lookup(io, 1, &b.id, true) == null);
     try std.testing.expect(st.lookup(io, 1, &c.id, true) != null);
-    try std.testing.expectEqual(@as(usize, 0), st.destroyAllForUser(io, 0));
+    try std.testing.expectEqual(@as(usize, 0), st.destroyAllForUser(io, 1, 0, .banned));
     try std.testing.expectEqual(@as(usize, 1), st.map.count());
+}
+
+test "a session ended for its user is told of once, with the first reason" {
+    const io = std.testing.io;
+    var st = Store.init(std.testing.allocator, idle);
+    defer st.deinit();
+    const a = try st.create(io, 0, 7, no_fp);
+    _ = st.destroyAllForUser(io, 1, 7, .banned);
+    _ = st.destroyAllForUser(io, 2, 7, .account_deleted); // nothing live is left
+    const got = st.takeRevoked(io, 3, &a.id).?;
+    try std.testing.expectEqual(@as(u64, 7), got.user_id);
+    try std.testing.expectEqual(Revocation.banned, got.why);
+    try std.testing.expect(st.takeRevoked(io, 4, &a.id) == null);
+    try std.testing.expect(st.takeRevoked(io, 4, "not an id") == null);
+}
+
+test "what was ended by its owner, or had expired, is not told of" {
+    const io = std.testing.io;
+    var st = Store.init(std.testing.allocator, idle);
+    defer st.deinit();
+    const out = try st.create(io, 0, 1, no_fp);
+    _ = st.destroy(io, &out.id);
+    try std.testing.expect(st.takeRevoked(io, 1, &out.id) == null);
+    const old = try st.create(io, 0, 1, no_fp);
+    try std.testing.expectEqual(@as(usize, 1), st.destroyAllForUser(io, idle, 1, .banned));
+    try std.testing.expect(st.takeRevoked(io, idle + 1, &old.id) == null);
+    try std.testing.expectEqual(@as(usize, 0), st.revoked.count());
+}
+
+test "an ended session is kept until the session's lifetime would have run out" {
+    const io = std.testing.io;
+    var st = Store.init(std.testing.allocator, idle);
+    defer st.deinit();
+    const a = try st.create(io, 0, 1, no_fp);
+    const b = try st.create(io, 0, 1, no_fp);
+    _ = st.destroyAllForUser(io, 1, 1, .banned);
+    // past the idle time, which no longer applies
+    try std.testing.expect(st.takeRevoked(io, absolute_ttl_ms - 1, &a.id) != null);
+    try std.testing.expect(st.takeRevoked(io, absolute_ttl_ms, &b.id) == null);
+}
+
+test "ended sessions are bounded: the one of the oldest session goes first" {
+    const io = std.testing.io;
+    var st = Store.init(std.testing.allocator, idle);
+    defer st.deinit();
+    st.max_revoked = 2;
+    const newest = try st.create(io, 30, 1, no_fp);
+    const oldest = try st.create(io, 10, 2, no_fp);
+    const middle = try st.create(io, 20, 3, no_fp);
+    _ = st.destroyAllForUser(io, 40, 1, .banned);
+    _ = st.destroyAllForUser(io, 40, 2, .banned);
+    _ = st.destroyAllForUser(io, 40, 3, .banned);
+    try std.testing.expectEqual(@as(usize, 2), st.revoked.count());
+    try std.testing.expect(st.takeRevoked(io, 41, &oldest.id) == null);
+    try std.testing.expect(st.takeRevoked(io, 41, &middle.id) != null);
+    try std.testing.expect(st.takeRevoked(io, 41, &newest.id) != null);
+}
+
+test "sessions ended with no reason are not told of" {
+    const io = std.testing.io;
+    var st = Store.init(std.testing.allocator, idle);
+    defer st.deinit();
+    const a = try st.create(io, 0, 1, no_fp);
+    try std.testing.expectEqual(@as(usize, 1), st.destroyAllForUser(io, 1, 1, null));
+    try std.testing.expect(st.lookup(io, 2, &a.id, false) == null);
+    try std.testing.expect(st.takeRevoked(io, 2, &a.id) == null);
+}
+
+test "ended sessions do not count against the per-user cap" {
+    const io = std.testing.io;
+    var st = Store.init(std.testing.allocator, idle);
+    defer st.deinit();
+    for (0..max_per_user) |_| _ = try st.create(io, 0, 1, no_fp);
+    _ = st.destroyAllForUser(io, 1, 1, .password_hash_changed);
+    var live: [max_per_user]Id = undefined;
+    for (&live) |*id| id.* = (try st.create(io, 2, 1, no_fp)).id;
+    for (live) |id| try std.testing.expect(st.lookup(io, 3, &id, false) != null);
+    try std.testing.expectEqual(@as(usize, max_per_user), st.revoked.count());
 }
 
 test "at the cap of all users the least recently used session goes" {

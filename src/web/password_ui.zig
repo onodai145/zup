@@ -171,7 +171,7 @@ fn setSubmit(self: anytype, arena: Allocator, req: ui.Request, now_ms: i64) !ui.
         if (err == error.TokenGone) return badToken(self, arena, req.client_ip, .token_unknown);
         return err;
     };
-    _ = self.state.sessions.destroyAllForUser(self.io, user.id);
+    _ = self.state.sessions.destroyAllForUser(self.io, now_ms, user.id, .password_hash_changed);
     self.state.audit.record(.{ .event = .password_reset, .user = user.id, .ip = req.client_ip });
     if (self.refusal(user) != null) return self.redirect(arena, .see_other, "/login?msg=reset_done");
     return self.signIn(arena, req, now_ms, v.sid, user.id, &hash, .password_reset);
