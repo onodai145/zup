@@ -787,6 +787,29 @@ settle
 check "log: a path with a newline in it adds one line" "1" "$(($(lines) - before))"
 check "log: with the token hidden" "1" "$(grep -c -F 'path="/\n/password/reset/-"' "$WORK/server.log")"
 
+# Written so that no route takes it (spec, section 3.1). `--path-as-is`: curl would resolve the dots itself.
+before=$(lines)
+for p in '/password/./reset/sekrit-52' '/password%252Freset%252Fsekrit-52' '/password%5Creset%5Csekrit-52' \
+  '/password;x/reset/sekrit-52' '/password/reset/sekrit-52/../..' '/password;%2Fx/reset/sekrit-52' \
+  '/password%3B%2Fx/reset/sekrit-52'; do
+  curl -s -m 5 -o /dev/null --path-as-is -H "$H" "$U$p"
+done
+wait_lines $((before + 7))
+settle
+check "log: a token written another way is not logged" "0" "$(grep -c -F 'sekrit-52' "$WORK/server.log")"
+check "log: and each of those requests has its hidden path" "7" \
+  "$(tail -n +$((before + 1)) "$WORK/server.log" | grep -c -F ' path=/password/reset/- ')"
+
+# U+202E, which would show the rest of a line backwards (spec, section 2): in a path that is decoded to hide
+# its token, and in a user agent.
+before=$(lines)
+curl -s -m 5 -o /dev/null -H "$H" -A "$(printf 'zup-52 \342\200\256gnp.exe')" "$U/%E2%80%AE/password/reset/sekrit-52"
+wait_lines $((before + 1))
+settle
+check "log: U+202E is escaped in the path and the user agent" "1" \
+  "$(tail -n +$((before + 1)) "$WORK/server.log" | grep -F 'path="/\u202e/password/reset/-"' | grep -c -F 'ua="zup-52 \u202egnp.exe"')"
+check "log: and is nowhere as it was sent" "0" "$(grep -c -F "$(printf '\342\200\256')" "$WORK/server.log")"
+
 printf '0123456789\n' > "$WORK/logged"
 R=$(curl -s -m 10 -A zup-e2e-log-upload -F key=E2EKEY -F "file=@$WORK/logged;filename=logged.txt" "$U/api/upload")
 LOGGED=$(json_name "$R")

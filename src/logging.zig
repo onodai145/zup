@@ -90,32 +90,51 @@ fn cut(s: []const u8, max: usize) []const u8 {
     return s[0..end];
 }
 
+/// Whether a character above ASCII is written as `\uXXXX`: the C1 control characters, the line and
+/// paragraph separators, and the bidirectional controls (Unicode `Bidi_Control`). A viewer may break
+/// or reorder a line at the last two.
+fn isEscaped(cp: u21) bool {
+    return switch (cp) {
+        0x80...0x9f, 0x061c, 0x200e, 0x200f, 0x2028...0x202e, 0x2066...0x2069 => true,
+        else => false,
+    };
+}
+
+/// The character that starts `s`, or null when no whole UTF-8 character does.
+fn charAt(s: []const u8) ?u21 {
+    const n = std.unicode.utf8ByteSequenceLength(s[0]) catch return null;
+    if (n > s.len) return null;
+    return std.unicode.utf8Decode(s[0..n]) catch null;
+}
+
 fn needsQuotes(s: []const u8) bool {
     if (s.len == 0) return true;
     for (s, 0..) |c, i| switch (c) {
         0...' ', '"', '\\', '=', 0x7f => return true,
-        // U+0080..U+009F is C2 80..C2 9F.
-        0xc2 => if (i + 1 < s.len and s[i + 1] >= 0x80 and s[i + 1] <= 0x9f) return true,
+        // A continuation byte starts no character, so each one is looked at once, from its first byte.
+        0x80...0xff => if (charAt(s[i..])) |cp| {
+            if (isEscaped(cp)) return true;
+        },
         else => {},
     };
     return false;
 }
 
-/// The inside of a quoted string, the same for both formats: control characters escaped, and U+FFFD
-/// for every byte that is not part of a UTF-8 character.
+/// The inside of a quoted string, the same for both formats: control characters and those of
+/// `isEscaped` escaped, and U+FFFD for every byte that is not part of a UTF-8 character.
 fn writeEscaped(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
     var i: usize = 0;
     while (i < s.len) {
-        const n: usize = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
-        if (n == 0 or i + n > s.len or !std.unicode.utf8ValidateSlice(s[i..][0..n])) {
+        const cp = charAt(s[i..]) orelse {
             try w.writeAll(&std.unicode.replacement_character_utf8);
             i += 1;
             continue;
-        }
+        };
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch unreachable;
         const ch = s[i..][0..n];
         i += n;
-        if (n == 2 and ch[0] == 0xc2 and ch[1] <= 0x9f) {
-            try w.print("\\u00{x:0>2}", .{ch[1]});
+        if (isEscaped(cp)) {
+            try w.print("\\u{x:0>4}", .{cp});
         } else if (n == 1) switch (ch[0]) {
             '"' => try w.writeAll("\\\""),
             '\\' => try w.writeAll("\\\\"),
@@ -223,6 +242,41 @@ test "bytes that are not UTF-8 become U+FFFD" {
     try testing.expect(std.unicode.utf8ValidateSlice(out));
     const r = "\u{fffd}";
     try testing.expect(std.mem.indexOf(u8, out, "a" ++ r ++ "b" ++ r ++ "c" ++ r ++ r ++ " d" ++ r ++ r) != null);
+}
+
+test "separators and bidirectional controls are escaped" {
+    const all = "\u{61c}\u{200e}\u{200f}\u{2028}\u{2029}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}";
+    const escaped = "\\u061c\\u200e\\u200f\\u2028\\u2029\\u202a\\u202b\\u202c\\u202d\\u202e\\u2066\\u2067\\u2068\\u2069";
+    var buf: [512]u8 = undefined;
+    const lf = render(&buf, .logfmt, &.{str("ua", all)});
+    try testing.expect(std.mem.endsWith(u8, lf, " ua=\"" ++ escaped ++ "\"\n"));
+    const js = render(&buf, .json, &.{str("ua", all)});
+    try testing.expect(std.mem.indexOf(u8, js, "\"ua\":\"" ++ escaped ++ "\"") != null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, js, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings(all, parsed.value.object.get("ua").?.string);
+    // Any one of them is enough to quote the value.
+    var chars = std.unicode.Utf8View.initComptime(all).iterator();
+    var count: usize = 0;
+    while (chars.nextCodepointSlice()) |ch| : (count += 1) {
+        try testing.expect(std.mem.endsWith(u8, render(&buf, .logfmt, &.{str("ua", ch)}), "\"\n"));
+    }
+    try testing.expectEqual(@as(usize, 14), count);
+}
+
+test "the characters beside them are written as they are" {
+    const near = "\u{61b}\u{61d}\u{200b}\u{200d}\u{2027}\u{202f}\u{2065}\u{206a}\u{feff}";
+    var buf: [512]u8 = undefined;
+    const out = render(&buf, .logfmt, &.{str("ua", near)});
+    try testing.expect(std.mem.endsWith(u8, out, " ua=" ++ near ++ "\n"));
+}
+
+test "a character cut off is not taken for one of them" {
+    var buf: [256]u8 = undefined;
+    const r = "\u{fffd}";
+    // U+202E without its last byte: at the end of a value, and before another character.
+    const out = render(&buf, .logfmt, &.{ str("a", "x\xe2\x80"), str("b", "\xe2\x80z") });
+    try testing.expect(std.mem.endsWith(u8, out, " a=x" ++ r ++ r ++ " b=" ++ r ++ r ++ "z\n"));
 }
 
 test "a value is cut at its limit, between characters" {
