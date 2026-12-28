@@ -236,6 +236,8 @@ check_contains "banned user is told" "You have been banned." "$(cat "$WORK/ui-bo
 check "unapproved user, right password" "403 " "$(ui_login "$WORK/ui-jar3" w@example.com 'correct horse')"
 check_contains "unapproved user is told" "has not been approved yet" "$(cat "$WORK/ui-body")"
 check "banned user, wrong password is not told" "401 " "$(ui_login "$WORK/ui-jar3" b@example.com 'nope')"
+check "UI: a sign-in from another origin" "403" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" -H 'Origin: https://evil.example' -H 'X-Forwarded-For: 9.6.6.6' --data-urlencode csrf=x "$U/login")"
+check "UI: ... is logged with its reason" "1" "$(grep -c ' event=login_failed reason=origin ip=9\.6\.6\.6$' "$WORK/server.log")"
 
 # Rate limit: 5 failures per (email, address) per minute, then 429 with Retry-After.
 for i in 1 2 3 4 5; do ui_login "$WORK/ui-jar3" throttle@example.com bad >/dev/null; done
@@ -379,6 +381,7 @@ check "thumbnail: no image worker is left running" "0" "$(pgrep -c -f 'image-wor
 check "preferences: saved" "303 /u/preferences?done=saved" "$(upost /u/preferences --data-urlencode timezone=Asia/Tokyo --data-urlencode pagination-items=4)"
 check "preferences: saved again" "303 /u/preferences?done=saved" "$(upost /u/preferences --data-urlencode timezone=Asia/Tokyo --data-urlencode pagination-items=4)"
 check "preferences: still one row" "1" "$(sql "SELECT COUNT(*) FROM preferences WHERE user_id = 4" | tail -1)"
+check "preferences: the change is logged once, the same save again is not" "1" "$(grep -c ' event=preferences_changed user=4 ' "$WORK/server.log")"
 check_contains "list: dates are in the chosen zone" " JST" "$(page /u/uploads)"
 
 check "delete: GET only asks" "200" "$(code "/u/uploads/$P2/delete")"
@@ -480,6 +483,7 @@ check "admin: ... no download" "404" "$(public "$G1")"
 check "admin: ... no picture in the list" "0" "$(apage /a/users/6/uploads | grep -c "src=\"/$G1\"")"
 check "admin: unban" "303 /a/users?done=unbanned" "$(apost /a/users/6/unban)"
 check "admin: ... the old session stays signed out" "303" "$(gcode)"
+check "admin: the use of the revoked session is logged once" "1" "$(grep -c -E ' level=warn scope=audit event=session_revoked reason=banned user=6 ip=127\.0\.0\.1$' "$WORK/server.log")"
 check "admin: ... served again" "200" "$(public "$G1")"
 
 check "admin: GET of an upload deletion only asks" "200" "$(acode "/a/users/6/uploads/$G2/delete")"
@@ -574,6 +578,8 @@ if "$HERE/test-mail.sh" running; then
   check "reset: the link works once" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$R/password/reset/$RTOKEN")"
   check "reset: the request is logged" "1" "$(grep -c ' event=password_reset_requested user=90 ' "$WORK/server-18088.log")"
   check "reset: the reset is logged" "1" "$(grep -c ' event=password_reset user=90 ' "$WORK/server-18088.log")"
+  check "reset: the old session's use is logged" "1" "$(grep -c ' event=session_revoked reason=password_hash_changed user=90 ' "$WORK/server-18088.log")"
+  check "reset: the used link is logged as unknown" "1" "$(grep -c ' event=password_reset_refused reason=token_unknown ip=' "$WORK/server-18088.log")"
   check "reset: neither the token nor an address is in the log" "0" "$(grep -c -e "$RTOKEN" -e 'mailer@example.com' -e 'nobody@example.com' "$WORK/server-18088.log")"
   stop_extra
   check "reset: without the mail settings the page is not there" "404" "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "$H" "$U/password/email")"
